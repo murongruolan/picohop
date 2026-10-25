@@ -96,10 +96,44 @@ const DefaultSpeedTestURL = "https://cachefly.cachefly.net/100mb.test"
 
 // DefaultSpeedTestSeconds 是单节点测速的默认采样时长（秒）。
 //
-// 【为什么是 8】采样窗口内的平均速度几秒就收敛了，再长只是拖时间：每一秒都是
-// 实打实的流量（默认地址是 100 MiB 的大文件），而结论不会更准。它与设置界面里
-// 显示的那个默认值是同一个数，改这里就够。
-const DefaultSpeedTestSeconds = 8
+// 【为什么从 8 抬到 10】这是照着主流客户端的默认值定的，为的是**两边输入同一批
+// 节点时数字可比**：它的单次测速超时默认就是 10 秒（设置界面里可选的档位从 10
+// 起，读取配置时小于 10 的一律抬到 10），我们原来那个 8 秒会让同一节点系统性
+// 偏低约 20%，用户一对比就是"我们慢"。
+//
+// 【抬到 10 不会多花流量】真正的流量闸门是 DefaultSpeedTestMaxMiB：快链路在到
+// 达那个字节上限时就停了，窗口还有几秒根本不走。窗口只决定"慢链路最多等多久"，
+// 对它们来说 8 秒还是 10 秒都是一次连接的成本，而不是每秒乘以带宽的成本。
+//
+// 它与设置界面里显示的那个默认值是同一个数，改这里就够。
+const DefaultSpeedTestSeconds = 10
+
+// DefaultSpeedTestMaxMiB 是单节点测速的**字节上限**默认值（MiB）。
+//
+// 【为什么必须有这道闸门】只有"时间窗口"一道闸门时，每个节点实际下载多少完全
+// 由带宽决定：窗口 10 秒、链路 30 MB/s，一个节点就是 300 MB。按流量计费的机场
+// 订阅上，测 68 个节点等于白跑好几 GB —— 这是使用者实报的问题。
+//
+// 【为什么是 20】它要在两个方向上都说得过去：
+//
+//	省流量：比"窗口内能拉多少拉多少"少得多。参考实现的默认测速地址是一份
+//	50 MB 的固定文件、没有字节上限（快链路就是把整份下完），我们 20 MiB
+//	就是它的四成；而带宽越高省得越多（20 MiB 是硬上限）。
+//	测得准：采样窗口里要有足够多的数据，第一块的突发与 TCP 慢启动才不会主导
+//	读数。20 MiB 在 10 秒窗口内意味着"能测到 2 MB/s 以上"，而它只对应
+//	2–5 秒的传输，既有几秒的稳态，也远大于内核缓冲那几十 KiB。
+//
+// 【20 MiB 的代价要说清楚】比它更快的链路会在到达上限时提前停，读数因此是
+// 一个**下限**（"至少这么快"）。这是省流量换来的取舍，用户可以在设置里调大
+// （甚至调到上限之外的大值）；默认值选保守的那一边，是因为"自己的流量账单"
+// 用户看得见，而"速度数字偏低 10%"他看不见。
+const DefaultSpeedTestMaxMiB = 20
+
+// MaxSpeedTestMiB 是字节上限的允许上限（MiB）。
+//
+// 它只是防呆：这个值写错一个数量级（例如 2000000）就等于把"省流量"这件事
+// 彻底关掉，而界面上看不出异常。1 GiB 已经远大于任何一次测速需要的样本量。
+const MaxSpeedTestMiB = 1024
 
 // DefaultLogMaxMiB 是日志文件总占用上限的默认值（MiB），0 表示不清理。
 //
@@ -147,6 +181,16 @@ type Settings struct {
 	SpeedTestURL string `json:"speedTestUrl"`
 	// SpeedTestSeconds 是单节点测速的采样时长（秒）。
 	SpeedTestSeconds int `json:"speedTestSeconds"`
+	// SpeedTestMaxMiB 是单节点测速的字节上限（MiB）：下载到这么多就提前停。
+	//
+	// 【为什么时间与大小两道闸门都要留着】它们管的是两件不同的事：
+	// 时间闸门兜住"慢链路"（连得通但拉不动，不能无限等），大小闸门兜住
+	// "快链路"（几秒就是几百 MB，不能不设上限）。少了任一道，另一类节点
+	// 就会把流量或时间吃光 —— 详见 tester.Speed 的注释。
+	//
+	// 0 或负数 = 没设过，由 normalize() 填 DefaultSpeedTestMaxMiB（与
+	// SpeedTestSeconds 同一套"0 = 用默认值"的约定，取用时不必再判）。
+	SpeedTestMaxMiB int `json:"speedTestMaxMiB"`
 
 	// ---- 界面 ----
 	// Theme: system / light / dark
@@ -283,6 +327,7 @@ func Default() *Config {
 			RealTestAttempts:       DefaultRealTestAttempts,
 			SpeedTestURL:           DefaultSpeedTestURL,
 			SpeedTestSeconds:       DefaultSpeedTestSeconds,
+			SpeedTestMaxMiB:        DefaultSpeedTestMaxMiB,
 			Theme:                  "system",
 			NotificationDurationMs: 4000,
 			LogLines:               500,
@@ -502,6 +547,12 @@ func (c *Config) Validate() []Issue {
 	}
 	if c.Settings.TestConcurrency < 1 {
 		add("设置", "testConcurrency", "测试并发数必须大于 0")
+	}
+	// 0 是"用默认值"（见 normalize），不算错；负数与超过防呆上限才是配置错误。
+	// 校验的是**读路径**，所以这里只报错、不改正 —— 与 realTestAttempts 同一写法。
+	if c.Settings.SpeedTestMaxMiB < 0 || c.Settings.SpeedTestMaxMiB > MaxSpeedTestMiB {
+		add("设置", "speedTestMaxMiB", "测速字节上限应在 1-%d MiB 之间（0 表示用默认值 %d）",
+			MaxSpeedTestMiB, DefaultSpeedTestMaxMiB)
 	}
 
 	return issues
@@ -996,6 +1047,13 @@ func (c *Config) normalize(logMaxMiBPresent ...bool) {
 	// 会显示一个负数秒数，用户无从判断到底生效的是几秒。
 	if s.SpeedTestSeconds <= 0 {
 		s.SpeedTestSeconds = d.Settings.SpeedTestSeconds
+	}
+	// 字节上限同样是"0（没设过）与负数（非法值）都拉回默认值"，理由与上面
+	// 那条一模一样：负数原样传下去，下游要额外判一次，而界面会显示负数 MiB。
+	// 这里**不**把 0 当成"不限量" —— 那会让"没设过"的老配置在一夜之间从
+	// 省流量变成不限量，正好反了。想放宽就填一个更大的正数。
+	if s.SpeedTestMaxMiB <= 0 {
+		s.SpeedTestMaxMiB = d.Settings.SpeedTestMaxMiB
 	}
 	if s.Theme == "" {
 		s.Theme = d.Settings.Theme

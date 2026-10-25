@@ -62,7 +62,9 @@ func TestSpeedCountingStartsAtFirstByte(t *testing.T) {
 
 	// maxSeconds 给足，让循环以 EOF 结束（而不是被 deadline 掐断），
 	// 这样分母就是"从头到尾把 body 收完"的真实传输耗时。
-	got, total, err := Speed(context.Background(), nil, srv.URL, 8, 10*time.Second)
+	// 字节上限给得远大于这份 body（6 MiB）：这两条用例要量的都是"时间/口径"，
+	// 闸门不该在中间插一脚。
+	got, total, err := Speed(context.Background(), nil, srv.URL, 8, 64<<20, 10*time.Second)
 	if err != nil {
 		t.Fatalf("Speed: %v", err)
 	}

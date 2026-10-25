@@ -10,6 +10,11 @@ import { Folder, Refresh, RefreshRight } from '@element-plus/icons-vue'
 import { useStore } from '../../store'
 import { useUi } from '../../ui'
 import api, { notify } from '../../api'
+import {
+  SPEED_MAX_MIB_DEFAULT,
+  SPEED_SECONDS_DEFAULT,
+  normalizeSpeedBudgets,
+} from '../../speedlimit'
 
 const store = useStore()
 const ui = useUi()
@@ -170,7 +175,10 @@ function blankSettings() {
     realTestUrl: '',
     realTestAttempts: 2,
     speedTestUrl: '',
-    speedTestSeconds: 8,
+    // 测速的两道闸门（与 Go 侧默认值一致，见 src/speedlimit.js）：
+    // 时长 10 秒 = 参考实现的同款默认值；字节上限 20 MiB = 省流量的那一道。
+    speedTestSeconds: SPEED_SECONDS_DEFAULT,
+    speedTestMaxMiB: SPEED_MAX_MIB_DEFAULT,
     theme: 'system',
     notificationDurationMs: 4000,
     logLines: 500,
@@ -211,6 +219,7 @@ watch(visible, async (v) => {
     // 【兜底必须在算 originalSettings 之前】originalSettings 是下面那个
     // settingsDirty 的基准：先把非法值收拾干净再快照，"没动过却显示有改动"就不会出现。
     form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
+    normalizeSpeedBudgets(form)
     Object.assign(front, blankFront(), f || {})
     originalFront = JSON.stringify(front)
     originalSettings = JSON.stringify(form)
@@ -240,6 +249,7 @@ async function save() {
     // 保存前再兜一次：读回来时的兜底只管"打开弹窗"这条路，
     // 用户手改、恢复默认、以后新增的入口都要落在同一个地方收口。
     form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
+    normalizeSpeedBudgets(form)
     if (frontDirty.value) await api.saveFront({ ...front })
     if (settingsDirty.value) await api.saveSettings({ ...form })
     if (!frontDirty.value && !settingsDirty.value) notify('info', '没有改动', '')
@@ -285,6 +295,7 @@ async function resetAll() {
     const s = await api.resetSettings()
     Object.assign(form, blankSettings(), s || {})
     form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
+    normalizeSpeedBudgets(form)
     originalSettings = JSON.stringify(form)
     store.setTheme(form.theme)
   } catch (e) {
@@ -402,7 +413,7 @@ const meta = computed(() => store.meta || {})
             </el-col>
           </el-row>
           <el-form-item label="真连接地址">
-            <el-input v-model="form.realTestUrl" placeholder="https://www.google.com/generate_204" />
+            <el-input v-model="form.realTestUrl" placeholder="http://cp.cloudflare.com/generate_204" />
           </el-form-item>
           <el-form-item label="取样次数">
             <el-input v-model="form.realTestAttempts" type="number" style="width: 120px" />
@@ -415,8 +426,18 @@ const meta = computed(() => store.meta || {})
             <el-input v-model="form.speedTestSeconds" type="number" style="width: 120px">
               <template #append>秒</template>
             </el-input>
-            <el-tooltip content="超时即主动断开，避免把流量白跑掉" placement="top" :show-after="400"><span class="cp-tip-icon">?</span></el-tooltip>
+            <el-tooltip content="每个节点最多测几秒：到点就主动断开，慢链路不会无限等下去" placement="top" :show-after="400"><span class="cp-tip-icon">?</span></el-tooltip>
           </el-form-item>
+          <el-form-item label="测速流量上限">
+            <el-input v-model="form.speedTestMaxMiB" type="number" style="width: 120px">
+              <template #append>MiB</template>
+            </el-input>
+            <el-tooltip content="每个节点最多下载多少 MB：到量就提前停（用 Range 请求，对端只发这么多）。按流量计费的订阅靠它控成本，调到很大就等于不限量" placement="top" :show-after="400"><span class="cp-tip-icon">?</span></el-tooltip>
+          </el-form-item>
+          <div class="cp-hint" style="margin-top: 6px">
+            测速同时受这两道闸门约束，谁先到谁先停：时长兜住慢链路，流量上限兜住快链路
+            （默认 20 MiB ≈ 参考客户端一份 50 MB 测速文件的四成）。
+          </div>
         </el-form>
         <el-tooltip content="真连接延迟：走完整链路请求一个极小的 204 页面，最接近实际体验。TCP 延迟：只做一次 TCP 握手、不经代理，用来快速筛掉不可达节点" placement="top" :show-after="400"><span class="cp-tip-icon">?</span></el-tooltip>
       </el-tab-pane>

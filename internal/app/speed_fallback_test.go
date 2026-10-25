@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,13 @@ import (
 //
 // 这里用本机假 HTTP 服务器，不碰任何真实网络与真实 data\（newTestApp 已经把
 // PICOHOP_DATA_DIR 指到 t.TempDir()）。
+
+// testSpeedCapMiB 是这些回归用例统一使用的字节上限（MiB）。
+//
+// 【为什么给得这么大】本文件量的全是"失败/兜底"的规则，它们都由**时间**决定结果
+// （假服务器要么立刻回状态码、要么睡死）。上限给得足够大，字节闸门就绝不会抢先
+// 停下，结论才只反映被验的那条规则。字节闸门本身另有专门用例（tester.Speed）。
+const testSpeedCapMiB = 64
 
 // fakeSpeedServer 起一个假测速服务器：记录被请求次数，并按需返回状态码或一段 body。
 //
@@ -138,7 +146,7 @@ func TestSpeedClientErrorFallsBackOnceAndKeepsOldValue(t *testing.T) {
 		t.Fatal("节点不存在")
 	}
 	// dial 传 nil = 直连（tester.targetDial 对 nil 的处理），假服务器就在本机。
-	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL+"/speed", fbSrv.URL+"/speed", 1, 3*time.Second)
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL+"/speed", fbSrv.URL+"/speed", 1, testSpeedCapMiB, 3*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.TestFailed {
@@ -200,7 +208,7 @@ func TestSpeedFallbackSucceedsFillsValueAndClearsFailure(t *testing.T) {
 	fbSrv, fbHits := fakeSpeedServer(t, http.StatusOK, body)
 
 	node, _ := a.GetNode("n1")
-	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, fbSrv.URL, 1, 5*time.Second)
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, fbSrv.URL, 1, testSpeedCapMiB, 5*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.SpeedFailed {
@@ -234,7 +242,7 @@ func TestSpeedConfiguredAddressWorksNoFallback(t *testing.T) {
 	fbSrv, fbHits := fakeSpeedServer(t, http.StatusForbidden, 0)
 
 	node, _ := a.GetNode("n1")
-	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, fbSrv.URL, 1, 5*time.Second)
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, fbSrv.URL, 1, testSpeedCapMiB, 5*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.SpeedFailed || got.SpeedMBps <= 0 {
@@ -259,7 +267,7 @@ func TestSpeedNetworkFailureDoesNotFallback(t *testing.T) {
 	fbSrv, fbHits := fakeSpeedServer(t, http.StatusOK, 1<<20)
 
 	node, _ := a.GetNode("n1")
-	a.speedTestWith(context.Background(), node, nil, deadURL(t), fbSrv.URL, 1, 3*time.Second)
+	a.speedTestWith(context.Background(), node, nil, deadURL(t), fbSrv.URL, 1, testSpeedCapMiB, 3*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.TestFailed {
@@ -293,7 +301,7 @@ func TestSpeedTimeoutDoesNotFallback(t *testing.T) {
 	node, _ := a.GetNode("n1")
 	// 故意给一个很短的建链预算，让用例几秒钟内跑完（生产值的下限是 15s，
 	// 见 speedTestSetup —— 这里只验规则，不验那个数字）。
-	a.speedTestWith(context.Background(), node, nil, stall.URL, fbSrv.URL, 1, 400*time.Millisecond)
+	a.speedTestWith(context.Background(), node, nil, stall.URL, fbSrv.URL, 1, testSpeedCapMiB, 400*time.Millisecond)
 
 	got := nodeOf(t, a, "n1")
 	if got.TestFailed {
@@ -312,8 +320,8 @@ func TestSpeedTimeoutDoesNotFallback(t *testing.T) {
 
 // TestSpeedTestSetupLinksToSeconds 钉死"建链预算与采样时长联动"的取值规则。
 //
-// 8 秒（默认）时仍是 15 秒 —— 与改动之前完全一致，不给现有用户换行为；
-// 采样窗口更长时按窗口给，总预算随用户设置自然放大。
+// 10 秒（现在的默认值，参考实现也是 10）时仍是 15 秒 —— 下限没被动过，用户感觉
+// 不到变化；采样窗口更长时按窗口给，总预算随用户设置自然放大。
 func TestSpeedTestSetupLinksToSeconds(t *testing.T) {
 	cases := []struct {
 		secs int
@@ -322,7 +330,8 @@ func TestSpeedTestSetupLinksToSeconds(t *testing.T) {
 		{-1, 15 * time.Second}, // 非法值：下限
 		{0, 15 * time.Second},  // 没设过：下限
 		{1, 15 * time.Second},
-		{8, 15 * time.Second},  // 默认值：与改动前一致
+		{8, 15 * time.Second},  // 老默认值：与改动前一致
+		{10, 15 * time.Second}, // 现默认值：仍在下限之内，建链预算不变
 		{15, 15 * time.Second}, // 正好等于下限
 		{30, 30 * time.Second}, // 窗口比下限长：按窗口给
 		{120, 120 * time.Second},
@@ -376,6 +385,7 @@ func TestSpeedTestRunResolvesURLAndSeconds(t *testing.T) {
 	s := a.Settings()
 	s.SpeedTestURL = ""
 	s.SpeedTestSeconds = 0
+	s.SpeedTestMaxMiB = 0
 	a.speedTestRun(context.Background(), node, nil, s, srv.URL)
 
 	got := nodeOf(t, a, "n1")
@@ -387,5 +397,87 @@ func TestSpeedTestRunResolvesURLAndSeconds(t *testing.T) {
 	}
 	if view := a.Nodes()[0]; view.SpeedError != "" {
 		t.Errorf("成功时不该有失败原因：%q", view.SpeedError)
+	}
+}
+
+// TestSpeedTestRunHoldsByteCap 钉死"设置里的字节上限真的会传到下载上"。
+//
+// 【为什么要有这条】上限是这道改动的全部意义：如果 speedTestRun / speedTestWith
+// 哪一层漏传（或者把 MiB 当成了字节），用户改设置就毫无效果，而速度数字照样正常
+// —— 只有流量账单知道。所以这里不只看"测出了速度"，而是让假服务器**按 Range
+// 请求头**决定吐多少字节，再看服务端一共发出去了多少：
+//
+//	上限 1 MiB + 假服务器老实遵守 Range → 服务端必须正好发出 1 MiB；
+//	若上限没传下去，服务器会吐 8 MiB，断言立刻红。
+func TestSpeedTestRunHoldsByteCap(t *testing.T) {
+	const (
+		capMiB     = 1
+		capBytes   = int64(capMiB) * 1024 * 1024
+		serverBody = 8 << 20 // 服务器"本来有" 8 MiB：上限必须把它挡住
+	)
+
+	var gotRange atomic.Value
+	var served int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRange.Store(r.Header.Get("Range"))
+		// 老实实现 Range：照着请求头只发那么多（这就是我们指望真实 CDN 做的事）。
+		// 带上 accept-ranges 是为了让"Range 头确实发出去了 + 服务端确实只发了这么多"
+		// 两件事在同一个用例里都能看到。
+		w.Header().Set("Accept-Ranges", "bytes")
+		from, to := int64(0), int64(serverBody-1)
+		if h := r.Header.Get("Range"); strings.HasPrefix(h, "bytes=0-") {
+			if v, err := strconv.ParseInt(strings.TrimPrefix(h, "bytes=0-"), 10, 64); err == nil && v < to {
+				to = v
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, to, serverBody))
+			w.Header().Set("Content-Length", strconv.FormatInt(to-from+1, 10))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.Header().Set("Content-Length", strconv.Itoa(serverBody))
+			w.WriteHeader(http.StatusOK)
+		}
+		chunk := make([]byte, 32*1024)
+		for written := from; written <= to; {
+			n := len(chunk)
+			if rest := to - written + 1; rest < int64(n) {
+				n = int(rest)
+			}
+			if _, err := w.Write(chunk[:n]); err != nil {
+				return
+			}
+			atomic.AddInt64(&served, int64(n))
+			written += int64(n)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	a := newTestApp(t, []config.Node{testNode("n1")}, config.Front{})
+	node, _ := a.GetNode("n1")
+	s := a.Settings()
+	s.SpeedTestURL = srv.URL
+	s.SpeedTestSeconds = 5
+	s.SpeedTestMaxMiB = capMiB
+	a.speedTestRun(context.Background(), node, nil, s, srv.URL)
+
+	if r, _ := gotRange.Load().(string); r != "bytes=0-1048575" {
+		t.Fatalf("请求头 Range = %q，want %q：字节上限没有传到下载上（或 Range 写错了）",
+			r, "bytes=0-1048575")
+	}
+	if got := atomic.LoadInt64(&served); got != capBytes {
+		t.Errorf("服务端一共发出 %d 字节，want %d：上限没有生效", got, capBytes)
+	}
+
+	got := nodeOf(t, a, "n1")
+	if got.SpeedFailed || got.SpeedMBps <= 0 {
+		t.Fatalf("撞上字节上限仍然是一次正常的测速，不该标记失败：%+v", got)
+	}
+
+	// 【速度必须按"实际用时"算，而不是按窗口长度】这条用例只有一个 MiB，
+	// 本地回环上几十毫秒就读完了。若分母错用了 5 秒的窗口，读数会落在
+	// 0.2 MB/s 量级；按实际用时算则一定是几十 MB/s。用这个量级差把
+	// "分母用了窗口长度"这种错误钉死。
+	if got.SpeedMBps < 1 {
+		t.Errorf("速度 %.3f MB/s 明显偏低：1 MiB 在本地回环上不可能只跑出这个数，"+
+			"分母八成用了采样窗口长度（5 秒）而不是实际用时", got.SpeedMBps)
 	}
 }

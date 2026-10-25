@@ -326,7 +326,7 @@ func shouldFallbackSpeedTest(err error, cfgURL, fallbackURL string) bool {
 	return tester.IsClientStatusError(err)
 }
 
-// speedTestRun 解析测速参数（时长、地址、建链预算）后交给 speedTestWith。
+// speedTestRun 解析测速参数（时长、字节上限、地址、建链预算）后交给 speedTestWith。
 //
 // 【为什么把测速从 runOneTest 里拆出来】runOneTest 在进入 switch 之前就已经建了
 // 一条真实链路（openTestChain），而建链要真起协议栈、真连服务器 —— 单测没法给它
@@ -341,24 +341,35 @@ func (a *App) speedTestRun(ctx context.Context, n config.Node, dial tester.DialF
 	if secs <= 0 {
 		secs = config.DefaultSpeedTestSeconds
 	}
+	// 字节上限与时长同一套兜底：normalize 已经填过一次，这里再兜一次是为了
+	// "设置是从旧配置/手工改坏的文件里读进来的"这条路也安全 —— 与上面那条
+	// 同一个理由（配置被改坏不能变成一次必然失败或一次无限流量）。
+	maxMiB := s.SpeedTestMaxMiB
+	if maxMiB <= 0 {
+		maxMiB = config.DefaultSpeedTestMaxMiB
+	}
 	// 空地址按默认（兜底）地址处理，与真连接那条路同一规则：配置被手工改坏、
 	// 或从很旧的版本升级上来时，不能把"地址为空"变成一次必然失败的测试。
 	url := strings.TrimSpace(s.SpeedTestURL)
 	if url == "" {
 		url = fallbackURL
 	}
-	a.speedTestWith(ctx, n, dial, url, fallbackURL, secs, speedTestSetup(secs))
+	a.speedTestWith(ctx, n, dial, url, fallbackURL, secs, maxMiB, speedTestSetup(secs))
 }
 
 // speedTestWith 采样下载一次（必要时兜底一次），并把结论写回节点。
-func (a *App) speedTestWith(ctx context.Context, n config.Node, dial tester.DialFunc, url, fallbackURL string, secs int, setup time.Duration) {
-	mbps, total, err := tester.Speed(ctx, dial, url, secs, setup)
+//
+// maxMiB 是每个节点的字节上限（MiB），两道闸门里"省流量"的那一道 —— 见
+// tester.Speed 的说明与 config.DefaultSpeedTestMaxMiB。
+func (a *App) speedTestWith(ctx context.Context, n config.Node, dial tester.DialFunc, url, fallbackURL string, secs, maxMiB int, setup time.Duration) {
+	maxBytes := int64(maxMiB) * 1024 * 1024
+	mbps, total, err := tester.Speed(ctx, dial, url, secs, maxBytes, setup)
 	if shouldFallbackSpeedTest(err, url, fallbackURL) {
 		a.Logf("「%s」配置的测速地址 %s 不可用（%v），已改用默认地址 %s 重试一次",
 			n.Name, url, err, fallbackURL)
 		// 兜底只做一次：失败就到此为止（见 shouldFallbackSpeedTest 的注释）。
 		cfgErr := err
-		mbps, total, err = tester.Speed(ctx, dial, fallbackURL, secs, setup)
+		mbps, total, err = tester.Speed(ctx, dial, fallbackURL, secs, maxBytes, setup)
 		if err != nil {
 			// 两条地址都失败时把两条原因都带上：只报后一条的话，用户换回默认
 			// 地址之后仍然不知道原来那条错在哪 —— 而"原来那条为什么不可用"
@@ -380,7 +391,10 @@ func (a *App) speedTestWith(ctx context.Context, n config.Node, dial tester.Dial
 		a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{errText: err.Error()})
 		return
 	}
-	a.Logf("「%s」速度 %.2f MB/s（%s 用时约 %d 秒）", n.Name, mbps, FormatBytes(total), secs)
+	// 日志里的下载量用实际字节数：撞上字节上限时它会正好落在那个上限附近，
+	// 用户一眼就能看出是闸门生效了，而不是把"上限值"误当成测出来的结果。
+	a.Logf("「%s」速度 %.2f MB/s（%s / 上限 %d MiB，用时约 %d 秒）",
+		n.Name, mbps, FormatBytes(total), maxMiB, secs)
 	a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{ok: true, speed: mbps})
 }
 

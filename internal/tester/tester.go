@@ -333,14 +333,25 @@ func realPingOnce(ctx context.Context, client *http.Client, rawURL string) (time
 // 测速
 // ------------------------------------------------------------------
 
-// Speed 经 dial 下载 rawURL，最多采样 maxSeconds 秒，返回 (MB/s, 下载字节数)。
+// Speed 经 dial 下载 rawURL，最多采样 maxSeconds 秒、最多读 maxBytes 字节，
+// 返回 (MB/s, 下载字节数)。
 //
 // 单位说明：1 MB = 1024*1024 字节。之所以不用 10^6，是为了和
 // 这类工具界面上"MB/s"的口径一致。
 //
 // timeout 是**采样窗口开始之前**允许花掉的时间（建链、前置与节点协议握手、
 // TLS、等响应头/首字节），不含采样窗口本身 —— 总预算是二者的和。
-func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, timeout time.Duration) (float64, int64, error) {
+//
+// 【为什么是两道闸门，而不是只要一道】它们兜住的是截然相反的两类节点：
+//
+//	时间闸门（maxSeconds）：兜"慢链路"。链路连得通但拉不动时，没有它就会一直
+//	  等下去，一次测速变成无期限的连接占用。
+//	字节闸门（maxBytes）：兜"快链路"。没有它，窗口内能拉多少拉多少 —— 窗口
+//	  10 秒、链路 30 MB/s，一个节点就是 300 MB，按流量计费的订阅上测几十个
+//	  节点等于白跑好几 GB（使用者实报）。
+//
+// 两道闸门同时存在，谁先到谁先停。maxBytes <= 0 表示不限字节（只有时间闸门）。
+func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, maxBytes int64, timeout time.Duration) (float64, int64, error) {
 	if maxSeconds <= 0 {
 		maxSeconds = 8
 	}
@@ -364,9 +375,13 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 	client := newHTTPClient(bound, window+timeout)
 	defer client.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	// 字节闸门靠 Range 请求实现：先只申请需要的那么多字节。
+	//
+	// 【为什么不靠"读够了就断开"】那样对端已经把这几十 MiB 推进了网络，流量
+	// 照算不误，而我们要省的正是流量。Range 让对端**只发**上限那么多。
+	req, err := newSpeedRequest(ctx, rawURL, maxBytes)
 	if err != nil {
-		return 0, 0, fmt.Errorf("测速地址非法: %w", err)
+		return 0, 0, err
 	}
 
 	resp, err := client.Do(req)
@@ -375,9 +390,39 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 		// 界面上只有一个悬停提示，用户得从中看出该改地址、查 DNS 还是换节点。
 		return 0, 0, fmt.Errorf("请求测速地址失败（%s）：%w", netFailReason(err), err)
 	}
+	// 【416 要重来一次】Range 超出文件长度时对端用 416 明确拒绝。这不代表地址
+	// 坏了，只代表"这个文件比上限还小"（例如上限调成了 50 MiB，而用户把地址改成
+	// 一条 1 MiB 的测试文件）。此时去掉 Range 重新请求：文件本来就比上限小，
+	// 整份下完也不会越过闸门。只重试一次，且只在带过 Range 时才可能发生。
+	//
+	// 【为什么不担心"这次把整份下完"】416 的前提就是 Content-Range 里报的文件
+	// 总长小于上限，所以整份读完也仍然在上限之内 —— 这条路径不会多花流量。
+	// 若中途失败（例如 Range 被中间设备剥掉、又碰上一次 416）就如实报错，
+	// 由 app 层用默认地址兜底一次，这里不反复重试。
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && maxBytes > 0 {
+		// 先把这条响应收干净（连接才能复用），再重新申请。
+		drainAndClose(resp)
+		retryReq, rerr := newSpeedRequest(ctx, rawURL, 0)
+		if rerr != nil {
+			return 0, 0, rerr
+		}
+		resp, err = client.Do(retryReq)
+		if err != nil {
+			return 0, 0, fmt.Errorf("请求测速地址失败（%s）：%w", netFailReason(err), err)
+		}
+	}
 	defer resp.Body.Close()
 	if err := statusErrorOf(resp, rawURL); err != nil {
 		return 0, 0, err
+	}
+
+	// 【字节闸门可能被对端无视】Range 只是"请求"，200 就说明对端给了整份文件
+	// （不认 Range、或中间设备把它剥掉了）。这时只能自己读够就停 —— 虽然省不
+	// 下已发出来的流量，但至少不会把 100 MiB 全拖进内存/带宽，闸门仍然成立。
+	// 注意 200 时绝不能按"文件只有 maxBytes 大"来自我安慰：真实文件长度未知。
+	body := io.Reader(resp.Body)
+	if maxBytes > 0 {
+		body = io.LimitReader(resp.Body, maxBytes)
 	}
 
 	// 只采样 maxSeconds 秒，时间到就主动断开 —— 测速地址通常是 100MB 的大文件，
@@ -389,20 +434,34 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 	// 节点被系统性低估 —— 建链/首字节越慢（跨洲节点、TLS 握手慢）低估越狠，
 	// 几倍的差距都出现过。所以计时起点和采样窗口必须共用同一个 now，
 	// 让分子分母都只覆盖真正的传输窗口（审查 #20）。
-	// 别再把它挪回 client.Do 之前。
+	// 别再把它挪回 client.Do 之前 —— 而且字节闸门先到时更要靠它：
+	// 那时窗口还剩好几秒，分母若用窗口长度（maxSeconds），速度会被凭空除以
+	// 一个比实际传输时间大几倍的数字（10 秒的窗口里只传了 1 秒 → 读数只有
+	// 真值的十分之一）。
 	windowStart := time.Now()
 	deadline := windowStart.Add(window)
 	buf := make([]byte, 64*1024)
 	var total int64
+	// loopStart 与 windowStart 的区别就是"首字节之前的等待"：windowStart 到
+	// loopStart 之间可能已经过了一段（对端把 body 一次性写完、等我们开始读），
+	// 那段不该进分母。两者在慢链路上几乎同时，只在"极小文件 + 极快链路"上分得开。
+	loopStart := windowStart
 	for {
 		if time.Now().After(deadline) {
 			break
 		}
-		n, rerr := resp.Body.Read(buf)
+		if total == 0 {
+			// 第一次读到数据之后就把计时起点钉死在"真正的传输开始"。
+			// 放在读之前取：这样第一块的网络耗时也算得进去。
+			loopStart = time.Now()
+		}
+		n, rerr := body.Read(buf)
 		if n > 0 {
 			total += int64(n)
 		}
 		if rerr != nil {
+			// LimitReader 读满上限后返回 EOF：这就是"字节闸门先到"，
+			// 与"文件自然读完"走同一个出口（两者都该正常算出速度）。
 			if rerr == io.EOF {
 				break
 			}
@@ -412,9 +471,24 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 			break
 		}
 	}
-	// 分母与上面的 windowStart 配对：同样是"传输窗口"，不含建链/首字节等待，
-	// 这样它和 total 的口径才一致（审查 #20）。
-	elapsed := time.Since(windowStart).Seconds()
+	// 分母是**实际用时**，不是窗口长度：
+	//   - 窗口先到（慢链路）→ 约等于 maxSeconds；
+	//   - 字节先到（快链路）→ 只有"读完上限字节"的那一小段时间，通常远小于窗口；
+	//   - 文件读完        → 全文下载耗时。
+	// 三种情形下"字节数 ÷ 这个时间"都是同一件事：真正的传输速率。
+	elapsed := time.Since(loopStart).Seconds()
+	// 【为什么要有这个下限】Windows 上系统计时器的粒度是 15.6ms（本机实测：
+	// 一次 64 KiB 的回环下载读完后 time.Since 正好是 0），于是"字节数 ÷ 0"
+	// 这类退化会直接落到下面那个 elapsed <= 0 的分支，把一次成功的下载报成
+	// "没有返回任何数据" —— 本机回归用例正是这么红了第一次。
+	//
+	// 下限只会**低估**速度（时间只能往大取），不会凭空抬高，选择上是保守的。
+	// 它只在"不到 1 毫秒就读完"时才生效：那种情况下真实速率至少是"总字节 ÷
+	// 1ms"，报出来的数依然成立，只是不再假装自己量到了微秒级的传输时间。
+	const minElapsed = float64(time.Millisecond) / float64(time.Second)
+	if elapsed < minElapsed {
+		elapsed = minElapsed
+	}
 	if elapsed <= 0 || total == 0 {
 		// 服务器接受了请求却一个字节都没发（或窗口小到量不出）。这不是网络层
 		// 错误，但同样要能区分出来 —— 它指向"换一个测速地址"，而不是"节点不通"。
@@ -422,6 +496,35 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 	}
 	mbps := float64(total) / (1024 * 1024) / elapsed
 	return mbps, total, nil
+}
+
+// newSpeedRequest 造一次测速请求：maxBytes > 0 时用 Range 只申请这么多字节。
+//
+// 【为什么是 Range 而不是普通的 GET + 计数】Range 是唯一能**让对端少发**的手段。
+// 自己读够就断，省下的只是我们的内存与时间，对端的字节已经上路、流量已经计了。
+func newSpeedRequest(ctx context.Context, rawURL string, maxBytes int64) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("测速地址非法: %w", err)
+	}
+	if maxBytes > 0 {
+		// Range 是闭区间：bytes=0-<N-1> 正好是 N 个字节。
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxBytes-1))
+	}
+	return req, nil
+}
+
+// drainAndClose 把一条不打算再读的响应收干净并关闭。
+//
+// 【为什么要收】Go 的 Transport 只有在 body 读完并关闭之后才会把连接放回池子；
+// 直接 Close 会掐掉连接，紧随其后的重试就得重新建链（跨境节点上就是几百毫秒
+// 到几秒）。这里给一个小上限：416 的 body 本来就该是空的。
+func drainAndClose(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024))
+	_ = resp.Body.Close()
 }
 
 // ------------------------------------------------------------------

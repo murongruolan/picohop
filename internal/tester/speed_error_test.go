@@ -35,7 +35,7 @@ func TestSpeedClientErrorIsTypedAndCarriesStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, _, err := Speed(context.Background(), nil, srv.URL+"/100mb.test", 1, 3*time.Second)
+	_, _, err := Speed(context.Background(), nil, srv.URL+"/100mb.test", 1, 0, 3*time.Second)
 	if err == nil {
 		t.Fatal("403 必须报错，不能当成 0 字节的正常结果")
 	}
@@ -69,7 +69,7 @@ func TestSpeed5xxIsNotClientError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, _, err := Speed(context.Background(), nil, srv.URL, 1, 3*time.Second)
+	_, _, err := Speed(context.Background(), nil, srv.URL, 1, 0, 3*time.Second)
 	if err == nil {
 		t.Fatal("502 必须报错")
 	}
@@ -97,7 +97,7 @@ func TestSpeedTimeoutIsReportedAsTimeout(t *testing.T) {
 	defer srv.Close()
 
 	start := time.Now()
-	_, _, err := Speed(context.Background(), nil, srv.URL, 1, 400*time.Millisecond)
+	_, _, err := Speed(context.Background(), nil, srv.URL, 1, 0, 400*time.Millisecond)
 	if err == nil {
 		t.Fatal("一直不回响应头必须报超时")
 	}
@@ -123,7 +123,7 @@ func TestSpeedNoBodyIsDistinguishable(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, _, err := Speed(context.Background(), nil, srv.URL, 1, 3*time.Second)
+	_, _, err := Speed(context.Background(), nil, srv.URL, 1, 0, 3*time.Second)
 	if err == nil {
 		t.Fatal("200 但没有任何 body，应当报错而不是算出 0 MB/s")
 	}
@@ -176,7 +176,9 @@ func TestSpeedSamplingWindowNotCutByClientTimeout(t *testing.T) {
 	defer srv.Close()
 
 	// 采样窗口 3s 足够；建链预算只给 1s，且**小于**"首字节 + 传输"的总时长。
-	_, total, err := Speed(context.Background(), nil, srv.URL, 3, 1*time.Second)
+	// 字节上限给 0（不限量）：这条用例要量的是窗口有没有被客户端超时截断，
+	// 加一个闸门只会让结论含糊。
+	_, total, err := Speed(context.Background(), nil, srv.URL, 3, 0, 1*time.Second)
 	if err != nil {
 		t.Fatalf("Speed: %v", err)
 	}
