@@ -154,8 +154,18 @@ func New(cfgPath string) (*App, error) {
 
 	if f, err := os.OpenFile(config.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		a.logFile = f
-		a.logger = log.New(f, "", log.LstdFlags)
+		// 【为什么落盘这条 log.Logger 不带自己的时间戳】行首的时间由 Logf 自己拼
+		// （config.FormatLogTime 的三档格式）。再让 log 包加一个它自己的
+		// "2009/11/10 23:00:00" 就是**同一行两个时间**，而且那个固定格式也不是
+		// 我们要的三档。所以这里 flags 传 0、前缀传空，文件里落下的就是：
+		//     12:08:14 正文
+		a.logger = log.New(f, "", 0)
 	} else {
+		// 兜底走 stderr：这时**保留** LstdFlags，理由有两条 ——
+		//   1. 打开日志文件失败时，stderr 可能就是排障的唯一出口（命令行版会把它打给用户）；
+		//   2. 这条分支只发生在没有 data\ 目录可写的异常情况下，多一个完整日期
+		//      比少一个更有用。代价是行首会有两个时间（log 包的和我们的），
+		//      但**它不会进日志文件**，界面显示的那份也只有我们自己那个前缀。
 		a.logger = log.New(os.Stderr, "", log.LstdFlags)
 	}
 	if hardenErr != nil {
@@ -235,8 +245,22 @@ func (a *App) Notify(level, title, text string) {
 }
 
 // Logf 写日志并广播到界面。
+//
+// 【时间戳加在**这一层**，而不是界面】日志有两个去处：data\picohop.log
+// 与界面的「日志」面板（GetLogs / EventLog 两条路都从这里出去）。在源头加，
+// 两边自然一致；加在界面的话，用户从"打开日志文件"里拿到的还是没有时间的行，
+// 跟界面里看到的两样 —— 而"对着界面上那一行去文件里搜"正是最常见的用法。
+// 【只加这一次】界面**不许**再加一遍：BottomPanel 只是原样渲染取回的行
+// （网络日志那一页才有自己的 fmtNetLine，那是另一个数据源）。
 func (a *App) Logf(format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
+	// 行首时间与正文一起构成这一行的全部内容，所以文件与界面拿到的字符串完全相同。
+	//
+	// 【为什么用 timeNow() 而不是直接 time.Now()】它是本包自己的"现在"
+	// （见 netlog.go 末尾），单测可以替换它，从而把三档边界钉死。
+	// 传进去的两个时间是同一个读数：某一行属于哪一档，就是"相对写这一行的瞬间"算的。
+	now := timeNow()
+	line = config.LogTimePrefix(now, now) + line
 	if a.logger != nil {
 		a.logger.Println(line)
 	}

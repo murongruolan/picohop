@@ -2,11 +2,12 @@
 /**
  * 运行日志抽屉。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Delete, Document, Download } from '@element-plus/icons-vue'
 import { useStore } from '../store'
 import { useUi } from '../ui'
 import api, { notify } from '../api'
+import { useLogAutoScroll } from '../logscroll'
 
 const store = useStore()
 const ui = useUi()
@@ -24,27 +25,26 @@ const visible = computed({
 watch(visible, async (v) => {
   if (v) {
     await store.refreshLogs()
-    scrollToBottom()
-    timer = setInterval(async () => {
-      await store.refreshLogs()
-      scrollToBottom()
-    }, 2000)
+    timer = setInterval(store.refreshLogs, 2000)
   } else if (timer) {
     clearInterval(timer)
     timer = null
   }
 })
 
-watch(
-  () => store.logs.length,
-  () => scrollToBottom(),
+// 抽屉**没有**「自动滚动」开关：它一直是"总是跟到底"的语义，所以第二个参数
+// 恒为 true（别为了对称硬加一个开关，那是另一件事）。
+//
+// 【为什么不能只在打开时滚一次】抽屉是 Element Plus 的过渡动画展开的，
+// 挂载那一帧容器高度还是 0、scrollHeight 也没量出来，此时设 scrollTop 等于没设
+// （日志取回来又是异步的，等它回来时动画往往还在跑）。把时机交给 logscroll 的
+// "滚不动就下一帧再试"之后，"打开即停在最新一行"才是稳的。
+useLogAutoScroll(
+  () => scroller.value,
+  () => true,
+  // 行数（新日志 / 定时拉取到的新行）+ 抽屉是否可见（打开这一下）。
+  [() => store.logs.length, visible],
 )
-
-async function scrollToBottom() {
-  await nextTick()
-  const el = scroller.value
-  if (el) el.scrollTop = el.scrollHeight
-}
 
 async function copyAll() {
   try {

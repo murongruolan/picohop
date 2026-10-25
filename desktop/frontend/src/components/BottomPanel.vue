@@ -8,12 +8,13 @@
  *
  * 文案规则（同一份文档）：只放标签与值，解释一律进 tooltip，不写说明句。
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {ArrowDown, ArrowUp, Search, Delete, CopyDocument} from '@element-plus/icons-vue'
 import { useStore } from '../store'
 import { useUi } from '../ui'
 import api, { notify } from '../api'
 import { formatBytes } from '../columns'
+import { useLogAutoScroll } from '../logscroll'
 import TrafficView from './bottom/TrafficView.vue'
 import SiteTestView from './bottom/SiteTestView.vue'
 import ConnectionsView from './bottom/ConnectionsView.vue'
@@ -337,14 +338,21 @@ function clearCurrent() {
   else store.clearNetworkLogs()
 }
 
-watch(
-  () => sourceLines.value.length,
-  () => {
-    if (!autoScroll.value) return
-    nextTick(() => {
-      if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
-    })
-  },
+// 「自动滚动」开着时，**进入日志页就直接停在最新一行**。
+//
+// 【原来的毛病】这里原来只有一个 `watch(sourceLines.length)` 的滚动：只在
+// "行数变了"时滚，而用户实际遇到的是"面板一展开就有几百行历史日志、行数根本没变"
+// —— 于是进去看到的是最上面那几条，得自己往下拖。所以滚动改由 logscroll.js 统一做，
+// 并把"显示时机"（面板展开、切到日志视图、切换用户/网络页签）也接进去。
+//
+// 【为什么触发条件里没有 autoScroll 本身】开关是在过滤栏里点的，点它的时候
+// 日志框本来就已经在眼前了，语义上也**不该**因为"刚打开开关"就把用户
+// （可能正在翻历史的）视线拽到末尾；跟随从下一条新日志开始生效。
+useLogAutoScroll(
+  () => logBox.value,
+  () => autoScroll.value,
+  // 行数：新日志进来要跟着走；另外三个：显示时机的变化。
+  [() => sourceLines.value.length, open, view, logTab],
 )
 
 // 日志视图一露出来就拉一次；网络日志在被查看时按秒增量拉取。
