@@ -23,7 +23,7 @@
 # 就加 -Shot，截出来的图应当：面板是展开的、高亮在「网站测试」上。
 # ---------------------------------------------------------------------------
 param(
-    [string]$Exe = "",           # 默认为 dist\PicoHop.exe
+    [string]$Exe = "",           # 默认为 dist\PicoHopDev.exe
     [int]$WaitSeconds = 10,      # 每次启动等多久再看（WebView2 冷启动偏慢）
     [switch]$Shot,               # 顺便截图
     [switch]$Force               # 允许杀掉已经在跑的 PicoHop
@@ -34,7 +34,7 @@ $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
-if (-not $Exe) { $Exe = Join-Path $Root 'dist\PicoHop.exe' }
+if (-not $Exe) { $Exe = Join-Path $Root 'dist\PicoHopDev.exe' }
 
 # 断言用的那组偏好：**刻意都不是默认值**（默认是 收起 / logs / 260），
 # 否则"存住了"和"被默认值顶掉了"看起来一模一样。
@@ -74,7 +74,7 @@ if (-not (Test-Path $Exe)) {
     exit 1
 }
 
-$running = @(Get-Process PicoHop -ErrorAction SilentlyContinue)
+$running = @(Get-Process PicoHopDev -ErrorAction SilentlyContinue)
 if ($running.Count -and -not $Force) {
     Write-Host "已经有 PicoHop 在跑（pid: $($running.Id -join ', ')）。" -ForegroundColor Yellow
     Write-Host "本脚本要独占一个实例；请先从托盘退出它，或加 -Force 让脚本杀掉它。" -ForegroundColor Yellow
@@ -136,7 +136,7 @@ function Start-App([string]$DevOpen) {
 }
 
 function Stop-App {
-    Get-Process PicoHop -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() | Out-Null }
+    Get-Process PicoHopDev -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() | Out-Null }
     Start-Sleep -Seconds 2
 }
 

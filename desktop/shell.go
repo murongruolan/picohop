@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -24,8 +26,35 @@ import (
 //   - 主题：runtime.WindowSetDarkTheme(ctx)      → 无对应物，自己调 DwmSetWindowAttribute
 // ---------------------------------------------------------------------------
 
-// 主窗口标题。托盘图标定位、标题栏明暗同步都要按它找窗口，所以集中在这里。
-const mainWindowTitle = "PicoHop"
+// mainWindowTitle 主窗口标题。托盘图标定位、标题栏明暗同步都要按它找窗口，所以集中在这里。
+//
+// 【为什么由可执行文件名推出来】开发版（dist\PicoHopDev.exe）标题带 (dev) 后缀：
+//   - "按标题找窗口"的调试/截图脚本不会误抓使用者正在用的正式版；
+//   - 任务栏与托盘里也能一眼分清哪个是开发版。
+var mainWindowTitle = "PicoHop"
+
+// exeBaseName 当前可执行文件名（不含扩展名）。开发版与正式版靠它区分。
+func exeBaseName() string {
+	if exe, err := os.Executable(); err == nil {
+		return strings.TrimSuffix(filepath.Base(exe), filepath.Ext(exe))
+	}
+	return "PicoHop"
+}
+
+// isDevBuild 可执行文件名不是 PicoHop.exe 就按开发版对待。
+func isDevBuild() bool { return !strings.EqualFold(exeBaseName(), "PicoHop") }
+
+// singleInstanceID 单实例标识，按可执行文件名区分。
+//
+// 【为什么不能写死一个常量】否则调试时启动开发版，会被正式版的单实例锁挡住 ——
+// 它不但起不来，还会去"唤醒"使用者正在用的窗口，等于什么也测不了。
+func singleInstanceID() string { return "picohop-" + strings.ToLower(exeBaseName()) }
+
+func init() {
+	if isDevBuild() {
+		mainWindowTitle = "PicoHop (dev)"
+	}
+}
 
 // setTitleBarTheme 按 system/light/dark 同步主窗口标题栏明暗。
 //

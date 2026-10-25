@@ -24,7 +24,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = Join-Path $root 'dist\PicoHop.exe'
+$exe = Join-Path $root 'dist\PicoHopDev.exe'
 $cfgPath = Join-Path $root 'data\config.json'
 $backup = Join-Path $root 'data\sysproxy-backup.json'
 $logPath = Join-Path $root 'data\picohop.log'
@@ -71,7 +71,7 @@ public class WinINet {
 }
 
 function StopApp {
-  Get-Process PicoHop -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() }
+  Get-Process PicoHopDev -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() }
   Start-Sleep -Seconds 2
 }
 

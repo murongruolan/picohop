@@ -29,7 +29,9 @@ param(
     [string]$Version = "1.1.0",
     [switch]$Cli,
     [switch]$Gui,
-    [switch]$SkipFrontend
+    [switch]$SkipFrontend,
+    # -Dev：产物叫 PicoHopDev.exe / picohop-cli-dev.exe，与使用者正在跑的正式版彻底分开
+    [switch]$Dev
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,10 +49,16 @@ Set-Location $Root
 # ---------------------------------------------------------------------------
 # 命令行版
 # ---------------------------------------------------------------------------
+# 【开发版与正式版必须互不干扰】-Dev 时产物加 Dev 后缀。三处靠可执行文件名区分：
+#   * 窗口标题 "PicoHop (dev)"（shell.go 按 exe 名推）；
+#   * 单实例标识 picohop-picohopdev（否则开发版会被正式版的锁挡住，还会去唤醒它）；
+#   * 调试脚本按进程名清理时只关 PicoHopDev，绝不误伤使用者正在用的正式版。
+$guiName = if ($Dev) { 'PicoHopDev.exe' } else { 'PicoHop.exe' }
+$cliName = if ($Dev) { 'picohop-cli-dev.exe' } else { 'picohop-cli.exe' }
+
 if ($buildCli) {
     $ldflags = "-s -w -X main.Version=$Version"
-    $cliName = 'picohop-cli.exe'
-    Write-Host "[PicoHop] 编译命令行版（version=$Version）……"
+        Write-Host "[PicoHop] 编译命令行版（version=$Version）……"
     go build -trimpath -ldflags $ldflags -o (Join-Path $OutDir $cliName) ./cmd/picohop
     if ($LASTEXITCODE -ne 0) { throw "命令行版编译失败" }
     $size = (Get-Item (Join-Path $OutDir $cliName)).Length
@@ -96,15 +104,15 @@ if ($buildGui) {
 # v3 也没有"运行期设置窗口图标"的 API（WindowsWindow 只有 DisableIcon），只能靠资源节。
 $guiLdflags = "-s -w -H windowsgui -X main.Version=$Version"
     go build -tags "production" -trimpath -buildvcs=false `
-        -ldflags $guiLdflags -o (Join-Path $OutDir 'PicoHop.exe') ./desktop
+        -ldflags $guiLdflags -o (Join-Path $OutDir $guiName) ./desktop
     if ($LASTEXITCODE -ne 0) { throw "图形界面编译失败" }
 
-    $size = (Get-Item (Join-Path $OutDir 'PicoHop.exe')).Length
-    Write-Host "[PicoHop] 完成：dist\PicoHop.exe  ($([math]::Round($size/1MB,2)) MB)"
+    $size = (Get-Item (Join-Path $OutDir $guiName)).Length
+    Write-Host "[PicoHop] 完成：dist\$guiName  ($([math]::Round($size/1MB,2)) MB)"
 }
 
 Set-Location $Root
 Write-Host ""
 Write-Host "[PicoHop] 全部完成。产物在 dist\ 内。"
-Write-Host "  图形界面： dist\PicoHop.exe      （双击运行）"
-Write-Host "  命令行：   dist\picohop-cli.exe  （ls / run / test / fetch / import / express）"
+Write-Host "  图形界面： dist\$guiName      （双击运行）"
+Write-Host "  命令行：   dist\$cliName  （ls / run / test / fetch / import / express）"

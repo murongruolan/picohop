@@ -40,7 +40,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Exe  = Join-Path $Root 'desktop\build\bin\PicoHop.exe'
+$Exe  = Join-Path $Root 'desktop\build\bin\PicoHopDev.exe'
 
 if (-not $Out) {
     $name = if ($Open) { $Open } else { 'main' }
@@ -77,13 +77,13 @@ if (-not $NoBuild -or -not (Test-Path $Exe)) {
 # ---------------------------------------------------------------------------
 # 2. 只留一个实例
 # ---------------------------------------------------------------------------
-Get-Process PicoHop -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() | Out-Null }
+Get-Process PicoHopDev -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() | Out-Null }
 Start-Sleep -Milliseconds 1200
 
 # ---------------------------------------------------------------------------
 # 2.5 数据目录隔离（见文件头的说明）
 #
-# $env: 是**进程级**的，脚本跑完不能留着 —— 否则用户接着双击 dist\PicoHop.exe
+# $env: 是**进程级**的，脚本跑完不能留着 —— 否则用户接着双击 dist\PicoHopDev.exe
 # 会莫名其妙用上截图用的那份配置。所以先记下原值，退出前一定还原。
 # ---------------------------------------------------------------------------
 $prevDataDir = $env:PICOHOP_DATA_DIR

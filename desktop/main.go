@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -69,9 +70,36 @@ func main() {
 	api := NewAPI(parseBootFlag("open"))
 	notif := notifications.New()
 
+	// mainWin 先声明：单实例回调在 application.New 时就注册了，但窗口是后面才建的，
+	// 回调里只能引用这个变量（闭包捕获的是变量本身，回调真正触发时它已经被赋值）。
+	var mainWin *application.WebviewWindow
 	wapp := application.New(application.Options{
 		Name:        "PicoHop",
 		Description: "链式代理",
+
+		// 单实例：已经有程序在跑时，第二次启动不再开新进程，而是把已有窗口叫到前台。
+		//
+		// 【为什么必须有】每个节点都占着一个固定的本地端口。用户把窗口收进托盘后又双击
+		// 一次图标，若放任开出第二个实例，两边会抢同一批端口 —— 后启动的那个一半节点起不来，
+		// 而用户看到的现象是"两个窗口都开着，但有些节点莫名其妙失败"。这里直接唤起旧窗口，
+		// 比弹一句"程序已在运行"省事得多。
+		SingleInstance: &application.SingleInstanceOptions{
+			// 带上可执行文件名：开发版（PicoHopDev.exe）与正式版互不干扰。
+			UniqueID: singleInstanceID(),
+			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
+				if mainWin == nil {
+					return
+				}
+				// Show 管"收进托盘"，UnMinimise 管"最小化"，Focus 提到前台。
+				mainWin.Show()
+				mainWin.UnMinimise()
+				mainWin.Focus()
+				// 只调 Focus，Windows 不保证把它压到其它窗口之上（尤其用户正在别的程序里操作时），
+				// 所以短暂顶置一下再取消：一定跳到眼前，又不会一直霸占最上层。
+				mainWin.SetAlwaysOnTop(true)
+				time.AfterFunc(700*time.Millisecond, func() { mainWin.SetAlwaysOnTop(false) })
+			},
+		},
 		Services: []application.Service{
 			// API 走 ServiceStartup/ServiceShutdown 钩子（见 api.go）
 			application.NewService(api),
@@ -96,7 +124,7 @@ func main() {
 
 	// 刻意做成中等尺寸：这是个"看一眼、点两下"的工具，
 	// 摊满整个屏幕反而难用。信息密度靠列表的列显示来控制。
-	mainWin := wapp.Window.NewWithOptions(application.WebviewWindowOptions{
+	mainWin = wapp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             mainWindowName,
 		Title:            mainWindowTitle,
 		Width:            1180,

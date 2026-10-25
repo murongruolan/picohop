@@ -173,7 +173,7 @@ foreach ($n in $cfg.nodes) {
 Write-Host ""
 Write-Host "[4/4] 停止并确认端口已释放"
 & go run ./cmd/picohop validate -config $Config | Out-Null
-Get-Process picohop -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() | Out-Null }
+Get-Process PicoHopDev -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill() | Out-Null }
 if ($proc -and -not $proc.HasExited) { $proc.Kill() | Out-Null }
 Start-Sleep -Seconds 2
 

@@ -28,6 +28,9 @@ const samples = ref([])
 // 画成多条彩色曲线既不够颜色也不够看，用一个下拉选一条更清楚。
 const pickNode = ref('')
 
+// 正好选中一个节点时，节点下拉里多给一项「所选节点」；多选或不选时为空串，那一项就不显示。
+const selectedOnlyId = computed(() => (store.selectedIds.length === 1 ? store.selectedIds[0] : ''))
+
 // 范围越长、样本越多，就拉得越稀：为了看 1 小时的曲线每 2 秒搬 3600 个样本不值得。
 const POLL_MS = { 60: 2000, 600: 3000, 3600: 10000 }
 let timer = null
@@ -254,6 +257,12 @@ const ranking = computed(() => {
 
         <el-select v-model="pickNode" size="small" class="cp-node-select" placeholder="全部节点">
           <el-option label="全部节点" value="" />
+          <!--
+            只在"正好选中一个节点"时出现（多选或不选都不给）：这时用户十有八九就是想单看
+            这个节点的曲线。值直接取那个节点的 id，走的是和其它选项完全一样的数据路径，
+            下面不需要再判断一次"当前选的是谁"。
+          -->
+          <el-option v-if="selectedOnlyId" label="所选节点" :value="selectedOnlyId" />
           <el-option v-for="n in store.nodes" :key="n.id" :label="n.name" :value="n.id" />
         </el-select>
 
