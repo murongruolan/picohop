@@ -241,7 +241,11 @@ const ranking = computed(() => {
     }))
     .filter((r) => r.total > 0)
     .sort((a, b) => b.total - a.total)
-  return { rows: rows.slice(0, 5), max: Math.max(1, rows.length ? rows[0].total : 1) }
+  // 分母用"今日所有节点流量之和"：于是每条的百分比 = 它占了今天多少，三条加起来正好 100%
+  //（原来是取排行榜第一名的量做分母，只表示"跟头名比有几成"，容易被当成配额或占比）。
+  // 仍然只列前 5 名 —— 这是一份"今日排行"，前 5 之外的点在侧栏里也排不到前面。
+  const sum = rows.reduce((s, r) => s + r.total, 0)
+  return { rows: rows.slice(0, 5), max: Math.max(1, sum), sum }
 })
 </script>
 
@@ -365,7 +369,7 @@ const ranking = computed(() => {
       <div class="cp-rank">
         <div v-for="r in ranking.rows" :key="r.id" class="cp-rank-row">
           <span class="cp-rank-name">{{ r.name }}</span>
-          <span class="cp-rank-bar"><i :style="{ width: (r.total / ranking.max) * 100 + '%' }" /></span>
+          <span class="cp-rank-bar" :title="'今日占比 ' + ((r.total / ranking.max) * 100).toFixed(1) + '%（今日全部节点合计 ' + formatBytes(ranking.sum) + '）'"><i :style="{ width: (r.total / ranking.max) * 100 + '%' }" /></span>
           <span class="cp-rank-num cp-num">{{ formatBytes(r.total) }}</span>
         </div>
         <div v-if="!ranking.rows.length" class="cp-rank-empty">—</div>
