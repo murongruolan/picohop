@@ -37,6 +37,7 @@ import {
   formatBytes,
   formatWhen,
 } from '../columns'
+import { isColumnDragStart } from '../columndrag'
 import { Refresh, Top } from '@element-plus/icons-vue'
 import NodeCell from './NodeCell.vue'
 
@@ -129,13 +130,13 @@ function onHeaderDragEnd(newWidth, oldWidth, column) {
 }
 
 // ------------------------------------------------------------------
-// 列顺序拖拽（长按表头 → 左右拖）
+// 列顺序拖拽（按住表头 → 立刻左右拖）
 // ------------------------------------------------------------------
 /**
  * 【为什么用指针事件，而不是 HTML5 拖放（draggable + dragstart/dragover/drop）】
- *   1. 需求是"长按"才进入排序。原生拖放按住可拖元素移动几像素就自动开始，
- *      想延后只能在 dragstart 里补救，而那时浏览器已经进入拖放状态了；
- *      于是"只想划一下表头"也会被当成重排。
+ *   1. 进入排序的时机要由我们自己说了算（现在是"位移越过容差"）。原生拖放按住
+ *      可拖元素移动几像素就自动开始，想控制只能在 dragstart 里补救，而那时浏览器
+ *      已经进入拖放状态了；于是"只想划一下表头"也会被当成重排。
  *   2. **关键**：列宽拖拽是 Element Plus 用「表头上的 mousemove」(判断指针是否
  *      落在右边缘 8px 内、记下 draggingColumn) + 「同一个 th 的 mousedown」实现的
  *      （见 table-header/event-helper.mjs 的 handleMouseMove/handleMouseDown）。
@@ -143,19 +144,22 @@ function onHeaderDragEnd(newWidth, oldWidth, column) {
  *      preventDefault / stopPropagation，它的列宽逻辑完全不受影响；反过来，
  *      原生 dragstart 一旦抢先开始，浏览器就不再派发 mousemove —— 列宽会当场拖不动。
  *   3. 指针事件能精确划出"从哪儿起不算"：按在右边缘热区里的那一下整个让给列宽，
- *      我们连定时器都不起。
+ *      连状态都不进入。
+ *
+ * 【曾经是"长按 260ms 才认"，现在改成"位移越过 3px 就认"】
+ *   使用者反馈：按下之后和悬浮分不出来（不知道有没有捏住），而且捏住了还要等几秒才动。
+ *   病根是用**时间**当门槛：到点之前既不该有外观变化、也不认指针移动，于是
+ *   "没反馈"和"迟钝"是一回事。改成**位移**门槛后：
+ *     - pointerdown 当场进入"已捏住"态（cp-col-pressing，光标与底色立刻变化）；
+ *     - 指针一旦移过容差就立刻进入拖动，中间没有任何等待；
+ *     - "纯点击不换序"由同一个位移门槛保证：手不抖，位移就是 0，永远够不着门槛。
+ *   判定本身在 src/columndrag.js（纯函数、有单测），这里只管拿坐标和改类名。
  *
  * 监听挂在 NodeTable 自己的容器上做事件代理：表头单元格是 Element Plus 渲染的，
  * 列一变整个 thead 都会重建，逐个 th 绑监听会跟着失效。
  */
 /** 表头单元格类名前缀，与模板里 el-table-column 的 label-class-name 对应。 */
 const COL_CLASS_PREFIX = 'cp-col-'
-/** 长按多久才认。太短会跟"点一下表头"混在一起，太长显得迟钝。 */
-const LONG_PRESS_MS = 260
-/** 长按成立之前允许的指针抖动；超过就认为用户在干别的，撤销这一下。 */
-const PRESS_SLOP_PX = 6
-/** 长按成立后，横向位移越过它才真的进入排序状态（避免"长按了但没拖"就改了顺序）。 */
-const DRAG_START_PX = 4
 /**
  * 表头右边缘这一段归 Element Plus 的列宽热区（它自己的判定是 8px：
  * `rect.right - event.clientX < 8`，且要求列宽 > 12px）。这里取 10px ——
@@ -168,6 +172,11 @@ const RESIZE_HOT_PX = 10
  *
  * 刻意不用 ref：它驱动的只有 DOM 类名和那根竖线，不需要 Vue 重渲染；
  * 排序结果最后一次性写进 store 就够（写 store 会让整张表重排，过程中反复写会闪）。
+ *
+ * 两个布尔位对应三态里的后两态，互斥且不会同时为真：
+ *   pressed —— 指针按在可拖列头上（"已捏住"）。纯点击全程停在这一态，松手就退回去。
+ *   active  —— 位移越过容差、真的在搬这一列。
+ * 中间没有第三个"等待中"态：容差一过不是变成 active，就是整个不认（见 move 处理）。
  */
 const colDrag = {
   key: '',
@@ -176,9 +185,8 @@ const colDrag = {
   startX: 0,
   startY: 0,
   x: 0,
-  armed: false,
+  pressed: false,
   active: false,
-  timer: 0,
 }
 
 /** 插入位置的竖线。挂到 body 上，用视口坐标定位（原因见 placeDropLine）。 */
@@ -271,34 +279,39 @@ function hideDropLine() {
 function startColumnDrag() {
   if (colDrag.active) return
   colDrag.active = true
-  // 半透明表示"这一列正在被搬"：比整列抬起来省事，也不动表头布局
+  // 从"已捏住"升级为"正在搬"：两个类一起只留后者（这一列此刻仍然是品牌色底，
+  // 另外多了描边、阴影和半透明，见样式）。
+  colDrag.th?.classList.remove('cp-col-pressing')
   colDrag.th?.classList.add('cp-col-dragging')
   document.body.classList.add('cp-col-reordering')
   // 直接写 body 的光标，让"正在搬"这件事在指针跑到别的列上时也看得出来。
   // 这个内联值可能被表头 mousemove（列宽那套）改成 col-resize，
-  // 所以真正生效的是上面样式里带 !important 的那条类规则。
+  // 所以真正生效的是样式里带 !important 的那条类规则。
   document.body.style.cursor = 'grabbing'
   hideDropLine()
 }
 
-/** 收掉拖动的全部痕迹与监听。顺序拖拽要么走 pointerup，要么走这里。 */
+/**
+ * 收掉拖动的全部痕迹与监听。顺序拖拽要么走 pointerup、要么走 blur，都到这里。
+ *
+ * 这里**不**判断当前是"已捏住"还是"正在搬"：两个类都无条件摘一遍，
+ * classList.remove 对不存在的类本来就是空操作。少一个分支就少一处"某条路径忘了清"的坑。
+ */
 function endColumnDrag() {
-  clearTimeout(colDrag.timer)
-  colDrag.timer = 0
   window.removeEventListener('pointermove', onHeaderPointerMove, true)
   window.removeEventListener('pointerup', onHeaderPointerUp, true)
   window.removeEventListener('pointercancel', onHeaderPointerUp, true)
   window.removeEventListener('blur', onHeaderDragCancel)
-  if (colDrag.active) {
-    colDrag.th?.classList.remove('cp-col-dragging')
-    document.body.classList.remove('cp-col-reordering')
-    document.body.style.cursor = ''
-  }
+  colDrag.th?.classList.remove('cp-col-pressing')
+  colDrag.th?.classList.remove('cp-col-dragging')
+  document.body.classList.remove('cp-col-reordering')
+  // 清掉自己写过的内联光标：留着会让后续的悬停态（grab）不再生效。
+  document.body.style.cursor = ''
   hideDropLine()
   colDrag.key = ''
   colDrag.th = null
   colDrag.pointerId = -1
-  colDrag.armed = false
+  colDrag.pressed = false
   colDrag.active = false
 }
 
@@ -308,11 +321,14 @@ function endColumnDrag() {
  * 固定三列直接返回（不是"拖了无效"，而是压根不进入这套逻辑）；右边缘热区也直接
  * 返回，把这一整段留给列宽拖拽。
  *
+ * 走到最后就是"已捏住"态：立刻加类，光标与底色当场变化。这一态**不代表**会换序 ——
+ * 只有位移越过容差才会（见 onHeaderPointerMove）。
+ *
  * 注意这里**不** preventDefault、**不** stopPropagation：Element Plus 的列宽靠
  * 紧随 pointerdown 的 mousedown 起步，拦掉它列宽就废了。
  */
 function onHeaderPointerDown(ev) {
-  if (ev.button !== 0 || colDrag.timer || colDrag.armed || colDrag.active) return
+  if (ev.button !== 0 || colDrag.pressed || colDrag.active) return
   const th = ev.target?.closest?.('th')
   if (!th || !wrapRef.value?.contains(th)) return
   const key = headerKeyOf(th)
@@ -325,12 +341,9 @@ function onHeaderPointerDown(ev) {
   colDrag.startX = ev.clientX
   colDrag.startY = ev.clientY
   colDrag.x = ev.clientX
-  colDrag.armed = false
+  colDrag.pressed = true
   colDrag.active = false
-  colDrag.timer = setTimeout(() => {
-    colDrag.timer = 0
-    colDrag.armed = true
-  }, LONG_PRESS_MS)
+  th.classList.add('cp-col-pressing')
 
   // 拖动可能跑出表头甚至出表格，所以监听挂在 window 上（capture：抢在别的
   // pointermove 处理之前拿到坐标）
@@ -352,16 +365,24 @@ function onHeaderPointerMove(ev) {
     return
   }
 
-  const dx = Math.abs(ev.clientX - colDrag.startX)
-  const dy = Math.abs(ev.clientY - colDrag.startY)
-  if (!colDrag.armed) {
-    // 长按还没成立指针就跑了：多半只是滑过表头或在拖列宽，不认这一下
-    if (dx > PRESS_SLOP_PX || dy > PRESS_SLOP_PX) endColumnDrag()
+  // 按下之后第一件要判断的事：这点位移算"开始拖"还是"还没动"。
+  // 纯点击（按下就松、中间没动）永远停在这里，因此不会换序，也不会影响
+  // 表头原有的点击/双击交互。判定是纯函数，容差边界有单测。
+  const start = { x: colDrag.startX, y: colDrag.startY }
+  const current = { x: ev.clientX, y: ev.clientY }
+  if (!isColumnDragStart(start, current)) return
+
+  // 已捏住就立刻进入拖动 —— 不做二次判断、不等时间：
+  // 上面那个容差本身就是"这次到底是不是拖动"的全部门槛。
+  if (colDrag.pressed) {
+    startColumnDrag()
+    placeDropLine(ev.clientX)
     return
   }
-  if (dx < DRAG_START_PX) return
-  startColumnDrag()
-  placeDropLine(ev.clientX)
+
+  // 没捏住却在移动：这一下不是我们的（比如指针只是滑过表头、或在拖列宽）。
+  // 注意这里**不** preventDefault —— 万一是列宽拖拽，拦掉就等于把它弄坏。
+  endColumnDrag()
 }
 
 function onHeaderPointerUp(ev) {
@@ -369,6 +390,8 @@ function onHeaderPointerUp(ev) {
   // 先按当前落点把新顺序算出来，再收痕迹，最后才写 store：
   // 写 store 会让 Element Plus 按新顺序重建表头，收痕迹必须在那之前做完，
   // 否则类名和竖线可能留在已经换位/重建的 DOM 上收不干净。
+  //
+  // 只有 active（真的拖起来过）才算落点；pressed 说明是纯点击，一律不换序。
   let next = null
   if (colDrag.active) {
     const at = insertionAt(colDrag.x)
@@ -903,9 +926,38 @@ onBeforeUnmount(() => {
 /* ------------------------------------------------------------------
    列顺序拖拽的视觉反馈
    ------------------------------------------------------------------ */
-/* 正在被搬走的那一列：半透明，一眼能看出"搬的是它" */
+/*
+ * "已捏住"（pointerdown 到 pointerup 之间，还没开始拖也算）。
+ *
+ * 【为什么按下就要有反馈】使用者反馈原话的意思是"分不清按下和悬浮"，所以这里不能再等
+ * 任何条件：按下那一刻底色就压深一层，配合 styles.css 里的 grabbing 光标，
+ * "捏住了"是当场可见的。它同时也是拖动前的准备态（真开始拖会换挂 .cp-col-dragging）。
+ *
+ * 【右下角那个列宽热区怎么办】这一态里指针若正好滑到右边缘 8px 内，Element Plus 会给
+ * 它自己和子元素写 inline 的 col-resize；这里**不**去抢（没加 !important）——
+ * 那一刻用户要的就是改列宽，让列宽光标露出来反而更诚实。真按下热区根本进不了这一态
+ * （见 onHeaderPointerDown 的最后一道判断）。
+ */
+.cp-table-wrap .el-table__header th.cp-col-pressing {
+  background: var(--cp-brand-soft);
+}
+/*
+ * 正在被搬走的那一列。
+ *
+ * 【为什么不是只有 opacity】原来只做了半透明，使用者反馈"看不出来"。这里叠了三层，
+ * 都用 --cp-* 变量（跟着明暗主题走），且**只改颜色/阴影、不改尺寸** ——
+ * 表头盒子一变形，列宽热区（右边缘 10px）和插入竖线立刻跟着错位：
+ *   - 背景：品牌色淡淡一层，比周围列"亮"一点；
+ *   - 左右描边：给这一列封个边，一眼能框出"搬的是它"；
+ *   - 轻微下沉阴影：像被拎起来了一点，但不至于花哨。
+ * 半透明保留：让下面那层文字的"搬走了"感觉还在。
+ */
 .cp-table-wrap .el-table__header th.cp-col-dragging {
   opacity: 0.45;
+  background: var(--cp-brand-soft);
+  border-left: 1px solid var(--cp-brand);
+  border-right: 1px solid var(--cp-brand);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 12%);
 }
 /*
  * 插入位置的竖线。
@@ -925,11 +977,11 @@ onBeforeUnmount(() => {
 }
 /*
  * 拖动期间禁掉文本选择：否则按住表头往左/往右拖，会把表头文字选中一片蓝。
- * 光标加 !important 是因为 Element Plus 的表头 mousemove 也在写
- * document.body.style.cursor（列宽那套），内联值会盖掉类规则。
+ *
+ * 攥住手的光标放在 styles.css（那里和"悬浮 grab / 固定列 default"写在一起，
+ * 三态光标才读得全）；!important 的原因也写在那边。
  */
 body.cp-col-reordering {
   user-select: none;
-  cursor: grabbing !important;
 }
 </style>

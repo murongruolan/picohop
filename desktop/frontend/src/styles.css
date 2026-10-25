@@ -1175,9 +1175,24 @@ body.cp-float-window .el-overlay-dialog {
  * 固定三列（类型 / 别名 / 本地端口）不能拖，所以单独把它们改回默认光标。
  * 用 grab 而不是 pointer：pointer 表示"点了会有事发生"，而这里是按住拖动。
  *
- * 【为什么不用担心和列宽拖拽打架】右边缘的列宽热区由 Element Plus 在悬停时写
- * **inline style** 的 cursor，inline 优先级高于类选择器，所以那一段仍然是它自己的
- * 列宽光标；拖动过程中也是它写 inline，这里不受影响。
+ * 【三态光标分别挂在哪、为什么不打架】
+ *   1. 悬浮（可拖列头）：就是下面这条 `cursor: grab`。规则写在列头自己的 th 上。
+ *   2. 按下 "已捏住"：组件给**那一个 th** 加 .cp-col-pressing，规则在下面 ——
+ *      只影响被按住的那一列，别的列头照旧是 grab。
+ *   3. 拖动中：组件给 **body** 加 .cp-col-reordering（规则也在下面）。
+ *      cursor 是继承属性，body 上的值会一路传下去，所以指针拖到表格之外、
+ *      拖到别的列头上，整窗都还是攥住的手。
+ *   三者同时最多命中一个（2 与 3 是同一个手势的前后两段：开始拖时组件会先摘掉
+ *   pressing 再挂 dragging），所以不存在两条规则互相争夺的情形。
+ *   右边缘的列宽热区：Element Plus 在悬停到那 8px 内时给它自己**和子元素**写
+ *   **inline** 的 cursor: col-resize（见 table-header/event-helper.mjs 的
+ *   handleMouseMove），inline 声明强于类选择器，所以那一段仍旧是它自己的列宽光标；
+ *   我们这三态都没有用 !important 去抢它（第 3 态抢的是 body 的**内联**值，见下），
+ *   于是"右边缘 10px 内按下直接 return"之外还有这一层保险。
+ *   另外：拖动中那条 body 规则**必须**带 !important —— 列宽那套在同一时刻也往
+ *   document.body.style.cursor 写 col-resize / ""（handleMouseMove / handleMouseOut），
+ *   不加 !important 的类规则会被那条 inline 声明盖掉，"整个窗口攥住手"就会变成
+ *   "整个窗口列宽光标"。
  * --------------------------------------------------------------------------- */
 .cp-table-wrap .el-table__header th[class*='cp-col-'] {
   cursor: grab;
@@ -1186,4 +1201,24 @@ body.cp-float-window .el-overlay-dialog {
 .cp-table-wrap .el-table__header th.cp-col-name,
 .cp-table-wrap .el-table__header th.cp-col-listenPort {
   cursor: default;
+}
+
+/* 三态里的第 2 态（1/2）：指针按在可拖列头上、"已捏住"。
+ * 挂在 th 自己身上（组件在 pointerdown 时加、pointerup 或 blur 时摘）。
+ * 只写光标与底色，不动尺寸 —— 表头宽度一旦变化，列宽热区与插入竖线都会跟着错位。
+ * 【为什么这里不需要 !important】这一态不进入拖动，列宽那套此时只在指针恰好悬停在
+ * 右边缘时给 th 写 inline 的 col-resize；本规则与它是"谁更贴指针谁生效"的关系。 */
+.cp-table-wrap .el-table__header th.cp-col-pressing {
+  cursor: grabbing;
+  background: var(--cp-brand-soft);
+}
+
+/* 三态里的第 2 态（2/2）：拖动期间整窗（含表格之外）都是攥住的手。
+ *
+ * 【!important 是必需的，不是保险】Element Plus 的列宽逻辑（table-header/
+ * event-helper.mjs 的 handleMouseMove/handleMouseOut）往 **document.body.style.cursor**
+ * 写 inline 的 "col-resize" / ""，而 inline 声明强于任何类选择器 —— 少了
+ * !important，拖动一开始光标就会被它改回列宽光标。 */
+body.cp-col-reordering {
+  cursor: grabbing !important;
 }
