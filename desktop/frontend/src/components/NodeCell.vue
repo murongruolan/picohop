@@ -16,6 +16,9 @@ import {
 } from '../columns'
 import { useStore } from '../store'
 import api, { notify } from '../api'
+// 「延迟」列显示的是哪一次测试的结果（真连接 or TCP）——这个判定与排序共用一份，
+// 否则会出现「箭头说升序、屏幕上的数字却不是升序」。见 nodesort.js。
+import { latestLatency } from '../nodesort'
 
 const props = defineProps({
   row: { type: Object, required: true },
@@ -40,14 +43,6 @@ const stateLabel = computed(() => {
   if (props.row.state === 'error') return '错误'
   return props.row.active ? '待启动' : '未激活'
 })
-
-/** 延迟分档着色：<=500 绿 / 其余红（分界线对齐对照客户端，见下面的 latencyClass）。 */
-// 「延迟」列显示最后一次测试的结果：测真连接就显示真连接、测 TCP 就显示 TCP。
-// 用后端给的 latencyKind 判断哪次在后（每次测试都会更新它）。
-function latestLatency(r) {
-  if (!r) return 0
-  return r.latencyKind === 'real' ? r.realMs || 0 : r.latencyMs || 0
-}
 
 /**
  * "上次成功值（已过期）"的提示语。

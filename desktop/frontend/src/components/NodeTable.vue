@@ -25,7 +25,7 @@
  * 组行整行横跨所有列（span-method），所以组头长什么样与用户怎么排列表格列无关。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useStore } from '../store'
+import { GROUP_LIMIT, useStore } from '../store'
 import { useUi } from '../ui'
 import { useActions } from '../actions'
 import {
@@ -38,6 +38,7 @@ import {
   formatWhen,
 } from '../columns'
 import { isColumnDragStart } from '../columndrag'
+import { SORTABLE_KEYS, activeSort, nextSortState, sortRows } from '../nodesort'
 import { Refresh, Top } from '@element-plus/icons-vue'
 import NodeCell from './NodeCell.vue'
 
@@ -177,6 +178,10 @@ const RESIZE_HOT_PX = 10
  *   pressed —— 指针按在可拖列头上（"已捏住"）。纯点击全程停在这一态，松手就退回去。
  *   active  —— 位移越过容差、真的在搬这一列。
  * 中间没有第三个"等待中"态：容差一过不是变成 active，就是整个不认（见 move 处理）。
+ *
+ * settledDrag 是给排序看的第三个布尔位：这次手势**已经**被当成拖动消化掉了。
+ * 它只在下一次 pointerdown 时被清掉 —— 也就是"一直留到下次真正按下新的手势为止"，
+ * 而不是靠一个定时器去猜 click 什么时候来（原因见 handleSortChange）。
  */
 const colDrag = {
   key: '',
@@ -187,6 +192,7 @@ const colDrag = {
   x: 0,
   pressed: false,
   active: false,
+  settledDrag: false,
 }
 
 /** 插入位置的竖线。挂到 body 上，用视口坐标定位（原因见 placeDropLine）。 */
@@ -298,6 +304,12 @@ function startColumnDrag() {
  * classList.remove 对不存在的类本来就是空操作。少一个分支就少一处"某条路径忘了清"的坑。
  */
 function endColumnDrag() {
+  // 【这次手势是不是一次拖动】必须在清零之前问出来：下面几行会把 active 复位，
+  // 之后再判就永远是 false 了。为 true 时说明这一下已经被"换列序"消费掉，
+  // 紧随其后由 click 触发的排序必须吞掉（见 handleSortChange）。
+  // 注意它是**被记住**而不是就地消费：click 什么时候到由浏览器决定，
+  // 这里不能顺手把它清掉（清了就等于没设）。清除发生在下一次 pointerdown。
+  colDrag.settledDrag = colDrag.active
   window.removeEventListener('pointermove', onHeaderPointerMove, true)
   window.removeEventListener('pointerup', onHeaderPointerUp, true)
   window.removeEventListener('pointercancel', onHeaderPointerUp, true)
@@ -316,6 +328,29 @@ function endColumnDrag() {
 }
 
 /**
+ * 任何一次"按在表格容器上"的指针按下：把上一次拖动留下的排序守卫清掉。
+ *
+ * 【为什么单独一个监听，而不是塞进 onHeaderPointerDown】
+ *   那个函数有三条提前 return（固定三列 / 列宽热区 / 不是表头）。守卫若只在那三条
+ *   之外才清，就会出现这种漏网：拖完「延迟」列（守卫置位，而浏览器没补 click）
+ *   之后去点「别名」——别名是固定列，那三条里的一条直接 return，守卫没清，
+ *   于是这一下排序被上一轮的拖动挡掉了，用户看到的是"点了没反应"。
+ *   这里挂在容器上、不受任何条件影响，一次按下必定清一次。
+ *
+ * 【为什么"留到下一次按下"才是最准的时机，而不是定时器/rAF】
+ *   守卫要挡住的是**同一个手势补出来的那次 click**，它一定紧跟 pointerup 到达；
+ *   而下一次 pointerdown 必然在那之后。所以"留到下次按下"既不会提前消失
+ *   （拖完没补 click 的浏览器也挡得住），也不会挡住后面任何一次真实点击。
+ *   用定时器就得去猜 click 何时到达，两头都可能猜错。
+ *
+ * 这个监听不拦事件、不改坐标，只是清一个布尔位，所以列宽那套（靠紧随 pointerdown
+ * 的 mousedown 起步）完全不受影响。
+ */
+function onHeaderPress() {
+  colDrag.settledDrag = false
+}
+
+/**
  * 表头上按下指针。
  *
  * 固定三列直接返回（不是"拖了无效"，而是压根不进入这套逻辑）；右边缘热区也直接
@@ -326,6 +361,10 @@ function endColumnDrag() {
  *
  * 注意这里**不** preventDefault、**不** stopPropagation：Element Plus 的列宽靠
  * 紧随 pointerdown 的 mousedown 起步，拦掉它列宽就废了。
+ *
+ * 这个函数有三条提前 return 的路（固定三列 / 列宽热区 / 不是表头）：所以"新手势开始"
+ * 的清理**不放在这里**，而是放在容器上那个更早触发、且没有分支的 onHeaderPress
+ * （见那里的注释：有分支就会有漏清的路径）。
  */
 function onHeaderPointerDown(ev) {
   if (ev.button !== 0 || colDrag.pressed || colDrag.active) return
@@ -406,6 +445,85 @@ function onHeaderPointerUp(ev) {
 
 function onHeaderDragCancel() {
   endColumnDrag()
+}
+
+// ------------------------------------------------------------------
+// 列名点击排序（别名 / 本地端口 / 延迟 / 速度）
+// ------------------------------------------------------------------
+/**
+ * 【为什么排序状态只放这里，不进 store】
+ *   store.nodes 的顺序是"数据"，而"按哪列排、往哪边排"是"这次看到哪儿了"。
+ *   混在一起的话，第三次点击要"还原"就得再存一份原始顺序，而那份备份会在
+ *   刷新、导入、订阅更新之后立刻过期 —— 还原出来的就成了另一份东西。
+ *   只放一个 ref：关掉排序时行直接从 store 拿原样的那份，还原是无条件的。
+ */
+const sortState = ref({ key: '', order: null })
+
+/**
+ * 真正生效的排序。
+ *
+ * 点过排序的那一列可能被用户隐藏了（列显示是多选），那时必须当作没排序：
+ * 箭头跟着列一起消失，行交回原样。
+ */
+const active = computed(() => activeSort(sortState.value, store.visibleColumns))
+
+/**
+ * 列头箭头的状态。
+ *
+ * 【为什么要绑 default-sort，尽管库只在挂载时读它一次】
+ *   库读它的时机（table-header 里那句 `props.defaultSort` 的 watch）只在**挂载时**
+ *   执行一次，之后箭头完全跟着库自己维护的列 order 走 —— 也就是说这一绑定不是
+ *   驱动箭头的东西（箭头由 sort-change 那条路跟着走），它只是"初始状态"的声明。
+ *   留着它，是为了在任何一次表头重建（比如切列显示）之后，我们的 ref 仍然是
+ *   唯一那份"排的是哪列"的声明；去掉它，箭头就会在一段时间里只剩库的记忆。
+ *   关闭排序（order 为 null）时 prop 给空串：库看到 prop 为空什么都不做，
+ *   而不是去"排一列空列"。
+ */
+const defaultSort = computed(() =>
+  active.value ? { prop: active.value.key, order: active.value.order } : { prop: '', order: null },
+)
+
+/**
+ * 表格真正渲染的行：store 的分组树行，按当前排序**只在组内**重排。
+ *
+ * 分组头是顶层行，它的顺序与身份一律不动（见 nodesort.js 的 sortRows）；
+ * 没有生效中的排序时直接把 store 那一份原样交出去 —— 不复制、不重排，
+ * 所以"第三次点击还原"是无条件的。
+ *
+ * 【为什么要把 GROUP_LIMIT / groupShowAll 传进去】
+ *   组行里的 children 是被 GROUP_LIMIT 砍过的（默认每组只渲染前 200 个）。
+ *   排序必须排在**截断之前**：否则第 201 个节点哪怕延迟最低也永远进不了这一屏，
+ *   排序结果就是错的。所以这里只传"截到几个、哪些组不截"，由 nodesort 先排完整列表
+ *   再截断。不排序时一次都不涉及（走上面那条原样返回的路）。
+ */
+const rows = computed(() =>
+  active.value
+    ? sortRows(store.tableRows, active.value, {
+        limit: GROUP_LIMIT,
+        showAllKeys: store.groupShowAll,
+      })
+    : store.tableRows,
+)
+
+/**
+ * 列头点击后由 Element Plus 告知"排哪列、往哪边"。
+ *
+ * 【为什么"刚拖过列顺序"的那一下要吞掉】
+ *   列头既是"按住拖动换列序"的把手，又是"点击排序"的按钮，浏览器一次
+ *   press-move-release 之后照样会补一个 click。换列序是拖拽手势的**结果**，
+ *   这一下不该再顺带把表排一遍（而且排序图标还会出现在一个刚刚被搬走的列上）。
+ *   所以拖动结束时打一个"这次手势是拖动"的守卫，这里读到就直接返回。
+ *   守卫在**下一次 pointerdown** 时清除（onHeaderPress），而不是用定时器/rAF 去猜
+ *   click 何时到达：拖完没触发 click 的浏览器里，定时器方案的守卫会提前消失；
+ *   而"下一次按下"必然晚于本次手势补出来的那次 click，两头都不会错。
+ *
+ * 【为什么能直接信 order】库给的 order 恰好就是 asc → desc → null 的循环结果，
+ * 点另一列时它还会把旧列的 order 清成 null（事件里会看到旧列的那一次），
+ * 所以我们这里只做"这是哪一列、什么方向"的翻译，不自己数点击次数。
+ */
+function handleSortChange({ prop, order }) {
+  if (colDrag.settledDrag) return
+  sortState.value = nextSortState(sortState.value, prop || '')
 }
 
 function rowClass({ row }) {
@@ -575,7 +693,10 @@ function scrollToGroup(id) {
 }
 
 onMounted(async () => {
-  // 列顺序拖拽（事件代理，见上面 onHeaderPointerDown 的注释）
+  // 列顺序拖拽（事件代理，见上面 onHeaderPointerDown 的注释）。
+  // onHeaderPress 挂同一个事件但**不加条件**，只为清上一次拖动留下的排序守卫，
+  // 所以它先注册（同一个元素上按注册顺序触发）。
+  wrapRef.value?.addEventListener('pointerdown', onHeaderPress)
   wrapRef.value?.addEventListener('pointerdown', onHeaderPointerDown)
   await nextTick()
   const el = scroller()
@@ -592,6 +713,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  wrapRef.value?.removeEventListener('pointerdown', onHeaderPress)
   wrapRef.value?.removeEventListener('pointerdown', onHeaderPointerDown)
   endColumnDrag()
   dropLine?.remove()
@@ -606,7 +728,7 @@ onBeforeUnmount(() => {
   <div ref="wrapRef" class="cp-table-wrap">
     <el-table
       ref="tableRef"
-      :data="store.tableRows"
+      :data="rows"
       height="100%"
       row-key="id"
       :tree-props="{ children: 'children' }"
@@ -614,10 +736,12 @@ onBeforeUnmount(() => {
       :row-class-name="rowClass"
       :cell-class-name="cellClass"
       :span-method="spanMethod"
+      :default-sort="defaultSort"
       @row-click="onRowClick"
       @row-contextmenu="onRowContextMenu"
       @row-dblclick="onRowDblClick"
       @header-dragend="onHeaderDragEnd"
+      @sort-change="handleSortChange"
       border
       allow-drag-last-column
     >
@@ -631,6 +755,7 @@ onBeforeUnmount(() => {
         :align="c.align || 'left'"
         :header-align="c.align || 'left'"
         :label-class-name="'cp-col-' + c.key"
+        :sortable="SORTABLE_KEYS.includes(c.key) ? 'custom' : false"
       >
         <template #default="{ row }">
           <!-- 组行：整行横跨，画成组头 -->
