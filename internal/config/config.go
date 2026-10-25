@@ -94,6 +94,36 @@ const MaxRealTestAttempts = 5
 // 而失败本身**不会**把节点判成无效（见 internal/app/test.go 的测速分支）。
 const DefaultSpeedTestURL = "https://cachefly.cachefly.net/100mb.test"
 
+// SpeedTestFallbackURLs 是「速度」测试在**默认地址也不可用**时依次改用的地址。
+//
+// 【为什么必须是一个列表，而不是再换一条默认地址】实测（2026-10，对真实订阅里
+// kc 分组的 4 个香港节点，同一时刻、同一客户端）：
+//
+//	cachefly.cachefly.net（上一版的默认）—— 1 个节点 200 + **25 字节**的错误页
+//	                                            （算出 0.02 MB/s 的假数字），
+//	                                            另 3 个节点直接 EOF；
+//	speed.cloudflare.com/__down?bytes=…（更早的默认）—— 4 个节点**全部** 403，
+//	                                            而这条在**本机直连**时同样 403；
+//	proof.ovh.net/files/100Mb.dat —— 4 个节点**全部**成功，5.3–7.4 MB/s。
+//
+// 结论不是"再挑一条更好的地址"（那只是把赌注换到另一条线上，下一次它变了一样
+// 会误判成"节点坏了"），而是"**单点依赖**本身就是这个缺陷的根因"。所以默认值
+// 之外留一条短的备用链：默认那条拿不到测速数据时，自动换下一条再试一次。
+//
+// 【顺序与代价】每多试一条就多花一个采样窗口与几十 MiB 流量，所以列表刻意很短，
+// 而且只在"地址的问题"上才会走到（判据见 tester.IsEndpointProblem：4xx、
+// 极小响应、TLS 握手失败、域名解析失败、超时）。节点根本不通时一条都不会多试。
+//
+// 【为什么第一条是 OVH】上表那次实测里唯一在 4 个节点上全部拿到完整 20 MiB 的
+// 地址。它单个主机、不带查询参数、支持 Range（206），这三点正是我们要的。
+// 后面两条按"能拿到数据"的实测顺序排（第二条在 1 个节点上能给 25 字节错误页，
+// 第三条在部分区域可用）。
+var SpeedTestFallbackURLs = []string{
+	"https://proof.ovh.net/files/100Mb.dat",
+	"https://cachefly.cachefly.net/100mb.test",
+	"https://speed.cloudflare.com/__down?bytes=104857600",
+}
+
 // DefaultSpeedTestSeconds 是单节点测速的默认采样时长（秒）。
 //
 // 【为什么从 8 抬到 10】这是照着主流客户端的默认值定的，为的是**两边输入同一批

@@ -181,8 +181,12 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 		start := time.Now()
 		d, err := tester.TCPPing(ctx, n.Server, n.Port, timeout)
 		if err != nil {
-			a.Logf("「%s」TCP 延迟测试失败：%v", n.Name, err)
-			write(true, measured{})
+			// 【为什么日志里要与界面同一句话】以前日志是 Go 的原始错误、界面是
+			// 光秃秃的"失败"，两边都读不出重点。tester.FailReason 同时给出
+			// 分类与原文，两边用同一个函数就不会各说各话。
+			reason, raw := tester.FailReason(err)
+			a.Logf("「%s」TCP 延迟测试失败（%s）：%s", n.Name, reason, raw)
+			write(true, measured{errText: reason + "：" + raw})
 			return
 		}
 		a.Logf("「%s」TCP 延迟 %d ms（%d ms 内完成）", n.Name, d.Milliseconds(), time.Since(start).Milliseconds())
@@ -193,8 +197,11 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 	// 其余三种都要真正把链路建起来
 	chain, err := a.openTestChain(ctx, n)
 	if err != nil {
-		a.Logf("「%s」%s测试失败：无法建立链路：%v", n.Name, testLabel(kind), err)
-		write(true, measured{})
+		// 链路建不起来有两种：本机前置不通（与节点无关）、节点的协议/凭据不对。
+		// 分类照样给出来，用户至少能分辨"是我的前置炸了"还是"这个节点废了"。
+		reason, raw := tester.FailReason(err)
+		a.Logf("「%s」%s测试失败（无法建立链路，%s）：%s", n.Name, testLabel(kind), reason, raw)
+		write(true, measured{errText: "无法建立链路（" + reason + "）：" + raw})
 		return
 	}
 	defer chain.Close()
@@ -232,12 +239,15 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 				tester.DialSummary(samples))
 		}
 		if err != nil {
-			a.Logf("「%s」真连接延迟测试失败：%v", n.Name, err)
+			reason, raw := tester.FailReason(err)
+			a.Logf("「%s」真连接延迟测试失败（%s）：%s", n.Name, reason, raw)
 			// 链路已经建起来了 —— 请求失败说明不了节点无效（可能是目标站点
 			// 不可达/被墙），所以这里记"不算无效"，把之前可能的失败结论清掉。
 			// 但**没有测出数值**，因此不碰 RealMs：上一次测出来的延迟要留着，
 			// 只是标记成"最近一次延迟测试没测出数值"（审查 #19）。
-			write(false, measured{})
+			//
+			// 原因照样交给界面（NodeView.LatencyError）：与测速那一路同一套。
+			write(false, measured{errText: reason + "：" + raw})
 			return
 		}
 		a.Logf("「%s」真连接延迟 %d ms", n.Name, d.Milliseconds())
@@ -253,7 +263,8 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 	case TestExit:
 		res := tester.FetchIP(ctx, dial, "https://api.ipify.org?format=json", n.Name)
 		if !res.OK {
-			a.Logf("「%s」出口 IP 探测失败：%v", n.Name, res.Err)
+			reason, raw := tester.FailReason(res.Err)
+			a.Logf("「%s」出口 IP 探测失败（%s）：%s", n.Name, reason, raw)
 			// 同上：出口 IP 查不到 ≠ 节点不可用（查询服务本身也可能不通）。
 			write(false, measured{})
 			return
@@ -297,22 +308,20 @@ func speedTestSetup(secs int) time.Duration {
 	return d
 }
 
-// shouldFallbackSpeedTest 判断"配置的测速地址失败之后，要不要用兜底地址再试一次"。
+// shouldFallbackSpeedTest 判断"这次测速失败之后，要不要换一个测速地址再试一次"。
 //
-// 【为什么只有 4xx 才兜底】4xx 的含义很确定：请求**已经到达对端**、对端明确拒绝了
-// 它 —— 网络是通的，问题出在"这个地址本身"，换一个地址重试是有意义的一次尝试
-// （用户遇到的那次 403 正是这个情形）。其余失败一律不兜底，因为归属无法判断：
+// 【判据为什么是 tester.IsEndpointProblem】4xx 只是"这个地址不可用"的一种形态。
+// 实测（2026-10，4 个真实香港节点）里更常见的是另外两种，它们同样是地址的问题、
+// 同样该换地址而不是怪节点：
 //
-//	超时 / 连不上 / DNS 失败 —— 可能是节点、可能是本机网络、也可能是对端；
-//	5xx                    —— 对端自己出错，换个地址只是碰运气。
+//	200 + 25 字节的自定义错误页（默认地址 cachefly 在 1 个节点上的形态）；
+//	TLS 握手阶段失败 / 域名解析失败 / 超时（另 3 个节点上的形态）。
 //
-// 在这些情况下再花一整个采样窗口去打第二条地址，会把一次 20 多秒的测试变成
-// 40 多秒，却并没有让结论更可信 —— 用户不如直接看到真正的原因（这也正是本缺陷的
-// 另一半诉求：失败原因要看得见）。
+// 反过来，"连接被拒绝""连接被中断"这类在"地址的问题"与"节点的问题"之间没有
+// 可判定的倾向时**不**兜底：每次重试都要多花一个采样窗口与几十 MiB 流量，
+// 而结论不会更可信 —— 用户要的是原因本身（这也正是本缺陷的另一半诉求）。
 //
-// 【为什么只做一次】"4xx"这个判据本身就足够确定：两条地址都 4xx 就是"两个地址都
-// 不可用"，反复换地址只是拖时间，不会有新信息。地址本来就是兜底地址时也不兜底
-// （那等于用同一个地址再打一次）。
+// 地址本来就是兜底地址时也不兜底（那等于用同一个地址再打一次）。
 func shouldFallbackSpeedTest(err error, cfgURL, fallbackURL string) bool {
 	if err == nil {
 		return false
@@ -323,7 +332,7 @@ func shouldFallbackSpeedTest(err error, cfgURL, fallbackURL string) bool {
 	if strings.TrimSpace(cfgURL) == strings.TrimSpace(fallbackURL) {
 		return false
 	}
-	return tester.IsClientStatusError(err)
+	return tester.IsEndpointProblem(err)
 }
 
 // speedTestRun 解析测速参数（时长、字节上限、地址、建链预算）后交给 speedTestWith。
@@ -354,41 +363,98 @@ func (a *App) speedTestRun(ctx context.Context, n config.Node, dial tester.DialF
 	if url == "" {
 		url = fallbackURL
 	}
-	a.speedTestWith(ctx, n, dial, url, fallbackURL, secs, maxMiB, speedTestSetup(secs))
+	// 【为什么还要把备用链补进来】只留一条兜底地址时，那一条自己失效（实测：
+	// cachefly 现在对部分节点只回 25 字节错误页）就会让每一个节点都报"测速失败" ——
+	// 用户据此以为整批节点都坏了。补上 config.SpeedTestFallbackURLs 里其余的候选，
+	// 一条地址的变化就不再等于"一次全盘误判"。
+	candidates := append([]string{fallbackURL}, otherFallbacks(fallbackURL)...)
+	a.speedTestWith(ctx, n, dial, url, candidates, secs, maxMiB, speedTestSetup(secs))
 }
 
-// speedTestWith 采样下载一次（必要时兜底一次），并把结论写回节点。
+// otherFallbacks 返回"默认地址之外"的备用地址，顺序与配置一致。
+//
+// 【为什么要把默认地址排掉】它已经在第一位（就是 fallbackURL 自己），再排一次
+// 等于用同一个地址白打一遍 —— 多花一整个采样窗口和几十 MiB 流量。
+func otherFallbacks(primary string) []string {
+	out := make([]string, 0, len(config.SpeedTestFallbackURLs))
+	for _, u := range config.SpeedTestFallbackURLs {
+		if strings.TrimSpace(u) == strings.TrimSpace(primary) {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+// speedTestWith 采样下载一次（必要时改换测速地址再试），并把结论写回节点。
 //
 // maxMiB 是每个节点的字节上限（MiB），两道闸门里"省流量"的那一道 —— 见
 // tester.Speed 的说明与 config.DefaultSpeedTestMaxMiB。
-func (a *App) speedTestWith(ctx context.Context, n config.Node, dial tester.DialFunc, url, fallbackURL string, secs, maxMiB int, setup time.Duration) {
+//
+// fallbacks 是"配置的地址不可用时依次改用的地址"。除了第一个（调用方给的默认
+// 地址），后面的候选来自 config.SpeedTestFallbackURLs —— 只有判据认为"这次失败
+// 是地址的问题"时才继续（见 shouldFallbackSpeedTest），节点不通时一条都不会多试。
+func (a *App) speedTestWith(ctx context.Context, n config.Node, dial tester.DialFunc, url string, fallbacks []string, secs, maxMiB int, setup time.Duration) {
 	maxBytes := int64(maxMiB) * 1024 * 1024
 	mbps, total, err := tester.Speed(ctx, dial, url, secs, maxBytes, setup)
-	if shouldFallbackSpeedTest(err, url, fallbackURL) {
-		a.Logf("「%s」配置的测速地址 %s 不可用（%v），已改用默认地址 %s 重试一次",
-			n.Name, url, err, fallbackURL)
-		// 兜底只做一次：失败就到此为止（见 shouldFallbackSpeedTest 的注释）。
-		cfgErr := err
-		mbps, total, err = tester.Speed(ctx, dial, fallbackURL, secs, maxBytes, setup)
-		if err != nil {
-			// 两条地址都失败时把两条原因都带上：只报后一条的话，用户换回默认
-			// 地址之后仍然不知道原来那条错在哪 —— 而"原来那条为什么不可用"
-			// 恰恰是他要判断"该不该改设置"的依据。
-			err = fmt.Errorf("配置的地址失败（%v）；默认地址也失败（%w）", cfgErr, err)
-		}
+	// 【两份错误分开留】第一条是"配置的地址"为什么不可用（用户要据此决定
+	// 该不该改设置），后面的是各备用地址的结果（他要据此判断还有没有得救）。
+	cfgErr := err
+	type attempt struct {
+		url string
+		err error
 	}
+	others := make([]attempt, 0, len(fallbacks))
+
+	// 排掉重复：等于当前地址的候选、以及前面已经试过的候选，都不再白打一遍。
+	seen := map[string]bool{strings.TrimSpace(url): true}
+	for _, fb := range fallbacks {
+		fb = strings.TrimSpace(fb)
+		if fb == "" || seen[fb] {
+			continue
+		}
+		if err == nil {
+			break // 已经拿到结果，不再打其它地址
+		}
+		// 判据看的是"当前这次失败"与"即将要试的那个地址"。
+		if !shouldFallbackSpeedTest(err, url, fb) {
+			break // 归属不可判定：如实报原因，不再多花一个窗口
+		}
+		a.Logf("「%s」测速地址 %s 不可用（%v），已改用 %s 重试一次", n.Name, url, err, fb)
+		seen[fb] = true
+		nextMbps, nextTotal, nextErr := tester.Speed(ctx, dial, fb, secs, maxBytes, setup)
+		if nextErr == nil {
+			mbps, total, err = nextMbps, nextTotal, nil
+			others = append(others, attempt{url: fb, err: nil})
+			break
+		}
+		others = append(others, attempt{url: fb, err: nextErr})
+		err = nextErr
+	}
+
 	if err != nil {
-		a.Logf("「%s」速度测试失败：%v", n.Name, err)
+		// 【两条原因都要带上】只报最后一条的话，用户换回默认地址之后仍然不知道
+		// 原来那条错在哪 —— 而"原来那条为什么不可用"恰恰是他要判断"该不该改设置"
+		// 的依据。所以：配置的地址失败（原文）+ 各备用地址的结果（各自的原因）。
+		msg := fmt.Sprintf("配置的地址失败（%v）", cfgErr)
+		if len(others) > 0 {
+			parts := make([]string, 0, len(others))
+			for _, o := range others {
+				parts = append(parts, fmt.Sprintf("%s：%v", o.url, o.err))
+			}
+			msg += "；备用地址也都不行（" + strings.Join(parts, "；") + "）"
+		}
+		a.Logf("「%s」速度测试失败：%s", n.Name, msg)
 		// 【失败 ≠ 节点无效】与真连接那条路同一判据：链路已经建起来了，测速失败
-		// 只说明**这个测速地址**这次没给数据 —— 403/451（对端拒绝）、超时、对端
-		// 限速都可能，而这些都是"目标站或网络"的结论，推不出"节点连不上"。
-		// 所以这里记 unreachable=false（与上面真连接失败时写的一样）。
+		// 只说明**这些测速地址**这次没给数据 —— 403/451（对端拒绝）、超时、对端
+		// 限速、返回错误页都可能，而这些都是"目标站或网络"的结论，推不出
+		// "节点连不上"。所以这里记 unreachable=false（与真连接失败时写的一样）。
 		//
 		// 【也不碰上次测出来的速度】失败路径统一传 m.ok == false，updateTest 据此
 		// 保留旧的 SpeedMBps、只把 SpeedFailed 立起来（审查 #19）—— 数据没了，
 		// 用户只能重测，而重测又要再走一次链路。失败原因经 m.errText 交给界面，
 		// 让"失败"两个字有得悬停。
-		a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{errText: err.Error()})
+		a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{errText: msg})
 		return
 	}
 	// 日志里的下载量用实际字节数：撞上字节上限时它会正好落在那个上限附近，
@@ -533,8 +599,10 @@ func (a *App) updateTest(id, kind string, unreachable bool, m measured) {
 				node.LatencyKind = "tcp"
 				node.LatencyAt = now
 				node.LatencyFailed = false
+				delete(a.latencyErrs, id)
 			} else {
 				node.LatencyFailed = true
+				a.setLatencyErr(id, m.errText)
 			}
 		case TestReal:
 			if m.ok {
@@ -542,8 +610,10 @@ func (a *App) updateTest(id, kind string, unreachable bool, m measured) {
 				node.LatencyKind = "real"
 				node.LatencyAt = now
 				node.LatencyFailed = false
+				delete(a.latencyErrs, id)
 			} else {
 				node.LatencyFailed = true
+				a.setLatencyErr(id, m.errText)
 			}
 		case TestSpeed:
 			if m.ok {
@@ -556,13 +626,9 @@ func (a *App) updateTest(id, kind string, unreachable bool, m measured) {
 			} else {
 				node.SpeedFailed = true
 				// 失败原因交给界面（见 NodeView.SpeedError）：只有"失败"两个字，
-				// 用户没有任何可行动的信息。空原因不写，让界面退回通用提示。
-				if m.errText != "" {
-					if a.speedErrs == nil {
-						a.speedErrs = map[string]string{}
-					}
-					a.speedErrs[id] = m.errText
-				}
+				// 用户没有任何可行动的信息。空原因不写，让界面退回通用提示
+				// （与延迟那一族共用同一套 "空原因不清旧值" 规则）。
+				a.setSpeedErr(id, m.errText)
 			}
 		case TestExit:
 			// 【出口 IP 刻意不做"上次成功值"】它是"当前的实际出口"，探测失败时
@@ -581,6 +647,33 @@ func (a *App) updateTest(id, kind string, unreachable bool, m measured) {
 	}
 	a.mu.Unlock()
 	a.emit(EventTestDone, id+"\x00"+kind)
+}
+
+// setLatencyErr / setSpeedErr 记下"这次测试为什么没测出数值"，供界面悬停。
+//
+// 【空原因不清旧值】只有在**这次拿到了原因**时才写。写空的会把上一次有用的原因
+// 抹掉，用户下次看到"失败"就又没得看了 —— 而"上一次为什么失败"往往正是他
+// 此刻要判断"这个节点到底能不能用"的依据。
+//
+// 调用者必须已经持有 a.mu（它们由 updateTest 在锁内调用）。
+func (a *App) setLatencyErr(id, errText string) {
+	if errText == "" {
+		return
+	}
+	if a.latencyErrs == nil {
+		a.latencyErrs = map[string]string{}
+	}
+	a.latencyErrs[id] = errText
+}
+
+func (a *App) setSpeedErr(id, errText string) {
+	if errText == "" {
+		return
+	}
+	if a.speedErrs == nil {
+		a.speedErrs = map[string]string{}
+	}
+	a.speedErrs[id] = errText
 }
 
 // TestFront 直接经全局前置代理访问公网 IP 查询服务，返回前置的出口 IP。

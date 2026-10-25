@@ -10,12 +10,14 @@ package tester
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"regexp"
@@ -80,18 +82,148 @@ func statusErrorOf(resp *http.Response, rawURL string) error {
 	return &StatusError{Code: resp.StatusCode, Status: resp.Status, URL: rawURL}
 }
 
+// ReadExpectationError 表示"响应读完了，但拿到的数据与申请的量差得太远"。
+//
+// 【为什么要单独一个类型】它不是网络层错误（连接是好的、状态码甚至可能是 200），
+// 但同样必须能分辨：实测里默认测速地址在部分真实节点上返回 200 + 25 字节的
+// 自定义错误页（原文 `CFS 1124`）。旧代码把它当成一次成功的下载，算出一个
+// 荒唐的大速度（25 字节 ÷ 1ms 下限）；而按"节点不通"报错又会把用户引到错误方向。
+// 类型化之后，调用方既能据它换地址重试，又能据它说"是地址的问题"。
+type ReadExpectationError struct {
+	URL      string // 出问题的地址
+	Got      int64  // 实收字节数
+	Expected int64  // 申请（上限）字节数
+}
+
+func (e *ReadExpectationError) Error() string {
+	return fmt.Sprintf("测试地址 %s 只返回了 %d 字节（申请 %d 字节），像是错误页或占位内容而不是测速文件；请换一个真正提供大文件的测速地址",
+		e.URL, e.Got, e.Expected)
+}
+
+// IsStubLikeError 判断错误是不是"这个地址返回了错误页/占位内容，或直接拒绝"，
+// 与"节点或链路根本不通"完全不同 —— 这两种原因必须分开展示，因为用户该做的事
+// 一个是"换地址"、另一个是"换节点"。
+//
+// 判据只有两条，都是确定性的类型：
+//   - *StatusError：4xx，请求到达了对端、对端明确拒绝（这是最早那版就有的判据）；
+//   - *ReadExpectationError：200，但实收字节数远少于申请量（实测形态：
+//     默认测速地址在部分节点上返回 200 + 25 字节的自定义错误页）。
+//
+// 刻意**不**把超时/TLS/连接被中断并进来：那几种在"地址的问题"与"节点的问题"
+// 之间没有可判定的倾向，混进来只会让用户更糊涂。
+func IsStubLikeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsClientStatusError(err) {
+		return true
+	}
+	var tiny *ReadExpectationError
+	return errors.As(err, &tiny)
+}
+
+// IsTLSProblem 判断错误是不是"TLS 层建不起来"（两种形态：对端回的压根不是
+// TLS，或走完了 TLS 握手阶段但没能成功）。
+//
+// 【为什么要有这个导出的判据】分类文案（netFailReason）与"要不要换地址重试"
+// （IsEndpointProblem）都必须认同一件事。让它们共用这一个函数，才不会出现
+// "界面上写着 TLS 握手失败、却因为判据不同而不去换地址"这种自相矛盾。
+func IsTLSProblem(err error) bool {
+	if err == nil {
+		return false
+	}
+	var tlsPhase *TLSPhaseError
+	if errors.As(err, &tlsPhase) {
+		return true
+	}
+	return isTLSHandshakeFail(err)
+}
+
+// IsEndpointProblem 判断这次失败之后"**换个测速地址再试一次**"有没有意义。
+//
+// 这让"测速失败"不再是一句话：地址的问题可以被换地址消掉，节点的问题不能。
+// 判据（每条都能用类型认出来，不匹配文案）：
+//
+//	地址的问题（换地址有意义）：
+//	  4xx / 极小响应      —— 地址本身不可用（见 IsStubLikeError）；
+//	  TLS 层建不起来      —— 见 IsTLSProblem，换一个站点常常就好；
+//	  *net.DNSError      —— **这个域名**解析不了，别的域名可能没问题；
+//	  超时                —— 无法归因，但换地址是唯一还能试的动作；
+//	  连接被中断          —— **链路已经建立过**（本次已经连上了对端），所以
+//	                        这次失败分不出是"这条线路对某个站点不行"还是
+//	                        "节点整体不行"，而换一个地址就能给出答案。
+//
+//	不是地址的问题（换地址没有意义，只会多花一个采样窗口与几十 MiB 流量）：
+//	  连接被拒绝          —— 端口没人监听，任何地址都会失败；
+//	  拨号失败            —— TCP 层就没通（不可达、网络不可达），同上；
+//	  无法建立链路        —— 前置/协议栈的问题，同上。
+//
+// 【为什么"连接被中断"要放在有意义的一边】实测（2026-10，4 个真实香港节点）：
+// 同一个健康节点对某一家 CDN 只回 25 字节错误页或直接 EOF，换一个地址立刻拿到
+// 完整 20 MiB 并从 5.3 提到 7.4 MB/s。那时候"测速失败"让用户以为节点坏了，
+// 而实际上只是那一条地址不行 —— 多试一条地址就能把这件事说清楚。
+func IsEndpointProblem(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsStubLikeError(err) || IsTLSProblem(err) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	// 【必须先排掉这三类，再判超时】http.Client 返回的是 *url.Error，而它为了
+	// 兼容老代码**始终**实现 net.Error 接口（Timeout 只是转发内层）。所以
+	// `errors.As(err, &netErr) && netErr.Timeout()` 并不等于"真的超时" ——
+	// 不先排掉这些更具体的形态，它们就会统统掉进超时那条分支。
+	if isConnRefused(err) || IsDialFailure(err) {
+		return false
+	}
+	// 连接被中断：链路建立过，换地址能给出答案（见上面的理由）。
+	if isConnDropped(err) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// IsDialFailure 表示"TCP 层就没连上"（拨号失败、地址不可达、网络不可达…）。
+//
+// 【为什么要认出 dial 这一步】"连接被中断"与"拨号失败"都会带 *net.OpError，
+// 但含义相反：前者说明**已经连上过**（所以值得换一个目标再试），后者说明这台
+// 服务器根本连不上（换目标没有意义）。net.OpError.Op 正好把这两者分开。
+func IsDialFailure(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if op, ok := e.(*net.OpError); ok && op.Op == "dial" {
+			return true
+		}
+	}
+	return false
+}
+
 // netFailReason 把网络层失败翻译成一句能区分的短说明。
 //
 // 【为什么非分不可】界面上这一格只有一个悬停提示。直接摊 Go 的原始错误串
 // （`Get "https://…": dial tcp: lookup x: no such host`）用户得自己从里面找重点，
-// 而这三类的处置动作完全不同：超时 → 换节点或加大超时；域名解析失败 → 查 DNS；
-// 连接被拒绝 → 目标端口/地址写错了。分开之后一眼就能判断该改什么。
+// 而这几类的处置动作完全不同：超时 → 换节点或加大超时；域名解析失败 → 查 DNS；
+// 连接被拒绝 → 目标端口/地址写错了；TLS 握手失败 → 这个地址的 HTTPS 建不起来
+// （换一个测速地址，或改用明文 HTTP 试试）；连接被中断 → 对端/中间设备把已经
+// 建立的连接掐了（常见于"给了一点数据就断"，与"从头就连不上"不是一回事）。
 //
-// 判据全部走类型/接口（net.Error、*net.DNSError、syscall.Errno），不去匹配
-// 错误字符串 —— 文案会随 Go 版本与系统语言变，字符串匹配迟早失效。
+// 判据以类型/接口为主（net.Error、*net.DNSError、*tls.RecordHeaderError、
+// syscall.Errno），只有两处必须看文案，且都是 Go 源码里的**常量**而不是系统
+// 本地化文案：`server gave HTTP response to HTTPS client`，以及 Windows 的
+// `远程主机强迫关闭…`（它只是 errno 之外的兜底）。
 func netFailReason(err error) string {
 	if err == nil {
 		return "未知原因"
+	}
+	// 【取消要排在超时前面】用户点"停止"之后 ctx 被取消，错误可能是
+	// context.Canceled，也可能是被取消引发的 net.Error 超时。不先认这一条，
+	// 界面上会把"你自己点的停止"说成"超时"。
+	if errors.Is(err, context.Canceled) {
+		return "测试已取消"
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
 		return "超时"
@@ -109,6 +241,34 @@ func netFailReason(err error) string {
 	}
 	if isConnRefused(err) {
 		return "连接被拒绝"
+	}
+	if isTLSCertFail(err) {
+		// 证书校验失败与"拓扑不通"是两件事：链路是通的，是这个出口给的证书
+		// 不被信任（自签、域名不匹配、过期）。混进"连接失败"里用户查不出来。
+		return "TLS 证书校验失败"
+	}
+	// 【顺序有讲究】这两条 TLS 判据都排在 isConnDropped 之前：TLS 阶段拿到的
+	// EOF 说的是"HTTPS 建不起来"，而不是泛泛的"连接被中断"。
+	//
+	// 两种形态分开说，因为用户该做的事不同：
+	//   - 对端回的**根本不是 TLS**（明文 HTTP 响应 / 错误的记录头）→ 介质是通的，
+	//     是**这个地址**写错了协议，提示指向"检查地址"；
+	//   - 走完了 TLS 握手阶段但没成功 → 提示指向"换地址，或改用明文 HTTP"。
+	if isTLSHandshakeFail(err) {
+		return "TLS 握手失败（这个地址不是 HTTPS 端点）"
+	}
+	var tlsPhase *TLSPhaseError
+	if errors.As(err, &tlsPhase) {
+		// 【这一类就是使用者遇到的那种】TLS 握手建到一半就没了。这句话要给出
+		// 两条能行动的路：换地址，或改用明文 HTTP —— 实测里确实有节点只对
+		// 明文 HTTP 可用（大流量 HTTPS 被掐）。
+		return "TLS 握手失败（这个地址的 HTTPS 建不起来；换一个测速地址，或改用明文 HTTP 试试）"
+	}
+	if isConnDropped(err) {
+		// 已经连上、甚至已经传了一部分数据，然后被对端/中间设备掐断。
+		// 与"从头就连不上"（连接失败）必须分开：前者换测速地址或许能好，
+		// 后者这个节点根本没通。
+		return "连接被中断"
 	}
 	return "连接失败"
 }
@@ -134,6 +294,134 @@ func isConnRefused(err error) bool {
 	}
 	var errno syscall.Errno
 	return errors.As(err, &errno) && uintptr(errno) == wsaConnRefused
+}
+
+// wsaConnReset / wsaConnAborted 是 Winsock 的连接被重置/被中止。
+//
+// 【为什么与 wsaConnRefused 同一套理由】Windows 上 syscall.ECONNRESET 同样是
+// Go 自己发明的值，errors.Is(err, syscall.ECONNRESET) 对 Winsock 的 10054 恒为
+// false。实测（本项目 Windows 环境）：
+//
+//	err = read tcp 127.0.0.1:8412->1.2.3.4:443: wsarecv: 远程主机强迫关闭了一个现有的连接。
+//	syscall.Errno(err) = 10054（不是 syscall.ECONNRESET 那个值）
+//
+// 国内网络里"远程主机强迫关闭了一个现有的连接"正是被中间设备重置的典型文本，
+// 所以这里必须认这个数字，否则它会被归到泛泛的"连接失败"。
+const (
+	wsaConnReset   = 10054
+	wsaConnAborted = 10053
+)
+
+// isConnDropped 判断错误是不是"连接已经建立之后被掐断"。
+func isConnDropped(err error) bool {
+	// io.EOF：对端干干净净地关闭（TLS 握手刚开始就 EOF 是最常见的一种）。
+	// io.ErrUnexpectedEOF：读到一半就没了。
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch uintptr(errno) {
+		case wsaConnReset, wsaConnAborted:
+			return true
+		}
+	}
+	// 【最后才看文本，而且只看这一种】Windows 上"远程主机强迫关闭了一个现有的
+	// 连接"这句话由系统本地化，类型上只是一个普通 errno；上面已经把 errno 认完了，
+	// 这一条是给"错误被上游包成非 errno 类型"的情况兜底（例如某些 io 包装）。
+	msg := err.Error()
+	return strings.Contains(msg, "forcibly closed by the remote host") ||
+		strings.Contains(msg, "远程主机强迫关闭")
+}
+
+// isTLSCertFail 判断错误是不是"TLS 握手完成了，但证书不被信任"。
+//
+// 与 isTLSHandshakeFail 分开：证书类错误的处置是"查这个出口给的证书"，
+// 而握手建不起来的处置是"换一个地址、或改用明文 HTTP"。两者混起来用户查不出方向。
+func isTLSCertFail(err error) bool {
+	var (
+		unknownAuthority x509.UnknownAuthorityError
+		hostnameErr      x509.HostnameError
+		invalidCert      x509.CertificateInvalidError
+	)
+	if errors.As(err, &unknownAuthority) || errors.As(err, &hostnameErr) || errors.As(err, &invalidCert) {
+		return true
+	}
+	return errors.Is(err, x509.ErrUnsupportedAlgorithm)
+}
+
+// isTLSHandshakeFail 判断错误是不是 crypto/tls **自己判定**的失败（第一个字节
+// 不像 TLS 记录头），或 net/http 判定的"这个服务端只说明文 HTTP"。
+//
+// 【为什么这里只认一种类型 + 一条常量文案】Go 在握手中途收到对端告警时，会把
+// tls.AlertError 包进一个**未导出**的 permanentError 里再交给调用方，
+// errors.As(err, &alert) 拿不到 —— 本项目实测：
+//
+//	(&tls.Client).Handshake 返回 *tls.permanentError："remote error: tls: protocol version not supported"
+//
+// 所以"握手阶段失败"这件事主要靠 httptrace 的阶段信息判断（见 TLSPhaseError 与
+// speedTrace），这里只兜住两种有确定判据的形态。刻意**不**加
+// `strings.HasPrefix(err, "tls: ")` 那种宽泛的文案判据：措辞会随 Go 版本变。
+func isTLSHandshakeFail(err error) bool {
+	var rec tls.RecordHeaderError
+	if errors.As(err, &rec) {
+		return true
+	}
+	return strings.Contains(err.Error(), httpToHTTPSClientMarker)
+}
+
+// TLSPhaseError 表示"失败发生在 TLS 握手阶段"。
+//
+// 【为什么需要一个显式的类型】同一条 `EOF`，发生在 TLS 握手阶段与发生在读完
+// 响应头之后，对用户的意义完全不同：
+//
+//	握手阶段 EOF —— 这个节点/线路对 HTTPS 不可用（明文 HTTP 可能仍然能用）；
+//	读 body 中断   —— 连接已经建立并传了数据，是被中途掐断的。
+//
+// httptrace 能准确告诉我们失败发生在哪个阶段，而错误类型不能（见
+// isTLSHandshakeFail 的注释）。所以把阶段信息包进错误里，交给 FailReason 归类。
+type TLSPhaseError struct {
+	// Addr 是失败时的目标地址（可能被上游包过，仅供核对，不用于判据）。
+	Addr string
+	// Err 是原始错误。
+	Err error
+}
+
+func (e *TLSPhaseError) Error() string {
+	if e.Addr == "" {
+		return fmt.Sprintf("TLS 握手阶段失败：%v", e.Err)
+	}
+	return fmt.Sprintf("TLS 握手阶段失败（目标 %s）：%v", e.Addr, e.Err)
+}
+
+func (e *TLSPhaseError) Unwrap() error { return e.Err }
+
+// httpToHTTPSClientMarker 是 Go 在"服务端给 HTTPS 客户端回了一个明文 HTTP 响应"
+// 时写死的常量文案（net/http/transport.go: "http: server gave HTTP response to
+// HTTPS client"）。
+//
+// 【为什么这一条必须看文案】那个错误由 net/http 在 TLS 层之上发出，类型是
+// errors.New 出来的普通错误，没有任何可判定的类型；而它恰恰是一种很常见、
+// 而且必须说清楚的形态：**这个地址只有明文 HTTP，不能用于 HTTPS**。
+// 原文是 Go 源码里的常量、不是系统本地化文案，所以按文案认出它是可靠的。
+const httpToHTTPSClientMarker = "server gave HTTP response to HTTPS client"
+
+// FailReason 把一次失败的**原始错误**翻成"分类 + 原文"两段，供界面与日志使用。
+//
+// 【为什么返回两段而不是一句话】用户要的是"能行动"（分类）与"能核对"（原文）。
+// 只给分类，出了问题没法追；只给原文，用户不知道该怎么办。两段都从同一个函数
+// 出来，界面与日志就不会各说各话。
+func FailReason(err error) (reason string, raw string) {
+	if err == nil {
+		return "", ""
+	}
+	return netFailReason(err), err.Error()
 }
 
 // ------------------------------------------------------------------
@@ -379,16 +667,20 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ma
 	//
 	// 【为什么不靠"读够了就断开"】那样对端已经把这几十 MiB 推进了网络，流量
 	// 照算不误，而我们要省的正是流量。Range 让对端**只发**上限那么多。
-	req, err := newSpeedRequest(ctx, rawURL, maxBytes)
+	//
+	// trace 让"失败发生在哪一阶段"变成可判定的事实（见 speedTrace）。
+	tr := newSpeedTrace()
+	req, err := newSpeedRequest(httptrace.WithClientTrace(ctx, tr.trace), rawURL, maxBytes)
 	if err != nil {
 		return 0, 0, err
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// 带上可区分的原因（超时 / 域名解析失败 / 连接被拒绝 / 连接失败）：
-		// 界面上只有一个悬停提示，用户得从中看出该改地址、查 DNS 还是换节点。
-		return 0, 0, fmt.Errorf("请求测速地址失败（%s）：%w", netFailReason(err), err)
+		// 带上可区分的原因（超时 / 域名解析失败 / 连接被拒绝 / TLS 握手失败 /
+		// 连接被中断 / 连接失败）：界面上只有一个悬停提示，用户得从中看出
+		// 该改地址、查 DNS、换节点，还是"这个节点只能用于明文 HTTP"。
+		return 0, 0, speedFailReason(tr, err)
 	}
 	// 【416 要重来一次】Range 超出文件长度时对端用 416 明确拒绝。这不代表地址
 	// 坏了，只代表"这个文件比上限还小"（例如上限调成了 50 MiB，而用户把地址改成
@@ -402,13 +694,16 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ma
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && maxBytes > 0 {
 		// 先把这条响应收干净（连接才能复用），再重新申请。
 		drainAndClose(resp)
-		retryReq, rerr := newSpeedRequest(ctx, rawURL, 0)
+		// 【为什么重试要用新的 trace】这次是一条全新的请求，阶段信息只对这一次
+		// 有效；沿用上一次的会把它自己的 TLS 状态算进来，归纳出错误的原因。
+		retryTrace := newSpeedTrace()
+		retryReq, rerr := newSpeedRequest(httptrace.WithClientTrace(ctx, retryTrace.trace), rawURL, 0)
 		if rerr != nil {
 			return 0, 0, rerr
 		}
 		resp, err = client.Do(retryReq)
 		if err != nil {
-			return 0, 0, fmt.Errorf("请求测速地址失败（%s）：%w", netFailReason(err), err)
+			return 0, 0, speedFailReason(retryTrace, err)
 		}
 	}
 	defer resp.Body.Close()
@@ -494,6 +789,19 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ma
 		// 错误，但同样要能区分出来 —— 它指向"换一个测速地址"，而不是"节点不通"。
 		return 0, 0, fmt.Errorf("测试地址 %s 在 %d 秒的采样窗口内没有返回任何数据", rawURL, maxSeconds)
 	}
+	// 【极小响应必须报错，不能算出一个速度】实测（本项目对真实订阅节点，2026-10）：
+	// 默认测速地址在部分节点上返回 200 + 25 字节的自定义错误页（"CFS 1124"），
+	// 读一下就 EOF。旧代码把它当成一次成功的下载：窗口长度被"读完"截断成几毫秒，
+	// 于是"25 字节 ÷ 1ms 下限"报出一个**荒唐的大速度** —— 用户以为这个节点飞快。
+	// 这类响应与"没有数据"是同一件事：地址没给测速用的数据，该换地址，
+	// 与节点好坏无关。判据用"实收远小于申请量"，1 秒读不完 64 KiB 的链路本来
+	// 也已经低于任何有意义的测速下限。
+	const minUsefulBytes = 64 * 1024
+	if maxBytes > 0 && total < minUsefulBytes {
+		// 用专门的类型（而不是一句 fmt.Errorf）：调用方要能据此判断
+		// "这是地址的问题、换地址重试有意义"（见 IsEndpointProblem）。
+		return 0, 0, &ReadExpectationError{URL: rawURL, Got: total, Expected: maxBytes}
+	}
 	mbps := float64(total) / (1024 * 1024) / elapsed
 	return mbps, total, nil
 }
@@ -502,6 +810,55 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ma
 //
 // 【为什么是 Range 而不是普通的 GET + 计数】Range 是唯一能**让对端少发**的手段。
 // 自己读够就断，省下的只是我们的内存与时间，对端的字节已经上路、流量已经计了。
+// speedTrace 记录一次测速请求"失败发生在哪个阶段"。
+//
+// 【为什么必须靠 httptrace 而不是错误类型】Go 把握手中途的 TLS 告警包进了
+// 未导出类型（见 isTLSHandshakeFail 的注释），错误类型分不出"握手中断"与
+// "读完响应头之后中断"；而这两个阶段对用户的意义完全相反（前者 = 这个节点对
+// HTTPS 不可用，后者 = 连接被中途掐断）。httptrace 的
+// TLSHandshakeStart/Done 能准确划出这条界线。
+type speedTrace struct {
+	// tlsStarted 为真表示这次连接走到过 TLS 握手（即目标很可能是 HTTPS）。
+	tlsStarted bool
+	// tlsDone 为真表示握手返回过（成功或失败都算"返回过"）。
+	tlsDone bool
+	trace   *httptrace.ClientTrace
+}
+
+func newSpeedTrace() *speedTrace {
+	t := &speedTrace{}
+	t.trace = &httptrace.ClientTrace{
+		TLSHandshakeStart: func() { t.tlsStarted = true },
+		TLSHandshakeDone:  func(tls.ConnectionState, error) { t.tlsDone = true },
+	}
+	return t
+}
+
+// wrap 在"失败确实落在 TLS 握手阶段"时把阶段信息包进错误里，供 FailReason 归类。
+//
+// 判据只有一条：走过 TLS 握手，且握手没有回来。没走 TLS 的连接（明文 HTTP）
+// 原样返回 —— 那种情况下的 EOF 就是"连接被中断"，不能冒充 TLS 问题。
+func (t *speedTrace) wrap(err error) error {
+	if err == nil || t == nil {
+		return err
+	}
+	if !t.tlsStarted || t.tlsDone {
+		return err
+	}
+	return &TLSPhaseError{Addr: "", Err: err}
+}
+
+// speedFailReason 生成"请求测速地址失败"那句用户可见的错误文本。
+//
+// 两类附带信息：
+//   - netFailReason(err)：可区分的原因（超时/域名解析失败/连接被拒绝/TLS 握手失败/
+//     连接被中断/连接失败），界面上那两个字就靠它变得能行动；
+//   - %w 保留原始错误：用户/我们核对时能看到 Go 的原文，不会只剩一句中文。
+func speedFailReason(t *speedTrace, err error) error {
+	err = t.wrap(err)
+	return fmt.Errorf("请求测速地址失败（%s）：%w", netFailReason(err), err)
+}
+
 func newSpeedRequest(ctx context.Context, rawURL string, maxBytes int64) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {

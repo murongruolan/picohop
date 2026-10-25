@@ -63,13 +63,31 @@ function staleNote(what, at) {
 }
 
 /**
+ * 延迟列的悬停说明：把"最近一次延迟测试失败"的**原因**带出来。
+ *
+ * 【为什么要专门写这一个】速度列早就有原因了（见 speedFailureNote），延迟列却
+ * 一直只有"失败"两个字 + 一句"最近一次延迟测试失败"。而实测取证里最常见的
+ * 恰恰是延迟这一路失败、速度根本没机会测（TCP 通、真连接连不上 —— 那才是
+ * "这个节点到底能不能用"的关键证据）。原因由后端分类好随 NodeView 带出来
+ * （连接被拒绝 / 超时 / TLS 握手失败（节点对 HTTPS 不可用）/ 连接被中断…），
+ * 悬停就能看到；row.latencyError 可能为空（后端没给原因），这时退回原来的通用提示。
+ */
+function latencyFailureNote(row, hasValue) {
+  if (!row.latencyError) return staleNote('延迟测试', row.latencyAt)
+  const reason = `最近一次延迟测试失败：${row.latencyError}`
+  if (!hasValue || !row.latencyAt) return reason
+  return `${reason}；上面的数字是上次成功测出的结果（${formatWhen(row.latencyAt)}）`
+}
+
+/**
  * 速度列的悬停说明：把"最近一次测速失败"的**原因**带出来。
  *
  * 【为什么要专门写这一个】后端失败时不再把旧值清零（审查 #19），所以这一格里
  * 显示的数字是"上次成功的结果"；而解释它来源的那句话以前只说"没有测出数值"，
- * 真正的原因（HTTP 403 / 超时 / 域名解析失败）只写在后端日志文件里 —— 用户
- * 只看到"失败"两个字，没有任何可行动的信息。403 尤其容易被误读：它恰恰说明
- * 链路是通的，只是**这个测速地址**被对端拒绝了。
+ * 真正的原因（HTTP 403 / 超时 / 域名解析失败 / TLS 握手失败 / 连接被中断 /
+ * 地址只返回了几十字节）只写在后端日志文件里 —— 用户只看到"失败"两个字，
+ * 没有任何可行动的信息。403 尤其容易被误读：它恰恰说明链路是通的，只是
+ * **这个测速地址**被对端拒绝了。
  *
  * hasValue 为真表示这一格显示的是上次成功的值，需要额外说明这个数字的来源时间
  * （与延迟列同一套三态语义）。row.speedError 可能为空（后端没给原因），这时
@@ -177,7 +195,7 @@ async function copyPort() {
     <el-tooltip
       v-else-if="latestLatency(row)"
       :disabled="!row.latencyFailed"
-      :content="staleNote('延迟测试', row.latencyAt)"
+      :content="latencyFailureNote(row, true)"
       placement="top"
       :show-after="300"
     >
@@ -188,10 +206,20 @@ async function copyPort() {
         {{ formatMs(latestLatency(row)) }}
       </span>
     </el-tooltip>
-    <!-- 测过但没测出数值、且从来没成功过：是"失败"，不是"没测过" -->
-    <span v-else-if="row.latencyFailed" class="cp-lat-mid" title="最近一次延迟测试失败">
-      失败
-    </span>
+    <!--
+      测过但没测出数值、且从来没成功过：是"失败"，不是"没测过"。
+      原因（连接被拒绝 / 超时 / TLS 握手失败 / 连接被中断…）由后端分类好随
+      NodeView 带出来，悬停可见；只有"失败"两个字的话，用户既不知道发生了什么，
+      也不知道该改什么 —— 而这正是他判断"这个节点到底能不能用"的唯一线索。
+    -->
+    <el-tooltip
+      v-else-if="row.latencyFailed"
+      :content="latencyFailureNote(row, false)"
+      placement="top"
+      :show-after="300"
+    >
+      <span class="cp-lat-mid">失败</span>
+    </el-tooltip>
     <span v-else class="cp-dim">—</span>
   </template>
 

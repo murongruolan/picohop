@@ -75,10 +75,19 @@ type App struct {
 	// 各节点最近一次**测速失败的原因**（按节点 ID，不落盘）。
 	//
 	// 【为什么要留它】失败时界面上只有"失败"两个字，而真正的原因（HTTP 403 /
-	// 超时 / 域名解析失败）只写进了日志文件 —— 用户没有任何可行动的信息，只能来问。
-	// 它随 NodeView 一起发给界面，让那两个字有得悬停（见 NodeView.SpeedError）。
-	// 与 exitIPs 一样不落盘：这是"这次运行里的最近一次"，不是配置。
+	// 超时 / 域名解析失败 / TLS 握手失败）只写进了日志文件 —— 用户没有任何可行动
+	// 的信息，只能来问。它随 NodeView 一起发给界面，让那两个字有得悬停
+	// （见 NodeView.SpeedError）。与 exitIPs 一样不落盘：这是"这次运行里的最近一次"，
+	// 不是配置。
 	speedErrs map[string]string
+
+	// 各节点最近一次**延迟失败的原因**（按节点 ID，不落盘），与 speedErrs 同款。
+	//
+	// 【为什么延迟这一列也要】改之前只有"速度"列有原因，而使用者遇到的另一半
+	// 是"真连接延迟"失败（日志里只有 Go 的原始错误串，界面上只有"失败"）。
+	// 两类失败对他的意义相同：都是"这个节点到底能不能用"的证据。存的是
+	// tester.FailReason 出来的那句话（分类 + 原文），见 NodeView.LatencyError。
+	latencyErrs map[string]string
 
 	// ipInfoState 是「我的 IP 信息」的渐进快照（见 ipinfo_cache.go）。
 	//

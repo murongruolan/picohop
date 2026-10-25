@@ -61,13 +61,22 @@ type NodeView struct {
 	LatencyFailed bool      `json:"latencyFailed"`
 	SpeedAt       time.Time `json:"speedAt"`
 	SpeedFailed   bool      `json:"speedFailed"`
-	// SpeedError 是最近一次测速**失败的原因**（HTTP 403 / 超时 / 域名解析失败…），
-	// 成功时为空。
+	// SpeedError 是最近一次测速**失败的原因**（HTTP 403 / 超时 / 域名解析失败 /
+	// TLS 握手失败…），成功时为空。
 	//
 	// 【为什么要带出来】界面上失败只有"失败"两个字，原因只写在日志里 —— 而
 	// "403（目标站拒绝了这个测速地址，节点其实是通的）"与"超时"要用户做的事
 	// 完全不同。它由后端在写回测试结论时一并记下，不落盘（见 App.speedErrs）。
+	// 内容形如「请求测速地址失败（连接被中断）：Get "https://…": EOF」：
+	// 前半句是分类（能行动），后半句是原始错误（能核对）。
 	SpeedError string `json:"speedError"`
+	// LatencyError 是最近一次**延迟测试**失败的原因，成功时为空，规则与
+	// SpeedError 完全一致（同一套分类，见 tester.FailReason）。
+	//
+	// 【为什么延迟也要】"真连接延迟"失败以前只在日志里留有 Go 的原始错误串，
+	// 界面上同样是光秃秃的"失败"。而它恰恰是用判断"这个节点到底能不能用"
+	// 最直接的一项（TCP 通、真连接不通 → 节点协议/前置有问题）。
+	LatencyError string `json:"latencyError"`
 	// ExitIP 是最近一次"出口 IP"测试的结果（不落盘）。
 	ExitIP string `json:"exitIp"`
 
@@ -173,6 +182,10 @@ func (a *App) Nodes() []NodeView {
 	for k, v := range a.speedErrs {
 		speedErrs[k] = v
 	}
+	latencyErrs := make(map[string]string, len(a.latencyErrs))
+	for k, v := range a.latencyErrs {
+		latencyErrs[k] = v
+	}
 	a.mu.RUnlock()
 
 	out := make([]NodeView, 0, len(nodes))
@@ -180,6 +193,7 @@ func (a *App) Nodes() []NodeView {
 		v := a.buildView(n, servers[n.ID], errs[n.ID])
 		v.ExitIP = exits[n.ID]
 		v.SpeedError = speedErrs[n.ID]
+		v.LatencyError = latencyErrs[n.ID]
 		// 订阅归属相关字段在这里补：分组名要查订阅表，而 buildView 不该自己去取锁。
 		if n.SubID != "" {
 			v.SubID = n.SubID

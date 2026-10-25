@@ -2,15 +2,19 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -146,7 +150,7 @@ func TestSpeedClientErrorFallsBackOnceAndKeepsOldValue(t *testing.T) {
 		t.Fatal("节点不存在")
 	}
 	// dial 传 nil = 直连（tester.targetDial 对 nil 的处理），假服务器就在本机。
-	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL+"/speed", fbSrv.URL+"/speed", 1, testSpeedCapMiB, 3*time.Second)
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL+"/speed", []string{fbSrv.URL + "/speed"}, 1, testSpeedCapMiB, 3*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.TestFailed {
@@ -176,13 +180,16 @@ func TestSpeedClientErrorFallsBackOnceAndKeepsOldValue(t *testing.T) {
 	if line := logLineContaining(logs(), "速度测试失败", "403"); line == "" {
 		t.Errorf("日志里应当有一行带 403 的速度测试失败记录；实际日志：%v", logs())
 	}
-	if line := logLineContaining(logs(), "配置的测速地址", "已改用默认地址"); line == "" {
-		t.Errorf("日志里应当说明配置的地址不可用、已改用默认地址；实际日志：%v", logs())
+	// 【这条日志的措辞在加备用链时改过】以前只有"配置的地址 → 默认地址"两条，
+	// 现在是一条备用链（config.SpeedTestFallbackURLs），所以日志要说的是"改用
+	// 哪一个地址重试"，而不是笼统的"默认地址"。
+	if line := logLineContaining(logs(), "测速地址", "重试一次"); line == "" {
+		t.Errorf("日志里应当说明哪个测速地址不可用、改用了哪一个；实际日志：%v", logs())
 	}
 
 	// 界面那两个字要能看到原因（NodeView.SpeedError → NodeCell.vue 的悬停）。
 	view := a.Nodes()[0]
-	for _, want := range []string{"403", "配置的地址失败", "默认地址也失败"} {
+	for _, want := range []string{"403", "配置的地址失败", "备用地址也都不行"} {
 		if !strings.Contains(view.SpeedError, want) {
 			t.Errorf("SpeedError 应当包含 %q，实际 %q", want, view.SpeedError)
 		}
@@ -208,7 +215,7 @@ func TestSpeedFallbackSucceedsFillsValueAndClearsFailure(t *testing.T) {
 	fbSrv, fbHits := fakeSpeedServer(t, http.StatusOK, body)
 
 	node, _ := a.GetNode("n1")
-	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, fbSrv.URL, 1, testSpeedCapMiB, 5*time.Second)
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, []string{fbSrv.URL}, 1, testSpeedCapMiB, 5*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.SpeedFailed {
@@ -242,7 +249,7 @@ func TestSpeedConfiguredAddressWorksNoFallback(t *testing.T) {
 	fbSrv, fbHits := fakeSpeedServer(t, http.StatusForbidden, 0)
 
 	node, _ := a.GetNode("n1")
-	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, fbSrv.URL, 1, testSpeedCapMiB, 5*time.Second)
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL, []string{fbSrv.URL}, 1, testSpeedCapMiB, 5*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.SpeedFailed || got.SpeedMBps <= 0 {
@@ -267,7 +274,7 @@ func TestSpeedNetworkFailureDoesNotFallback(t *testing.T) {
 	fbSrv, fbHits := fakeSpeedServer(t, http.StatusOK, 1<<20)
 
 	node, _ := a.GetNode("n1")
-	a.speedTestWith(context.Background(), node, nil, deadURL(t), fbSrv.URL, 1, testSpeedCapMiB, 3*time.Second)
+	a.speedTestWith(context.Background(), node, nil, deadURL(t), []string{fbSrv.URL}, 1, testSpeedCapMiB, 3*time.Second)
 
 	got := nodeOf(t, a, "n1")
 	if got.TestFailed {
@@ -286,9 +293,20 @@ func TestSpeedNetworkFailureDoesNotFallback(t *testing.T) {
 	}
 }
 
-// TestSpeedTimeoutDoesNotFallback 钉死"超时不兜底"，且超时要说得出是超时。
-func TestSpeedTimeoutDoesNotFallback(t *testing.T) {
+// TestSpeedTimeoutFallsBackToNextEndpoint 钉死"超时也要换地址再试一次，
+// 但超时本身仍要能被说成超时"。
+//
+// 【判据为什么包含超时】实测（2026-10，真实香港节点）：同一个节点、同一时刻，
+// 某一家 CDN 的地址整条不通（连上去就超时），换一个地址立刻拿到 20 MiB。
+// 那时候"测速失败"四个字让用户以为节点坏了 —— 而实际上只是那一条地址不行。
+// 归属确实无法判定（可能是地址、可能是节点），但"换一个地址"是唯一还能试的
+// 动作，而且用户能在日志里看到发生了兜底、在悬停里看到原始原因。
+//
+// 反过来说：节点根本不通（连接被拒绝/连接被中断）时**不**兜底 —— 那是
+// TestSpeedNetworkFailureDoesNotFallback 与 TestSpeedConnDropDoesNotFallback 钉的。
+func TestSpeedTimeoutFallsBackToNextEndpoint(t *testing.T) {
 	a := newTestApp(t, []config.Node{testNode("n1")}, config.Front{})
+	logs := captureLogs(a)
 
 	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done() // 收下连接但永不响应，直到客户端放弃
@@ -301,20 +319,25 @@ func TestSpeedTimeoutDoesNotFallback(t *testing.T) {
 	node, _ := a.GetNode("n1")
 	// 故意给一个很短的建链预算，让用例几秒钟内跑完（生产值的下限是 15s，
 	// 见 speedTestSetup —— 这里只验规则，不验那个数字）。
-	a.speedTestWith(context.Background(), node, nil, stall.URL, fbSrv.URL, 1, testSpeedCapMiB, 400*time.Millisecond)
+	a.speedTestWith(context.Background(), node, nil, stall.URL, []string{fbSrv.URL}, 1, testSpeedCapMiB, 400*time.Millisecond)
 
 	got := nodeOf(t, a, "n1")
 	if got.TestFailed {
 		t.Error("超时不得把节点判成无效")
 	}
-	if !got.SpeedFailed {
-		t.Error("超时同样属于「这次没测出数值」")
+	if n := atomic.LoadInt32(fbHits); n != 1 {
+		t.Errorf("超时应当换一个地址再试一次（而不是直接把用户丢给「失败」），实际试了 %d 次", n)
 	}
-	if n := atomic.LoadInt32(fbHits); n != 0 {
-		t.Errorf("超时不该触发兜底，实际试了 %d 次", n)
+	if got.SpeedFailed {
+		t.Errorf("换了地址之后拿到了数据，不该再标记失败：%+v", got)
 	}
-	if view := a.Nodes()[0]; !strings.Contains(view.SpeedError, "超时") {
-		t.Errorf("失败原因应当说明是超时，实际 %q", view.SpeedError)
+	if got.SpeedMBps <= 0 {
+		t.Errorf("兜底成功应当写回速度，实际 %v", got.SpeedMBps)
+	}
+	// 原始原因仍然要留在日志里 —— 用户要能从"配置的那条地址为什么不行"里
+	// 判断该不该改设置。
+	if line := logLineContaining(logs(), "测速地址", "超时", "重试一次"); line == "" {
+		t.Errorf("日志里应当说明哪条地址超时、改用了哪条；实际日志：%v", logs())
 	}
 }
 
@@ -344,9 +367,16 @@ func TestSpeedTestSetupLinksToSeconds(t *testing.T) {
 }
 
 // TestShouldFallbackSpeedTestRule 把兜底规则一条条钉死（纯函数，不碰网络）。
+//
+// 【判据的取舍写在这里】"地址的问题"→兜底；"在地址与节点之间无法归因"→不兜底
+// （如实报原因）。每一条都对应一次真实观测（见 tester.IsEndpointProblem 的注释）。
 func TestShouldFallbackSpeedTestRule(t *testing.T) {
 	statusErr := func(code int) error {
 		return &tester.StatusError{Code: code, Status: strconv.Itoa(code), URL: "https://cfg.example/x"}
+	}
+	tlsHandshake := func() error {
+		// 与真实路径同形：明文 HTTP 服务端被当成 HTTPS 端点访问。
+		return &url.Error{Op: "Get", URL: "https://cfg.example/x", Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}}
 	}
 	cases := []struct {
 		name     string
@@ -359,8 +389,20 @@ func TestShouldFallbackSpeedTestRule(t *testing.T) {
 		{"4xx 兜底", statusErr(403), "https://cfg.example/x", "https://def.example/y", true},
 		{"404 也兜底", statusErr(404), "https://cfg.example/x", "https://def.example/y", true},
 		{"5xx 不兜底", statusErr(502), "https://cfg.example/x", "https://def.example/y", false},
-		{"超时不兜底", context.DeadlineExceeded, "https://cfg.example/x", "https://def.example/y", false},
-		{"连不上不兜底", errors.New("dial tcp: connect: connection refused"), "https://cfg.example/x", "https://def.example/y", false},
+		{"超时兜底（换地址是唯一还能试的动作）", context.DeadlineExceeded, "https://cfg.example/x", "https://def.example/y", true},
+		{"域名解析失败兜底（换一个域名可能就好）", &net.DNSError{Err: "no such host", Name: "cfg.example", IsNotFound: true}, "https://cfg.example/x", "https://def.example/y", true},
+		{"TLS 握手失败兜底", tlsHandshake(), "https://cfg.example/x", "https://def.example/y", true},
+		{"极小响应（错误页）兜底", &tester.ReadExpectationError{URL: "https://cfg.example/x", Got: 25, Expected: 1 << 20}, "https://cfg.example/x", "https://def.example/y", true},
+		{"连接被拒绝不兜底（端口没人监听，换地址也一样失败）", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, "https://cfg.example/x", "https://def.example/y", false},
+		{"拨号失败不兜底（TCP 都没连上）", &url.Error{Op: "Get", URL: "https://cfg.example/x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("no route to host")}}, "https://cfg.example/x", "https://def.example/y", false},
+		// 【连接被中断则要兜底】链路建立过（本次已经连上对端），换一个地址能
+		// 把"这条线路对某个站点不行"与"节点整体不行"分开 —— 实测里正是这个
+		// 区别让用户以为健康节点坏了（见 tester.IsEndpointProblem 的注释）。
+		{"连接被中断兜底（链路建立过，换地址能给出答案）", io.ErrUnexpectedEOF, "https://cfg.example/x", "https://def.example/y", true},
+		// 【这条是本机实测抓到的坑】http.Client 返回的 *url.Error 始终实现
+		// net.Error（Timeout 转发内层），所以"EOF 包在 url.Error 里"不能靠
+		// Timeout() 来判 —— 那会把每一次"连接被中断"都误当成超时。
+		{"连接被中断（包在 url.Error 里）也兜底", &url.Error{Op: "Get", URL: "https://cfg.example/x", Err: io.EOF}, "https://cfg.example/x", "https://def.example/y", true},
 		{"地址本来就等于兜底地址：不重复打", statusErr(403), "https://def.example/y", "https://def.example/y", false},
 		{"没有兜底地址：不兜底", statusErr(403), "https://cfg.example/x", "", false},
 	}
@@ -479,5 +521,216 @@ func TestSpeedTestRunHoldsByteCap(t *testing.T) {
 	if got.SpeedMBps < 1 {
 		t.Errorf("速度 %.3f MB/s 明显偏低：1 MiB 在本地回环上不可能只跑出这个数，"+
 			"分母八成用了采样窗口长度（5 秒）而不是实际用时", got.SpeedMBps)
+	}
+}
+
+// stubSpeedServer 起一个"返回 200 + 极小错误页"的假服务器 —— 实测里默认测速
+// 地址在真实节点上的形态（25 字节的 `CFS 1124`）。
+func stubSpeedServer(t *testing.T) (*httptest.Server, *int32) {
+	t.Helper()
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		stub := []byte("CFS 1124 not a big file\n")
+		w.Header().Set("Content-Length", strconv.Itoa(len(stub)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(stub)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// TestSpeedStubPageFallsBackAndIsNotReportedAsSpeed 钉死"极小响应"这件事：
+// 它既不能算成一次成功的测速（假速度），也不能让用户以为节点坏了 ——
+// 它必须被识别成"这个地址没给测速数据"，然后换下一个地址。
+func TestSpeedStubPageFallsBackAndIsNotReportedAsSpeed(t *testing.T) {
+	a := newTestApp(t, []config.Node{testNode("n1")}, config.Front{})
+	logs := captureLogs(a)
+
+	stub, stubHits := stubSpeedServer(t)
+	good, goodHits := fakeSpeedServer(t, http.StatusOK, 2<<20) // 2 MiB，够算出非 0 速度
+
+	node, _ := a.GetNode("n1")
+	a.speedTestWith(context.Background(), node, nil, stub.URL, []string{good.URL}, 1, testSpeedCapMiB, 5*time.Second)
+
+	if n := atomic.LoadInt32(stubHits); n != 1 {
+		t.Errorf("配置的地址应当只被请求 1 次，实际 %d 次", n)
+	}
+	if n := atomic.LoadInt32(goodHits); n != 1 {
+		t.Errorf("极小响应必须触发换地址重试（否则一个地址的变化就会让所有节点报失败），实际 %d 次", n)
+	}
+	got := nodeOf(t, a, "n1")
+	if got.SpeedFailed {
+		t.Errorf("换了地址之后拿到了真数据，不该标记失败：%+v", got)
+	}
+	if got.SpeedMBps <= 0 {
+		t.Errorf("应当写回真实速度，实际 %v", got.SpeedMBps)
+	}
+	if line := logLineContaining(logs(), "重试一次", "只返回了"); line == "" {
+		t.Errorf("日志要说明这条地址只返回了几十字节、已换地址；实际日志：%v", logs())
+	}
+}
+
+// TestSpeedFallbackChainIsTriedInOrderThenStops 钉死备用链的三条规则：
+// 依次试、成功即停、全失败把每一条的原因都带回来。
+//
+// 【为什么要"依次试"而不是"一次只试一条"】实测里第一条默认地址（cachefly）
+// 与第二条（Cloudflare）在真实节点上都不行，只有第三条能给数据。只试一次的
+// 兜底等于没有兜底。
+func TestSpeedFallbackChainIsTriedInOrderThenStops(t *testing.T) {
+	a := newTestApp(t, []config.Node{testNode("n1")}, config.Front{})
+
+	cfgSrv, cfgHits := stubSpeedServer(t)                       // 第一条：极小响应
+	fb1, fb1Hits := fakeSpeedServer(t, http.StatusForbidden, 0) // 第二条：4xx
+	fb2, fb2Hits := fakeSpeedServer(t, http.StatusOK, 2<<20)    // 第三条：成功
+	fb3, fb3Hits := fakeSpeedServer(t, http.StatusOK, 2<<20)    // 第四条：不该再被试
+
+	node, _ := a.GetNode("n1")
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL,
+		[]string{fb1.URL, fb2.URL, fb3.URL}, 1, testSpeedCapMiB, 5*time.Second)
+
+	for name, c := range map[string]struct {
+		hits *int32
+		want int32
+	}{
+		"配置地址":     {cfgHits, 1},
+		"备用1(403)": {fb1Hits, 1},
+		"备用2(成功)":  {fb2Hits, 1},
+		"备用3":      {fb3Hits, 0}, // 成功即停：不该再打后面那条
+	} {
+		if got := atomic.LoadInt32(c.hits); got != c.want {
+			t.Errorf("%s 被请求 %d 次，want %d", name, got, c.want)
+		}
+	}
+	if got := nodeOf(t, a, "n1"); got.SpeedFailed || got.SpeedMBps <= 0 {
+		t.Errorf("最终成功了就不该标记失败：%+v", got)
+	}
+}
+
+// TestSpeedFallbackChainExhaustedKeepsEveryReason 钉死"备用链全失败时，
+// 每一条地址的原因都要留给用户"。
+//
+// 只报最后一条的话，用户换回默认地址之后仍然不知道原来那条错在哪 ——
+// 而"原来那条为什么不可用"正是他要判断该不该改设置的依据。
+func TestSpeedFallbackChainExhaustedKeepsEveryReason(t *testing.T) {
+	a := newTestApp(t, []config.Node{testNode("n1")}, config.Front{})
+
+	cfgSrv, _ := stubSpeedServer(t)
+	fb1, _ := fakeSpeedServer(t, http.StatusForbidden, 0)
+	fb2, _ := stubSpeedServer(t)
+
+	node, _ := a.GetNode("n1")
+	a.speedTestWith(context.Background(), node, nil, cfgSrv.URL,
+		[]string{fb1.URL, fb2.URL}, 1, testSpeedCapMiB, 5*time.Second)
+
+	got := nodeOf(t, a, "n1")
+	if !got.SpeedFailed {
+		t.Fatal("三条地址都不行，应当标记失败")
+	}
+	if got.TestFailed {
+		t.Error("地址的问题不等于节点无效")
+	}
+	view := a.Nodes()[0]
+	for _, want := range []string{"配置的地址失败", "只返回了", "403", "备用地址也都不行"} {
+		if !strings.Contains(view.SpeedError, want) {
+			t.Errorf("SpeedError 应当包含 %q，实际 %q", want, view.SpeedError)
+		}
+	}
+	// 三条地址都该在原因里出现（用户要能逐条核对）。
+	for _, u := range []string{cfgSrv.URL, fb1.URL, fb2.URL} {
+		if !strings.Contains(view.SpeedError, u) {
+			t.Errorf("原因里缺少地址 %s：%q", u, view.SpeedError)
+		}
+	}
+}
+
+// TestSpeedConnDropFallsBackButIsStillNamed 钉死"连接被中断时换一个地址再试，
+// 但原因文案仍然是「连接被中断」"。
+//
+// 【为什么这一类要兜底】实测里"读完请求就 EOF"最常见的原因是这一条**线路**
+// 对某个站点不行（同一个节点换一个地址立刻拿到完整数据）。换地址是唯一能
+// 把"线路对这个站点不行"与"节点整体不行"分开的动作。
+func TestSpeedConnDropFallsBackButIsStillNamed(t *testing.T) {
+	a := newTestApp(t, []config.Node{testNode("n1")}, config.Front{})
+	logs := captureLogs(a)
+
+	// 一个"读完请求就关掉、一个字节都不回"的地址 → 连接被中断。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听失败：%v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_ = c.Close()
+			}(c)
+		}
+	}()
+
+	fb, fbHits := fakeSpeedServer(t, http.StatusOK, 1<<20)
+
+	node, _ := a.GetNode("n1")
+	a.speedTestWith(context.Background(), node, nil, "http://"+ln.Addr().String()+"/100mb.test",
+		[]string{fb.URL}, 1, testSpeedCapMiB, 3*time.Second)
+
+	if n := atomic.LoadInt32(fbHits); n != 1 {
+		t.Errorf("连接被中断应当换一个地址再试一次，实际试了 %d 次", n)
+	}
+	// 换了地址之后拿到了数据 → 不该再标记失败，但原始原因仍要在日志里。
+	if got := nodeOf(t, a, "n1"); got.SpeedFailed {
+		t.Errorf("换了地址拿到了数据，不该标记失败：%+v", got)
+	}
+	if line := logLineContaining(logs(), "连接被中断", "重试一次"); line == "" {
+		t.Errorf("日志要说明这条地址被中断、已换地址；实际日志：%v", logs())
+	}
+}
+
+// TestSpeedDialFailureDoesNotFallBack 钉死"TCP 都没连上时不换地址"。
+//
+// 与上面那条的区别只有一点，但含义相反：拨号失败说明这台服务器根本连不上，
+// 换任何地址都会一样失败，多试只是多花一个采样窗口。
+func TestSpeedDialFailureDoesNotFallBack(t *testing.T) {
+	a := newTestApp(t, []config.Node{testNode("n1")}, config.Front{})
+
+	fb, fbHits := fakeSpeedServer(t, http.StatusOK, 1<<20)
+
+	node, _ := a.GetNode("n1")
+	// deadURL 是一个"确定没人监听"的地址 → 拨号阶段就被拒。
+	a.speedTestWith(context.Background(), node, nil, deadURL(t), []string{fb.URL}, 1, testSpeedCapMiB, 3*time.Second)
+
+	if n := atomic.LoadInt32(fbHits); n != 0 {
+		t.Errorf("拨号失败不该换地址重试，实际试了 %d 次", n)
+	}
+	if view := a.Nodes()[0]; !strings.Contains(view.SpeedError, "连接被拒绝") {
+		t.Errorf("失败原因应当说明是「连接被拒绝」，实际 %q", view.SpeedError)
+	}
+}
+
+// TestOtherFallbacksSkipsPrimary 钉死"备用链里不会重复出现主地址"。
+//
+// 【为什么值得一个用例】重复一条等于用同一个地址白打一遍：多花一整个采样窗口
+// 和几十 MiB 流量，还会让日志看起来像"试了三个地址"。
+func TestOtherFallbacksSkipsPrimary(t *testing.T) {
+	primary := config.SpeedTestFallbackURLs[0]
+	got := otherFallbacks(primary)
+	if len(got) != len(config.SpeedTestFallbackURLs)-1 {
+		t.Fatalf("应当排掉主地址后剩 %d 条，实际 %d 条：%v",
+			len(config.SpeedTestFallbackURLs)-1, len(got), got)
+	}
+	for _, u := range got {
+		if u == primary {
+			t.Errorf("备用链里不该再出现主地址 %s：%v", primary, got)
+		}
+	}
+	// 主地址不在链里时，整条链都应当保留。
+	if got := otherFallbacks("https://example.invalid/x"); len(got) != len(config.SpeedTestFallbackURLs) {
+		t.Errorf("主地址不在链里时应当全部保留，实际 %v", got)
 	}
 }
