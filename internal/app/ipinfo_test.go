@@ -717,11 +717,16 @@ func TestStaleRules(t *testing.T) {
 	if ipInfoStale(shell, now) {
 		t.Fatal("已有取证在跑（空壳）时不该再触发一轮")
 	}
-	// 中间态里已经有一两个源答过、却一个可用 IP 都没定出来：该重启一轮，
-	// 否则这轮结束后界面会一直停在空白上。
+	// 中间态：某个源已经答了、但还没定出可用 IP（Probed=true、IP 为空）。
+	// 【为什么这也算"不该重取"】这是**正常的在途状态** —— 界面为了渐进显示
+	// 会短轮询，而最慢的源要到 ipSourceTimeout 才出局。旧规则把这种中间态
+	// 判成"该重启一轮"，等于让每一次轮询都在取消并重来当前这一轮。
 	probedNoIP := IPInfoState{Probed: true, StartedAt: now, At: now}
-	if !ipInfoStale(probedNoIP, now) {
-		t.Fatal("查过但一个 IP 都没定出来时必须重试")
+	if ipInfoStale(probedNoIP, now) {
+		t.Fatal("一轮还在跑（Probed=true 但未收口）时不该重启，那会反复取消当前这轮")
+	}
+	if !ipInfoStale(IPInfoState{Probed: true, Done: true, StartedAt: now.Add(-ipInfoCacheTTL - time.Second), At: now}, now) {
+		t.Fatal("收口了（哪怕没定出 IP）超过 TTL 也必须重取")
 	}
 }
 

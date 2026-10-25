@@ -57,7 +57,7 @@ func (a *App) IPInfoState() IPInfoState {
 		return IPInfoState{}
 	}
 	st := a.loadIPInfoState()
-	if !ipInfoStale(st, time.Now()) {
+	if !ipInfoNeedNewRound(st, time.Now()) {
 		return st
 	}
 	a.startIPInfoRefresh()
@@ -78,27 +78,43 @@ func (a *App) RefreshIPInfo() IPInfoState {
 	return a.loadIPInfoState()
 }
 
-// ipInfoStale 判定"这份快照该不该重取"。
+// ipInfoNeedNewRound 判定"这一份快照值不值得再起一轮取证"。
 //
-// 三种情况都算过期：
-//   - 从没取过（零值）；
-//   - 取过但**一个 IP 都没定出来**（那就该重试，否则一次临时故障会让面板
-//     空到用户手点刷新为止）；
-//   - 已经收口但超过 TTL（与前端 300 秒的刷新技术上对齐）。
+// 【为什么要单独一个判定，而不是看 Probed】界面为了让"IP 先出来、详情后到"
+// 看得见，首次进入面板时会短轮询若干次（见 SiteTestView 的 loadInfoProgressive）。
+// 中间态里"某个源已经答了、但还没定出可用 IP"（Probed=true、IP 为空）是**正常
+// 的在途状态**：最慢的那个源要到 ipSourceTimeout 才出局，此刻重启一轮只会让它
+// 被取消重来。所以判定只看两件事：
 //
-// 还有一道最小触发间隔（见 startIPInfoRefresh）只拦"重复触发"：
-// 用户连点刷新时不会把三个源打一串，但首次取证不受影响。
-func ipInfoStale(st IPInfoState, now time.Time) bool {
+//   - 还没收口（!Done）→ 这一轮正在跑，不需要新的一轮；
+//   - 已收口（Done）→ 这是一个完整结论（哪怕结论是"全失败"），TTL 之内不必再问，
+//     超过 TTL 才重取（与前端 300 秒的刷新技术上对齐）。
+//
+// 从没取过（StartedAt 为零）当然要取。
+func ipInfoNeedNewRound(st IPInfoState, now time.Time) bool {
 	if st.StartedAt.IsZero() {
 		return true
 	}
 	if !st.Done {
-		// 已经推到过至少一个源的答案、却还是没定出 IP：说明这份中间态
-		// 没救了（那几个源都答不出可用 IP），该重启一轮。
-		// 反之 Probed=false 是"刚起的空壳"，那轮正在跑，不要叠加。
-		return st.Probed
+		return false
 	}
 	return now.Sub(st.StartedAt) > ipInfoCacheTTL
+}
+
+// ipInfoStale 判定"这份快照该不该重取"（= 什么时候算过期）。
+//
+// 三种情况都算过期：
+//   - 从没取过（零值）；
+//   - 已经收口但超过 TTL（与前端 300 秒的刷新技术上对齐）；
+//   - 收口了但一个 IP 都没定出来（全失败）也一样等 TTL 再重试，
+//     否则界面每次短轮询都会把三个源重新打一遍。
+//
+// 还有一道最小触发间隔（见 startIPInfoRefresh）只拦"重复触发"：
+// 用户连点刷新时不会把三个源打一串，但首次取证不受影响。
+//
+// 规则本体在 ipInfoNeedNewRound（唯一一份），这里只是换个措辞。
+func ipInfoStale(st IPInfoState, now time.Time) bool {
+	return ipInfoNeedNewRound(st, now)
 }
 
 // loadIPInfoState 读快照（指针型原子量的读法统一收在这里）。
@@ -120,11 +136,10 @@ func (a *App) storeIPInfoState(st IPInfoState) {
 // 连发几次 RPC，没有它就会同时打三份请求出去。
 func (a *App) startIPInfoRefresh() {
 	now := time.Now()
-	// 已经有一轮在跑就绝不叠加第二轮（CompareAndSwap(false,true) 在这里是不够的：
-	// 它只挡"同一瞬间的并发调用"，挡不住下面这个形态 —— 某个源中途就失败了，
-	// 界面在那一刻拉到一份"Probed=true 但 IP 为空"的中间态，ipInfoStale 会判它
-	// 该重取，而那一轮取证其实还在跑（最慢的源要等满 ipSourceTimeout）。
-	// 没有这道闸，挂掉的源会让每一份这样的中间态都叠一轮新取证，最终打成一片。
+	// 已经有一轮在跑就绝不叠加第二轮。这一道闸现在只有"刷新按钮"这条路径会用上
+	// （界面那条短轮询路径已经被 ipInfoNeedNewRound 挡在门外），但连点刷新是真实
+	// 存在的：没有它，用户连点几下就会同时打出去几份三源取证。
+	// CompareAndSwap(false,true) 也挡不住"同一瞬间的并发调用"之外的情形。
 	if a.ipInfoFetching.CompareAndSwap(true, true) {
 		return
 	}

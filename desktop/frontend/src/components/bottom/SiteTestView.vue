@@ -13,6 +13,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useStore } from '../../store'
 import api, { notify } from '../../api'
+import { pollIntervalMs, shouldPollIPInfo } from '../../ipinfo.js'
 
 const store = useStore()
 
@@ -134,11 +135,20 @@ async function loadInfo() {
 // 还没跑完，界面就会空在那里直到下一次 300 秒倒计时。
 // 【为什么必须动前端】后端只有拉取式接口、这个面板不订阅任何事件，没有"推"的通道：
 // 不补这几次短轮询，中间态（第一个源已到、详情还在路上）永远没机会显示。
-// 只在前几秒补几次，拿到 IP 且详情到位就停；300 秒的倒计时与刷新按钮的行为都不动。
+//
+// 【为什么不写"固定几次"】上一版是固定 6 次 × 1 秒 ≈ 6 秒窗口，于是
+// "最慢的那个源在 6 秒后才回来"时界面就停在中间态上，直到 300 秒倒计时 ——
+// 用户在真机上看到的就是"我的 IP 信息一直加载不出来"。
+// 现在改成"拉到有可用结果（或明确失败）才停"，并设总时长上限防无限轮询：
+// 判定规则全部在 src/ipinfo.js 里（纯函数、有单测），这里只负责循环与赋值。
 async function loadInfoProgressive() {
-  for (let i = 0; i < 6; i++) {
-    await new Promise((r) => setTimeout(r, 1000))
-    if (!info.value?.ip || info.value?.lat) return
+  const mountAt = Date.now()
+  let attempts = 0
+  for (;;) {
+    const wait = pollIntervalMs(attempts)
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    attempts += 1
+    if (!shouldPollIPInfo({ info: info.value, elapsedMs: Date.now() - mountAt, attempts })) return
     await loadInfo()
   }
 }
