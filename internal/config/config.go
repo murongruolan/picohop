@@ -45,7 +45,11 @@ const DefaultIdleTimeoutSec = 300
 //
 // 【为什么只在这里定义一次】以前 Default() 里写了一个地址、internal/app 的兜底
 // 又写死另一个，于是"设置里显示的默认值"和"空值时真正用的地址"不是同一个东西。
-const DefaultRealTestURL = "https://www.google.com/generate_204"
+// 【为什么用明文 HTTP 而不是 HTTPS】延迟要量的是"一次纯粹的网络往返"。HTTPS 会把
+// TLS 握手（跨境通常是 1~2 个额外往返、上百毫秒）算进每一份样本，于是数字整体偏高、
+// 节点之间的差异也被压平 —— 实测同一个节点能差出 190ms，看不出谁快谁慢。
+// 顺带把默认地址从 google 那条换掉：它常年不可达，测出来全是失败。
+const DefaultRealTestURL = "http://cp.cloudflare.com/generate_204"
 
 // DefaultRealTestAttempts 是「真连接延迟」的默认取样次数（结果取最小值）。
 //

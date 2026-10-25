@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,6 +61,34 @@ func TCPPing(ctx context.Context, host string, port int, timeout time.Duration) 
 // 真连接延迟
 // ------------------------------------------------------------------
 
+// RealPingSample 是一次取样的明细。
+//
+// 【为什么要有它】使用者拿另一家客户端实测同一批节点：那边 480/195/470/181，
+// 我们 371/398/382/400 —— 我们的数字"太平"，像是被某个固定开销主导。
+// 只看总耗时没法区分两种截然不同的原因：
+//   - 链路本身慢（网关远、测试地址远）→ 每份样本都慢，Dials 与 DialMs 不占大头；
+//   - 每次取样都在重新建链（连接没复用）→ 后几份样本的 Dials=1，DialMs 很大，
+//     于是"取最小值"根本没取到热连接，数字被建链拉平。
+//
+// DialMs 就是用来把这两种情况分开的。
+type RealPingSample struct {
+	// Elapsed 是请求发出到收到响应头的耗时（与 RealPing 的口径一致）。
+	Elapsed time.Duration
+	// Dials 是这次取样期间新建隧道的次数：0 = 复用了上一次的连接，1 = 又建了一条。
+	Dials int
+	// DialMs 是其中花在新建隧道上的时间（含前置与节点协议握手）。
+	DialMs time.Duration
+}
+
+// DialSummary 把每次取样的建链情况压成一行，日志里一眼能看出"是不是每次都在建链"。
+func DialSummary(samples []RealPingSample) string {
+	parts := make([]string, 0, len(samples))
+	for i, s := range samples {
+		parts = append(parts, fmt.Sprintf("#%d 建链 %d 次/%d ms", i+1, s.Dials, s.DialMs.Milliseconds()))
+	}
+	return strings.Join(parts, "，")
+}
+
 // RealPing 经 dial 走完整链路请求 rawURL，返回 (最优样本耗时, 全部样本, 错误)。
 //
 // 【计时区间】起点在 client.Do 之前，终点在 client.Do 返回时 —— 即"请求发出到
@@ -75,7 +104,7 @@ func TCPPing(ctx context.Context, host string, port int, timeout time.Duration) 
 // 的真实代价；取样次数为 1 时就只有它。调用方应当把它单独记进日志，别丢。
 //
 // attempts < 1 时按 1 次处理。全部样本都失败才返回错误；部分成功则用成功的那些。
-func RealPing(ctx context.Context, dial DialFunc, rawURL string, attempts int, timeout time.Duration) (time.Duration, []time.Duration, error) {
+func RealPingDetail(ctx context.Context, dial DialFunc, rawURL string, attempts int, timeout time.Duration) (time.Duration, []RealPingSample, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -89,10 +118,24 @@ func RealPing(ctx context.Context, dial DialFunc, rawURL string, attempts int, t
 	if err != nil {
 		return 0, nil, err
 	}
-	client := newHTTPClient(bound, timeout)
+	// 建链计数：包在 targetDial 的产物外面。
+	//
+	// 【为什么不包在原始 dial 外面】targetDial 允许 dial 为 nil（表示直连），
+	// 它内部才补一个默认拨号器；在外面直接调用 dial，nil 时会空指针崩溃
+	// （单元测试就是这么传的，实测踩到）。包在 bound 外面同样能数到"每次新建
+	// 隧道"，而且不改动任何原有语义。
+	var dialCount, dialNanos atomic.Int64
+	counted := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		start := time.Now()
+		conn, err := bound(ctx, network, addr)
+		dialNanos.Add(time.Since(start).Nanoseconds())
+		dialCount.Add(1)
+		return conn, err
+	}
+	client := newHTTPClient(counted, timeout)
 	defer client.CloseIdleConnections()
 
-	samples := make([]time.Duration, 0, attempts)
+	samples := make([]RealPingSample, 0, attempts)
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
@@ -109,12 +152,17 @@ func RealPing(ctx context.Context, dial DialFunc, rawURL string, attempts int, t
 				break
 			}
 		}
+		beforeCount, beforeNanos := dialCount.Load(), dialNanos.Load()
 		d, err := realPingOnce(ctx, client, rawURL)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		samples = append(samples, d)
+		samples = append(samples, RealPingSample{
+			Elapsed: d,
+			Dials:   int(dialCount.Load() - beforeCount),
+			DialMs:  time.Duration(dialNanos.Load() - beforeNanos),
+		})
 	}
 	if len(samples) == 0 {
 		if lastErr == nil {
@@ -122,13 +170,26 @@ func RealPing(ctx context.Context, dial DialFunc, rawURL string, attempts int, t
 		}
 		return 0, nil, lastErr
 	}
-	best := samples[0]
-	for _, d := range samples[1:] {
-		if d < best {
-			best = d
+	best := samples[0].Elapsed
+	for _, s := range samples[1:] {
+		if s.Elapsed < best {
+			best = s.Elapsed
 		}
 	}
 	return best, samples, nil
+}
+
+// RealPing 与 RealPingDetail 同口径，只返回耗时（给不需要建链明细的调用方用）。
+func RealPing(ctx context.Context, dial DialFunc, rawURL string, attempts int, timeout time.Duration) (time.Duration, []time.Duration, error) {
+	best, samples, err := RealPingDetail(ctx, dial, rawURL, attempts, timeout)
+	if err != nil {
+		return 0, nil, err
+	}
+	out := make([]time.Duration, 0, len(samples))
+	for _, s := range samples {
+		out = append(out, s.Elapsed)
+	}
+	return best, out, nil
 }
 
 // sampleGap 是两个取样之间的间隔（不计入耗时），与主流客户端的 100ms 间隔对齐。

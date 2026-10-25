@@ -217,13 +217,22 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 		if attempts < 1 {
 			attempts = config.DefaultRealTestAttempts
 		}
-		d, samples, err := tester.RealPing(ctx, dial, url, attempts, 15*time.Second)
+		// 15s：真连接要经前置 + 节点协议握手（REALITY 之类还要 uTLS）再打到目标站点，
+		// 冷连接几秒是常态；套用 TCP 那个 5s 设置会把能用的节点判成失败，所以单独给值。
+		d, samples, err := tester.RealPingDetail(ctx, dial, url, attempts, 15*time.Second)
 		if err == nil {
-			// 第一个样本是冷连接（含建链与 TLS），是"第一次打开网页"的真实代价；
+			ds := make([]time.Duration, 0, len(samples))
+			for _, sm := range samples {
+				ds = append(ds, sm.Elapsed)
+			}
+			// 第一份样本是冷连接（含建链与 TLS），是"第一次打开网页"的真实代价；
 			// 结果取全部样本里的最小值（隧道建好之后一次往返），与主流客户端同口径。
-			// 两者差得多时，看这一行就能分清是链路慢还是建链慢。
-			a.Logf("「%s」真连接延迟取样 %s（冷连接 %d ms，取最小 %d ms）",
-				n.Name, formatMsList(samples), samples[0].Milliseconds(), d.Milliseconds())
+			// 后面那截"建链 N 次 / M ms"专门用来判断数字是不是被建链拉平的：
+			// 第 2 份样本若显示"建链 0 次"，说明连接复用成立，剩下的差异只能来自
+			// 测试地址与端点远近；若每次都显示"建链 1 次"，说明每份样本都在重新建链。
+			a.Logf("「%s」真连接延迟取样 %s（冷连接 %d ms，取最小 %d ms；%s）",
+				n.Name, formatMsList(ds), samples[0].Elapsed.Milliseconds(), d.Milliseconds(),
+				tester.DialSummary(samples))
 		}
 		if err != nil {
 			a.Logf("「%s」真连接延迟测试失败：%v", n.Name, err)
