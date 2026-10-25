@@ -106,6 +106,9 @@ export const api = {
   getNodes: () => call('GetNodes'),
   getSummary: () => call('GetSummary'),
   getLogs: () => call('GetLogs'),
+  // 清空的是**内存里那环**（界面显示用的那份），不是磁盘上的日志文件：
+  // 只清前端数组的话，后端环里还在，下一次 GetLogs 会原样把旧行送回来。
+  clearLogs: () => call('ClearLogs'),
   validate: () => call('Validate'),
 
   // 设置

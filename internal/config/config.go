@@ -62,6 +62,13 @@ const DefaultRealTestAttempts = 2
 // MaxRealTestAttempts 是取样次数上限。再多只是拖长测试时间，最小值也不会更小。
 const MaxRealTestAttempts = 5
 
+// DefaultLogMaxMiB 是日志文件总占用上限的默认值（MiB），0 表示不清理。
+//
+// 【为什么是 20】它与 internal/app 的单文件上限 4 MiB 是配套的：
+// 20 MiB / 4 MiB = 5，正好是"1 个当前文件 + 4 个轮转文件"，见那里的注释。
+// 界面设置里的数字就是它的倍数关系，两处要一起改。
+const DefaultLogMaxMiB = 20
+
 // Settings 是全局设置。
 //
 // 刻意保持精简：只保留主流客户端里我们**切实会用到**的项，
@@ -109,6 +116,20 @@ type Settings struct {
 	NotificationDurationMs int `json:"notificationDurationMs"`
 	// LogLines 是界面日志面板保留的最大行数。
 	LogLines int `json:"logLines"`
+
+	// LogMaxMiB 是 data\ 下日志文件的**总占用上限**（MiB），0 = 不清理。
+	//
+	// 【为什么是"大小"而不是"按天"】日志量的驱动因素是连接条数，不是时间：
+	// 一天可能只写几十行，也可能因为某个程序疯狂重连写满几百 MB。按天分文件
+	// 只解决"单个文件别太大"，挡不住总量；只有大小上限才能兜住磁盘占用。
+	//
+	// 【为什么 0 表示不清理】与项目里其它"0 = 用默认值"的字段不同，这里 0 是一个
+	// 有意义的选择（用户想留全量日志去排查）。默认值由 Default() / normalize() 填
+	// DefaultLogMaxMiB，所以"没设过"不会落进这个分支。
+	//
+	// 取用时请走 internal/app 的日志轮转逻辑（它按这个值算保留几个轮转文件），
+	// 负数一律当 0 处理。
+	LogMaxMiB int `json:"logMaxMiB"`
 
 	// IPInfoURL 是"我的 IP 信息"查询用的接口地址；空表示用内置默认值
 	// （https://ipinfo.io/json —— 实测直连可用且字段齐全）。
@@ -226,6 +247,7 @@ func Default() *Config {
 			Theme:                  "system",
 			NotificationDurationMs: 4000,
 			LogLines:               500,
+			LogMaxMiB:              DefaultLogMaxMiB,
 
 			ShortcutToggleWindow: "Ctrl+Alt+C",
 			// 不用 Ctrl+Alt+A：微信/QQ 的截图占着它
@@ -619,8 +641,34 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("配置文件格式错误 (%s): %w", path, err)
 	}
 	cfg.Path = path
-	cfg.normalize()
+	// 探测 logMaxMiB 这个键在不在（不解析进 cfg，只是问一句"有没有"）。
+	// 【为什么非探测不可】0 对这个字段是**合法取值**（= 不清理日志），
+	// 而"老配置里根本没写过这个键"反序列化后同样是 0。不区分的话，
+	// 用户显式设的 0 会在下次启动时被默认值 20 覆盖掉，那个开关就永远关不掉。
+	cfg.normalize(logMaxMiBKeyPresent(data))
 	return cfg, nil
+}
+
+// logMaxMiBKeyPresent 判断原始 JSON 里有没有 settings.logMaxMiB 这个键。
+//
+// 用一个 *int 反序列化：键存在（哪怕是 0）指针就非 nil，不存在就是 nil。
+//
+// 【为什么要把 settings 那一层也带上】这个字段在 settings 对象**里面**，
+// 只探顶层是永远探不到的（顶层压根没有 logMaxMiB 这个键）—— 那样所有配置
+// 都会被判成"没有这个键"，用户显式设的 0 每次启动都会被默认值 20 覆盖，
+// 开关等于关不掉。settings 本身缺失时这个指针为 nil，同样算"没有"。
+//
+// 解析失败一律当成"键存在"（保守：宁可不动用户的值，也不悄悄改成默认值）。
+func logMaxMiBKeyPresent(data []byte) bool {
+	var probe struct {
+		Settings *struct {
+			LogMaxMiB *int `json:"logMaxMiB"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return true
+	}
+	return probe.Settings != nil && probe.Settings.LogMaxMiB != nil
 }
 
 // Save 把配置原子写入 path（先写临时文件再改名，避免半截文件）。
@@ -837,7 +885,22 @@ func (c *Config) NormalizeNode(n *Node) {
 }
 
 // normalize 填补缺失字段，避免旧配置文件导致空值。
-func (c *Config) normalize() {
+//
+// 【logMaxMiBPresent 这个可选参数为什么存在】LogMaxMiB 的 0 是**有含义**的
+// （不清理日志），所以"0"与"老配置里没有这个键"必须区分开：前者要原样保留，
+// 后者要填默认值。JSON 反序列化后两者都是 0，分辨不出来，只能由解析方（Load）
+// 先探测键在不在，再把结论传进来。不传（例如测试里直接构造 Config）按"键存在"
+// 处理 —— 程序里显式赋值的一方本来就该为自己的值负责。
+func (c *Config) normalize(logMaxMiBPresent ...bool) {
+	// 【必须在 d := Default() 之前取值】Default() 会给 LogMaxMiB 填上默认值 20，
+	// 而我们下面正是要判断"用户写的是不是 0"。先取一份原始值，后面的判断才看的是
+	// **用户写进来的那个数**，而不是默认值。
+	logMaxMiB := c.Settings.LogMaxMiB
+	// 有没有 logMaxMiB 这个键：默认按"有"处理，调用方传了以调用方为准。
+	logMaxMiBSet := true
+	if len(logMaxMiBPresent) > 0 {
+		logMaxMiBSet = logMaxMiBPresent[0]
+	}
 	d := Default()
 	if c.Front.Type == "" {
 		c.Front.Type = d.Front.Type
@@ -897,6 +960,20 @@ func (c *Config) normalize() {
 	}
 	if s.LogLines == 0 {
 		s.LogLines = d.Settings.LogLines
+	}
+	// 日志总占用上限：负数（非法值）当 0 处理，也就是"不清理" —— 负数如果原样
+	// 留着，下游算"保留几个轮转文件"时会算出负数，变成每写一行就轮转一次、
+	// 还什么都删不掉。0 本身是一个**有意义的用户选择**（留全量日志），所以不能
+	// 无条件把 0 当成"没设过"，只有配置文件里**压根没有这个键**时才填默认值 ——
+	// 是不是缺这个键由调用方探测后经 logMaxMiBPresent 传进来（见 Load）。
+	if logMaxMiB < 0 {
+		s.LogMaxMiB = 0
+	} else if logMaxMiB > 0 {
+		s.LogMaxMiB = logMaxMiB // 原样保留用户设的值（d := Default() 已经改过一次 s）
+	} else if !logMaxMiBSet {
+		s.LogMaxMiB = d.Settings.LogMaxMiB
+	} else {
+		s.LogMaxMiB = 0 // 用户显式写的 0：不清理
 	}
 	// 快捷键：空 = 用默认值；显式写 "none" = 不注册这一条
 	// （不拿空字符串表示"关闭"，否则老配置与"没设过"就没法区分了）

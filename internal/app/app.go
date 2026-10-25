@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,6 +63,20 @@ type App struct {
 	logger  *log.Logger
 	logFile *os.File
 	logs    *ringBuffer
+
+	// logSink 负责"写文件 + 按大小轮转 + 按上限清理"，见 logfile.go。
+	// 【为什么单独一个字段，而不是继续只留 logFile】轮转时换的是文件句柄，
+	// 而 logger 攥着的是 Writer；sink 是那个能在内部换句柄的 Writer。
+	logSink *logSink
+
+	// logMaxMiB 是日志总占用上限（MiB）的**原子**快照，0 = 不清理。
+	//
+	// 【为什么不用 a.mu 保护它】轮转判断发生在 Logf 那条路径上，而 Logf 有可能
+	// 在持有 a.mu 时被调用（改配置之后顺手记一行很容易写成那样）。一旦在 Logf 里
+	// 回头去拿 a.mu，就是自锁死。而轮转判断又需要**现取**这个值（用户在设置里改完
+	// 要立刻生效），所以用原子量：读它不加锁、也不会死锁。
+	// 写入只有两处：New 与 SetSettings，见 setLogMaxMiB。
+	logMaxMiB atomic.Int64
 
 	// 统计基线：服务内部的计数是"本次运行累计"，
 	// 用它的增量去累加"今日"统计，停掉再启动才不会重复计。
@@ -137,6 +152,10 @@ func New(cfgPath string) (*App, error) {
 		closing:       make(chan struct{}),
 		lastDay:       config.Today(),
 	}
+	// 日志总占用上限取一份原子快照（见 logMaxMiB 字段的注释：轮转判断要现取，
+	// 但又不能为此去拿 a.mu）。cfg 已经过 config.Load 的 normalize()，
+	// 老配置里没有这个键时也已经是默认值。
+	a.setLogMaxMiB(cfg.Settings.LogMaxMiB)
 
 	// 【安全】先把数据目录收紧到"当前用户 + Administrators + SYSTEM"再往里写东西。
 	//
@@ -152,21 +171,18 @@ func New(cfgPath string) (*App, error) {
 		fmt.Fprintf(os.Stderr, "警告：数据目录权限没能收紧（%v），其他本地用户可能读到里面的凭据\n", hardenErr)
 	}
 
-	if f, err := os.OpenFile(config.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-		a.logFile = f
-		// 【为什么落盘这条 log.Logger 不带自己的时间戳】行首的时间由 Logf 自己拼
-		// （config.FormatLogTime 的三档格式）。再让 log 包加一个它自己的
-		// "2009/11/10 23:00:00" 就是**同一行两个时间**，而且那个固定格式也不是
-		// 我们要的三档。所以这里 flags 传 0、前缀传空，文件里落下的就是：
-		//     12:08:14 正文
-		a.logger = log.New(f, "", 0)
-	} else {
-		// 兜底走 stderr：这时**保留** LstdFlags，理由有两条 ——
-		//   1. 打开日志文件失败时，stderr 可能就是排障的唯一出口（命令行版会把它打给用户）；
-		//   2. 这条分支只发生在没有 data\ 目录可写的异常情况下，多一个完整日期
-		//      比少一个更有用。代价是行首会有两个时间（log 包的和我们的），
-		//      但**它不会进日志文件**，界面显示的那份也只有我们自己那个前缀。
-		a.logger = log.New(os.Stderr, "", log.LstdFlags)
+	// 日志落盘：句柄、按大小轮转、按上限清理三件事都交给 logSink（见 logfile.go）。
+	//
+	// 【为什么落盘这条 log.Logger 不带自己的时间戳】行首的时间由 Logf 自己拼
+	// （config.FormatLogTime 的三档格式）。再让 log 包加一个它自己的
+	// "2009/11/10 23:00:00" 就是**同一行两个时间**，而且那个固定格式也不是
+	// 我们要的三档。所以那边 flags 传 0、前缀传空，文件里落下的就是：
+	//     12:08:14 正文
+	// 文件打不开时会**自动退化**成只写 stderr（并在那里保留 LstdFlags），
+	// 应用照常启动、代理照常转发 —— 日志坏掉不该让程序不能用。
+	a.logSink, a.logger = newLogSinkFor(a.currentLogMaxMiB)
+	if a.logSink.file != nil {
+		a.logFile = a.logSink.file
 	}
 	if hardenErr != nil {
 		a.logger.Printf("警告：数据目录权限没能收紧（%v）：其他本地用户可能读到 config.json 里的凭据", hardenErr)
@@ -174,6 +190,14 @@ func New(cfgPath string) (*App, error) {
 
 	a.rollDayLocked()
 	go a.statsLoop()
+	// 启动时顺手清一次很旧的轮转日志。
+	//
+	// 【为什么单独起 goroutine】清理要遍历目录、还要逐个删文件（Windows 上删文件
+	// 可能因为被杀软/索引器占用而重试），放在启动路径上会拖慢启动 —— 而它一点也不急。
+	// 先在**当前 goroutine**里把目录与阈值取好再交给 goroutine：这样测试里
+	// 改了 PICOHOP_DATA_DIR 也不会出现"goroutine 读到的目录和测试想的不一样"。
+	logDir := filepath.Dir(config.LogPath())
+	go reapOldRotated(logDir, logStartupMaxAge)
 	// 把"连接流水"接进网络日志缓冲。
 	//
 	// 数据源只有**我们自己的代理 handler**（proxy.ConnEvent）—— 它才知道"谁连了哪儿"。
@@ -191,6 +215,11 @@ func (a *App) Close() {
 	a.closeOne.Do(func() { close(a.closing) })
 	a.StopAll()
 	a.persistStats(true)
+	// 关句柄统一走 sink：轮转后 a.logFile 可能指向旧的那个文件，
+	// 真正"现在开着的"句柄只有 sink 知道。
+	if a.logSink != nil {
+		a.logSink.close()
+	}
 	if a.logFile != nil {
 		_ = a.logFile.Close()
 	}
@@ -271,6 +300,30 @@ func (a *App) Logf(format string, args ...any) {
 // Logs 返回界面日志面板要显示的最近若干行。
 func (a *App) Logs() []string { return a.logs.snapshot() }
 
+// ClearLogs 清空界面显示的那份日志（内存环形缓冲）。
+//
+// 【为什么只清内存、不动文件】这两份东西的用途完全不同：界面那份是"我刚刚看到的
+// 那些行"，用户想清掉往往只是想重新看；而 data\picohop.log 是**取证材料** ——
+// 出问题之后要拿去查的，随手清掉等于把证据删了。所以这个接口只清内存，
+// 文件要继续增长、继续按大小轮转（见 logfile.go）。
+func (a *App) ClearLogs() {
+	a.logs.clear()
+}
+
+// setLogMaxMiB 记录日志总占用上限（MiB）。负数当 0（不清理）处理。
+func (a *App) setLogMaxMiB(mib int) {
+	if mib < 0 {
+		mib = 0
+	}
+	a.logMaxMiB.Store(int64(mib))
+}
+
+// currentLogMaxMiB 返回日志总占用上限（MiB），0 = 不清理。
+//
+// 传给 logSink 当作"轮转文件最多留几个"的取数函数：每次轮转现取，
+// 用户改完设置不用重启就生效。
+func (a *App) currentLogMaxMiB() int { return int(a.logMaxMiB.Load()) }
+
 // ------------------------------------------------------------------
 // 配置访问
 // ------------------------------------------------------------------
@@ -348,6 +401,9 @@ func (a *App) SetSettings(s config.Settings) error {
 	a.mu.Lock()
 	a.cfg.Settings = s
 	a.mu.Unlock()
+	// 日志上限也要跟着更新：轮转判断读的是那个原子快照，不更新的话
+	// "改完设置不重启不生效"，而用户改它的目的恰恰是马上少占点磁盘。
+	a.setLogMaxMiB(s.LogMaxMiB)
 	if err := a.Save(); err != nil {
 		return err
 	}
@@ -438,6 +494,23 @@ func (r *ringBuffer) snapshot() []string {
 	out = append(out, r.data[r.next:]...)
 	out = append(out, r.data[:r.next]...)
 	return out
+}
+
+// clear 清空缓冲。
+//
+// 【为什么连 next / full 一起归零】清空不只是"把里面的字符串丢掉"：读的时候
+// 是按 next 与 full 决定从哪一格开始读的。只清内容不重置这两个游标，
+// snapshot() 会从**旧位置**读起，于是"点了清空，界面上还剩几行"。
+//
+// 用 make 换一个新的空切片，而不是逐个置空字符串：后者底层数组里那些已经取走的
+// 字符串仍然被引用着（长度不变、下一次 add 才会逐个覆盖），而清空的语义就是
+// 立即归还。
+func (r *ringBuffer) clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.data = make([]string, len(r.data))
+	r.next = 0
+	r.full = false
 }
 
 // encodeNotify 把通知编码成一段文本传给前端。

@@ -475,6 +475,19 @@ func (a *API) GetLogs() []string {
 	return lines
 }
 
+// ClearLogs 清空界面显示的那份日志（内存环形缓冲）。
+//
+// 【为什么不动 data\picohop.log】文件是出问题之后要拿去查的取证材料，
+// 界面上点一下"清空"就把它删了/截断了，等于把证据一起清掉。
+// 这一点与 internal/app.App.ClearLogs 的注释是同一件事，两边要一起改。
+func (a *API) ClearLogs() error {
+	if a.app == nil {
+		return errNoApp
+	}
+	a.app.ClearLogs()
+	return nil
+}
+
 // GetSettings 返回全局设置。
 func (a *API) GetSettings() config.Settings {
 	if a.app == nil {

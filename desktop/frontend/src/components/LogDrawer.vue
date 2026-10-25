@@ -2,12 +2,12 @@
 /**
  * 运行日志抽屉。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Delete, Document, Download } from '@element-plus/icons-vue'
 import { useStore } from '../store'
 import { useUi } from '../ui'
 import api, { notify } from '../api'
-import { useLogAutoScroll } from '../logscroll'
+import { useLogAutoScroll, resetLogScroll } from '../logscroll'
 
 const store = useStore()
 const ui = useUi()
@@ -55,8 +55,21 @@ async function copyAll() {
   }
 }
 
-function clearView() {
-  store.logs = []
+/**
+ * 清空：清的是**后端内存里那份**（界面显示的就是它），不是磁盘上的日志文件。
+ *
+ * 【为什么不能只清前端数组】抽屉打开时每 2s 拉一次 GetLogs。只清数组的话，
+ * 后端环里旧行还在，下一次拉取原样带回来 —— 用户看到的就是"清空了两秒后又全回来"。
+ * store.clearLogs 先 await 后端。
+ *
+ * 【为什么清完要 resetLogScroll】抽屉的滚动由 logscroll 管，它记着"我们上次停在
+ * 哪个位置"用来判断用户有没有自己往上翻。清空后容器变空、scrollTop 归零，
+ * 若那份台账不复位，下一条日志进来时会被判成"用户翻上去了"而拒绝跟随到底。
+ */
+async function clearView() {
+  await store.clearLogs()
+  await nextTick()
+  resetLogScroll(scroller.value)
 }
 
 async function openFile() {
@@ -76,7 +89,7 @@ async function openFile() {
         <span class="cp-dim" style="font-size: 12px">{{ store.logs.length }} 行</span>
         <div class="cp-spacer" />
         <el-button size="small" :icon="Download" @click="copyAll">复制全部</el-button>
-        <el-button size="small" :icon="Delete" @click="clearView">清空显示</el-button>
+        <el-button size="small" :icon="Delete" @click="clearView">清空</el-button>
         <el-button size="small" :icon="Document" @click="openFile">打开日志文件</el-button>
       </div>
     </template>

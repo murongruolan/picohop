@@ -129,6 +129,35 @@ function onRecordKey(e) {
 let originalFront = ''
 let originalSettings = ''
 
+/**
+ * 日志文件总量上限的默认值（MiB），与 Go 侧默认值一致。
+ *
+ * 【为什么读回时要兜底成它】这个字段可能缺失（旧配置、后端还没写入），
+ * 也可能是空的 —— 直接落进 el-select 会显示成空白，用户会以为"没设"然后
+ * 保存出一个非法值。空/非法一律当默认值处理。
+ */
+const LOG_MAX_DEFAULT_MIB = 20
+
+/** 日志上限下拉的选项：0 在界面上写「不清理」。 */
+const logMaxOptions = [
+  { value: 20, label: '20 MiB' },
+  { value: 50, label: '50 MiB' },
+  { value: 200, label: '200 MiB' },
+  { value: 0, label: '不清理' },
+]
+
+/**
+ * 把读回来的日志上限收拾成一个合法值。
+ *
+ * 【为什么负数也要挡】负数在 el-select 里挑不到任何选项（选项里没有它），
+ * 界面会空着；而留一个空值和留一个非法值，对后端是同一件事。所以统一回落默认值。
+ */
+function normalizeLogMaxMiB(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n < 0) return LOG_MAX_DEFAULT_MIB
+  return Math.round(n)
+}
+
 function blankSettings() {
   return {
     defaultListenHost: '127.0.0.1',
@@ -145,6 +174,8 @@ function blankSettings() {
     theme: 'system',
     notificationDurationMs: 4000,
     logLines: 500,
+    // 日志文件总量上限（MiB）：0 表示不清理（只增不减）。默认与 Go 侧一致。
+    logMaxMiB: LOG_MAX_DEFAULT_MIB,
     shortcutToggleWindow: 'Ctrl+Alt+C',
     shortcutToggleAll: 'Ctrl+Alt+Shift+A',
     // 订阅下载用的 UA。默认值与后端 config.DefaultSubscriptionUA 保持一致。
@@ -177,6 +208,9 @@ watch(visible, async (v) => {
   try {
     const [s, f] = await Promise.all([api.getSettings(), api.getFront()])
     Object.assign(form, blankSettings(), s || {})
+    // 【兜底必须在算 originalSettings 之前】originalSettings 是下面那个
+    // settingsDirty 的基准：先把非法值收拾干净再快照，"没动过却显示有改动"就不会出现。
+    form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
     Object.assign(front, blankFront(), f || {})
     originalFront = JSON.stringify(front)
     originalSettings = JSON.stringify(form)
@@ -203,6 +237,9 @@ const themeOptions = [
 async function save() {
   saving.value = true
   try {
+    // 保存前再兜一次：读回来时的兜底只管"打开弹窗"这条路，
+    // 用户手改、恢复默认、以后新增的入口都要落在同一个地方收口。
+    form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
     if (frontDirty.value) await api.saveFront({ ...front })
     if (settingsDirty.value) await api.saveSettings({ ...form })
     if (!frontDirty.value && !settingsDirty.value) notify('info', '没有改动', '')
@@ -247,6 +284,7 @@ async function resetAll() {
   try {
     const s = await api.resetSettings()
     Object.assign(form, blankSettings(), s || {})
+    form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
     originalSettings = JSON.stringify(form)
     store.setTheme(form.theme)
   } catch (e) {
@@ -430,6 +468,24 @@ const meta = computed(() => store.meta || {})
           </el-form-item>
           <el-form-item label="日志保留行数">
             <el-input v-model="form.logLines" type="number" style="width: 120px" />
+          </el-form-item>
+          <!-- 日志文件上限：与上面那条（内存里保留多少行）是两件事，
+               所以紧跟在一起放，都在「界面」这组的日志相关字段里。 -->
+          <el-form-item label="日志文件上限">
+            <el-select v-model="form.logMaxMiB" style="width: 120px">
+              <el-option v-for="o in logMaxOptions" :key="o.value" :label="o.label" :value="o.value" />
+            </el-select>
+            <el-tooltip
+              content="磁盘上的日志文件超过这个总量就轮转并删掉最旧的；选「不清理」则只增不减"
+              placement="top"
+              :show-after="400"
+            ><span class="cp-tip-icon">?</span></el-tooltip>
+          </el-form-item>
+          <!-- 日志文件就在数据目录里，所以复用 openDataDir，不为这一件事新开一个后端方法 -->
+          <el-form-item label=" ">
+            <el-button :icon="Folder" @click="openPath(api.openDataDir, '日志所在目录')">
+              打开日志所在目录
+            </el-button>
           </el-form-item>
         </el-form>
       </el-tab-pane>

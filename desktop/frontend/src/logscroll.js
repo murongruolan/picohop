@@ -146,6 +146,23 @@ function userMovedUp(el) {
 }
 
 /**
+ * 忘掉"我们上次把这条容器停在哪"，并把它的滚动位置归零。
+ *
+ * 【为什么清空日志后必须调它】lastKnownTop 是按元素记的，且**跨调用**有效。
+ * 用户先往上翻（记为 3000），再点清空：内容没了、scrollTop 被浏览器夹回 0，
+ * 但台账里还是 3000。下一条日志进来时 userMovedUp() 会算出 "0 < 3000 - 24"，
+ * 判定成"用户自己翻上去了"→ 拒绝跟随 → 表现为"清空之后自动滚动就再也不动了"。
+ * 清空是"从零开始"，台账也必须从零开始。
+ *
+ * 这里不改日志内容、也不做重试：清空后容器本来就是空的，把位置归零就够了。
+ */
+export function resetLogScroll(el) {
+  if (!el) return
+  lastKnownTop.delete(el)
+  el.scrollTop = 0
+}
+
+/**
  * 把"日志视图（要不要滚）"接成自动跟随。
  *
  * @param {() => HTMLElement|null|undefined} getEl

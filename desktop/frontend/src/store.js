@@ -386,15 +386,52 @@ export const useStore = defineStore('cp', {
     },
 
     async refreshLogs() {
+      // 【世代号：清空之后，清空之前发出的那次拉取必须作废】
+      //
+      // 竞态是真实存在的：LogDrawer 每 2s 拉一次，用户点的"清空"完全可能正好
+      // 落在那次请求的路上。响应回来时带着的是**清之前**的旧行，如果照写不误，
+      // 界面就会在"清空"之后又被旧行填满 —— 表现为"点了清空，一秒后日志自己回来了"。
+      // 只靠"clearLogs 先 await 后端"挡不住这一条：那解决的是"之后发的请求"，
+      // 解决不了"之前发出去、现在才回来"的那一个。
+      // 所以拉取前记下世代号，写回之前再核一次：清空会推进它，于是过期的响应被丢弃。
+      const gen = this._logGen || 0
       try {
-        this.logs = (await api.getLogs()) || []
+        const lines = (await api.getLogs()) || []
+        if ((this._logGen || 0) === gen) this.logs = lines
       } catch {
         /* 忽略 */
       }
     },
 
-    // 网络日志：**游标式增量拉取**。日志每秒可能进来十几条，
-    // 每次都把整段重新传一遍是不可接受的。
+    /**
+     * 清空用户日志。
+     *
+     * 【为什么必须先 await 后端、再清前端数组】
+     * 后端那份日志是"环 + 序号"的形态：只清前端数组的话，环里的旧行还在，
+     * 下一次 GetLogs（LogDrawer 每 2s 一次）会把它们**原样送回来** ——
+     * 用户看到的就是"点了清空，两秒后旧日志全回来了"。
+     * 先等后端清完再清前端，两个方向都不会被旧数据回填：
+     *   - 清空之前已经发出去、还在路上的那次 GetLogs：由 _logGen 作废（见 refreshLogs）；
+     *   - 清空之后发的请求：后端环已空，返回的就是空。
+     * refreshLogs 是整体替换（`this.logs = ...`）而不是追加，所以也不存在
+     * "旧行和新行合并"的问题。
+     */
+    async clearLogs() {
+      try {
+        await api.clearLogs()
+      } catch (e) {
+        // 后端清不掉（旧版本没有这个方法等）也要把界面清掉：
+        // 留着用户点过"清空"却毫无反应，比"这次没清干净"更糟。
+        console.error('清空日志失败', e)
+      }
+      // 推进世代号：让清空之前发出的那次拉取回来时自我作废，而不是把旧行写回来
+      this._logGen = (this._logGen || 0) + 1
+      this.logs = []
+      // 清完把"有新日志"的脏标记收掉，免得刚清空又立刻触发一次拉取
+      this._logDirty = false
+    },
+
+    // 网络日志：**游标式增量拉取**。日志每秒可能进来十几条，    // 每次都把整段重新传一遍是不可接受的。
     async refreshNetworkLogs() {
       try {
         const [lines, seq] = await api.getNetworkLogs(this.netSeq)

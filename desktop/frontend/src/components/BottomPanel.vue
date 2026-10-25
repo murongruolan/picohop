@@ -8,13 +8,13 @@
  *
  * 文案规则（同一份文档）：只放标签与值，解释一律进 tooltip，不写说明句。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import {ArrowDown, ArrowUp, Search, Delete, CopyDocument} from '@element-plus/icons-vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import {ArrowDown, ArrowUp, Search, Delete, CopyDocument, FolderOpened} from '@element-plus/icons-vue'
 import { useStore } from '../store'
 import { useUi } from '../ui'
 import api, { notify } from '../api'
 import { formatBytes } from '../columns'
-import { useLogAutoScroll } from '../logscroll'
+import { useLogAutoScroll, resetLogScroll } from '../logscroll'
 import TrafficView from './bottom/TrafficView.vue'
 import SiteTestView from './bottom/SiteTestView.vue'
 import ConnectionsView from './bottom/ConnectionsView.vue'
@@ -217,6 +217,21 @@ function openLogs() {
   persist()
 }
 
+/**
+ * 打开数据目录（日志文件就在里面）。
+ *
+ * 【为什么复用 openDataDir 而不是新增一个"打开日志目录"】数据目录是同一个目录，
+ * 后端也已经有一个同样的方法；再开一个只会多一份要跟着改的东西。
+ * 失败时给提示而不是静默：用户点了没反应会以为是程序卡了。
+ */
+async function openDataDir() {
+  try {
+    await api.openDataDir()
+  } catch (e) {
+    notify('error', '打开日志所在目录失败', String(e?.message || e))
+  }
+}
+
 function copyPorts() {
   const ps = activePorts.value
   if (!ps.length) return
@@ -328,14 +343,33 @@ function copySelected() {
 
 // 清除所有：用户日志与网络日志一起清（按钮上的"清除本页"只清当前这一页）
 async function clearAllLogs() {
-  store.logs = []
-  await store.clearNetworkLogs()
+  // 先关菜单：它是被这次点击打开的，留着会盖在已经空了的日志框上
   closeLogMenu()
+  // 两个都走后端：用户日志清的是后端内存里那环（见 store.clearLogs），
+  // 网络日志有自己的清空方法 —— 只清前端数组的话，下一次拉取会把旧行原样带回来。
+  await store.clearLogs()
+  await store.clearNetworkLogs()
 }
 
 function clearCurrent() {
-  if (logTab.value === 'user') store.logs = []
+  // 用户日志必须经 store.clearLogs（后端那份也要清）；网络日志走它自己的清空
+  if (logTab.value === 'user') store.clearLogs()
   else store.clearNetworkLogs()
+}
+
+/**
+ * 「清空」：把用户日志从后端内存里清掉（**不删磁盘上的日志文件**）。
+ *
+ * 【为什么要 await 之后再收尾滚动】清空是异步的：数组清空后 DOM 里的行才消失，
+ * 容器里的旧 scrollTop 是"半空"位置。这里等清完、DOM 更新后再把滚动位置连同
+ * logscroll 记的台账一起归零，下一次新日志进来就不会被当成"用户自己翻上去了"
+ * 而拒绝跟随（表现为"清空后自动滚动就再也不动了"）。
+ * 容器在清空后本来就是空的，这一步不会跟用户的滚动意图打架。
+ */
+async function clearUserLogs() {
+  await store.clearLogs()
+  await nextTick()
+  resetLogScroll(logBox.value)
 }
 
 // 「自动滚动」开着时，**进入日志页就直接停在最新一行**。
@@ -493,6 +527,21 @@ watch(
             </el-tooltip>
             <span v-if="matchInfo" class="cp-log-match cp-num">{{ matchInfo }}</span>
             <el-button size="small" :icon="Delete" @click="clearCurrent">清除本页</el-button>
+            <!-- 「清空」与「清除本页」并排：两个都是"清"，差别只在清的是哪一份
+                 —— 本页 = 当前页签的前端数组，清空 = 连后端内存里那份一起清
+                 （所以清除本页之后旧行还会被下一次拉取带回来，清空不会）。
+                 并排放才能让这个差别有地方可讲。 -->
+            <el-tooltip
+              content="清空用户日志：连后端内存里那份一起清，之后的拉取不会再带回旧行。磁盘上的日志文件不动，可在数据目录里看"
+              placement="top"
+              :show-after="400"
+            >
+              <el-button size="small" :icon="Delete" @click="clearUserLogs">清空</el-button>
+            </el-tooltip>
+            <!-- 日志文件就在数据目录里，直接复用 openDataDir（不为这一件事新开后端方法） -->
+            <el-tooltip content="打开日志所在目录" placement="top" :show-after="400">
+              <el-button size="small" :icon="FolderOpened" @click="openDataDir" />
+            </el-tooltip>
             <el-tooltip content="自动滚动到末尾" placement="top" :show-after="400">
               <el-switch v-model="autoScroll" size="small" active-text="自动滚动" />
             </el-tooltip>
