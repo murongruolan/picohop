@@ -131,10 +131,20 @@ func TestFormatLogTimeTierLengths(t *testing.T) {
 	}
 }
 
-// TestLogTimePrefixSeparator 锁死前缀形态：时间戳右补空格到固定宽度（19）+ 一个分隔空格。
+// TestLogTimePrefixSeparator 锁死前缀形态：时间戳 + **一个**分隔空格。
+//
+// 【为什么必须恰好是 1 个】对齐宽度是"当前视图"的属性（见 LogTimePrefix 的注释）：
+// 三档时间戳长短不一，后端补空格只是把界面要用的对齐空白固化进日志文本 ——
+// 文件里、剪贴板里都会带上它。后端只负责"分开时间与正文"，对齐交给界面按当前
+// 行集合算（见 desktop/frontend/src/logfmt.js）。这里若改回补到固定宽度，这个用例会红。
 func TestLogTimePrefixSeparator(t *testing.T) {
 	now := time.Date(2026, 10, 25, 12, 8, 14, 0, time.Local)
-	if got, want := LogTimePrefix(now, now), "12:08:14    "; got != want {
+	if got, want := LogTimePrefix(now, now), "12:08:14 "; got != want {
+		t.Fatalf("LogTimePrefix = %q，期望 %q", got, want)
+	}
+	// 三档都只加一个空格：前缀长度 = 时间戳长度 + 1（不随档位补到同一个宽度）。
+	older := time.Date(2025, 12, 31, 23, 59, 59, 0, time.Local)
+	if got, want := LogTimePrefix(older, now), "2025/12/31 23:59:59 "; got != want {
 		t.Fatalf("LogTimePrefix = %q，期望 %q", got, want)
 	}
 }

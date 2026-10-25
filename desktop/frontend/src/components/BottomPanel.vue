@@ -15,6 +15,7 @@ import { useUi } from '../ui'
 import api, { notify } from '../api'
 import { formatBytes } from '../columns'
 import { useLogAutoScroll, resetLogScroll } from '../logscroll'
+import { logIndentWidth, splitLogLine } from '../logfmt'
 import TrafficView from './bottom/TrafficView.vue'
 import SiteTestView from './bottom/SiteTestView.vue'
 import ConnectionsView from './bottom/ConnectionsView.vue'
@@ -285,6 +286,25 @@ const matchInfo = computed(() => {
   return `${filteredLogs.value.length}/${sourceLines.value.length}`
 })
 
+// ---- 日志行的显示形态（用户日志与网络日志共用一套对齐规则）----
+
+/**
+ * 每一行拆成"时间戳 / 正文"两段再渲染（拆不出来时整行当正文，见 logfmt.js）。
+ *
+ * 网络日志的 fmtNetLine **没动**：它同样是"时间戳 + 空格 + 正文"的形状，
+ * 所以一样吃这套对齐；复制走的仍是原始行（copyShown / copySelected 用
+ * filteredLogs 与框选文本，不碰这里的两段）。
+ */
+const shownRows = computed(() => filteredLogs.value.map(splitLogLine))
+
+/**
+ * 对齐宽度按**当前显示的这一批行**算：过滤条件一改、页签一换、新日志一到，
+ * 这一列就跟着变（见 logfmt.js 的 logIndentWidth）。
+ *
+ * 宽度用 ch 下发在容器上由所有行继承（时间戳全是半角字符，与字号 / DPI 无关）。
+ */
+const logIndent = computed(() => `${logIndentWidth(filteredLogs.value)}ch`)
+
 // 复制**当前显示**的那些行（过滤之后的结果）——
 // 用户要的是"把我看到的这段日志发给你"，复制全部反而不是他要的。
 function copyShown() {
@@ -547,9 +567,22 @@ watch(
             </el-tooltip>
           </div>
 
-          <div ref="logBox" class="cp-logs-box" @contextmenu.prevent="openLogMenu" @click="closeLogMenu">
+          <div
+            ref="logBox"
+            class="cp-logs-box"
+            :style="{ '--cp-log-indent': logIndent }"
+            @contextmenu.prevent="openLogMenu"
+            @click="closeLogMenu"
+          >
             <div v-if="!filteredLogs.length" class="cp-logs-empty">—</div>
-            <div v-for="(l, i) in filteredLogs" :key="i" class="cp-logs-line">{{ l }}</div>
+            <!-- 两个 span 之间不能有换行/空格：这层是 white-space: pre-wrap，
+                 多一个空白字符正文就整体右移一列。时间戳段含那 1 个分隔空格
+                 且占满整段对齐宽度（.cp-log-ts），正文因此固定从同一列开始。 -->
+            <div
+              v-for="(row, i) in shownRows"
+              :key="i"
+              class="cp-logs-line"
+            ><span v-if="row.ts" class="cp-log-ts">{{ row.ts + ' ' }}</span><span class="cp-log-body">{{ row.body }}</span></div>
 
             <!-- 右键菜单：全选 / 复制所选 / 清除所有 -->
             <div

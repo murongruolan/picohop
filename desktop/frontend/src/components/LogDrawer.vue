@@ -8,12 +8,33 @@ import { useStore } from '../store'
 import { useUi } from '../ui'
 import api, { notify } from '../api'
 import { useLogAutoScroll, resetLogScroll } from '../logscroll'
+import { logIndentWidth, splitLogLine } from '../logfmt'
 
 const store = useStore()
 const ui = useUi()
 
 const scroller = ref(null)
 let timer = null
+
+// ---- 日志行的显示形态 ----
+
+/**
+ * 每一行拆成"时间戳 / 正文"两段再渲染（拆不出来时整行当正文，见 logfmt.js）。
+ *
+ * **复制仍然用 store.logs 里的原始行**（copyAll 直接 join 原始行）：这里的两段
+ * 只服务于显示，拼起来与原始行逐字节相同，所以框选复制也不会变样。
+ */
+const rows = computed(() => (store.logs || []).map(splitLogLine))
+
+/**
+ * 对齐宽度用 CSS 变量下发给这一屏的所有行（单位 ch：时间戳全是半角字符，
+ * 与字号 / DPI / 缩放无关，见 styles.css 的 .cp-log-ts）。
+ *
+ * 【为什么挂在容器上而不是每一行上】宽度是**这一批行**的属性：逐行绑一遍
+ * 只会让"行集合一变就要全体重算"散在每个 v-for 里。挂在容器上由子元素继承，
+ * 行集合一变（新日志 / 清空）这个 computed 自动重算。
+ */
+const indent = computed(() => `${logIndentWidth(store.logs || [])}ch`)
 
 const visible = computed({
   get: () => ui.logDrawer,
@@ -94,11 +115,22 @@ async function openFile() {
       </div>
     </template>
 
-    <div ref="scroller" class="cp-log" style="height: 100%; overflow-y: auto">
+    <div
+      ref="scroller"
+      class="cp-log"
+      :style="{ '--cp-log-indent': indent }"
+      style="height: 100%; overflow-y: auto"
+    >
       <div v-if="!store.logs.length" class="cp-dim">（暂无日志）</div>
-      <div v-for="(line, i) in store.logs" :key="i" class="cp-log-line cp-selectable">
-        {{ line }}
-      </div>
+      <!-- 两个 span 之间**不能**有换行/空格：这层是 white-space: pre-wrap，
+           多一个空白字符就会让正文整体右移一列（对齐就白做了）。
+           时间戳段含那 1 个分隔空格且占满整段对齐宽度（.cp-log-ts），
+           所以正文固定从同一列开始，与这一行的时间戳多长无关。 -->
+      <div
+        v-for="(row, i) in rows"
+        :key="i"
+        class="cp-log-line cp-selectable"
+      ><span v-if="row.ts" class="cp-log-ts">{{ row.ts + ' ' }}</span><span class="cp-log-body">{{ row.body }}</span></div>
     </div>
   </el-drawer>
 </template>
