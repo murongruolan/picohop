@@ -28,7 +28,15 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useStore } from '../store'
 import { useUi } from '../ui'
 import { useActions } from '../actions'
-import { ALL_COLUMNS, MIN_COL_WIDTH, MAX_COL_WIDTH, formatBytes, formatWhen } from '../columns'
+import {
+  FIXED_LEADING,
+  MIN_COL_WIDTH,
+  MAX_COL_WIDTH,
+  columnByKey,
+  moveColumn,
+  formatBytes,
+  formatWhen,
+} from '../columns'
 import { Refresh, Top } from '@element-plus/icons-vue'
 import NodeCell from './NodeCell.vue'
 
@@ -41,8 +49,20 @@ const wrapRef = ref(null)
 /** 滚动时"组头已经滑出视野"的那个组：侧边浮动按钮针对它操作。 */
 const stickyGroup = ref(null)
 
-/** 当前应该渲染的列，顺序按 ALL_COLUMNS 固定，不随勾选顺序乱跳。 */
-const cols = computed(() => ALL_COLUMNS.filter((c) => store.visibleColumns.includes(c.key)))
+/**
+ * 当前应该渲染的列。
+ *
+ * 顺序取自 store.columnOrder（用户拖过表头就是那份自定义顺序），显示与否仍由
+ * store.visibleColumns 过滤。columnOrder 是一份**包含全部列**的规范化排列
+ * （见 columns.js 的 normalizeColumnOrder），所以这里不会漏列，也不会因为
+ * 某个 key 不在顺序表里而整列消失。
+ */
+const cols = computed(() =>
+  store.columnOrder
+    .filter((key) => store.visibleColumns.includes(key))
+    .map((key) => columnByKey(key))
+    .filter(Boolean),
+)
 
 /**
  * 最右边那一列 = **填充列**。
@@ -106,6 +126,263 @@ function onHeaderDragEnd(newWidth, oldWidth, column) {
     column.realWidth = clamped
   }
   store.setColumnWidth(key, clamped)
+}
+
+// ------------------------------------------------------------------
+// 列顺序拖拽（长按表头 → 左右拖）
+// ------------------------------------------------------------------
+/**
+ * 【为什么用指针事件，而不是 HTML5 拖放（draggable + dragstart/dragover/drop）】
+ *   1. 需求是"长按"才进入排序。原生拖放按住可拖元素移动几像素就自动开始，
+ *      想延后只能在 dragstart 里补救，而那时浏览器已经进入拖放状态了；
+ *      于是"只想划一下表头"也会被当成重排。
+ *   2. **关键**：列宽拖拽是 Element Plus 用「表头上的 mousemove」(判断指针是否
+ *      落在右边缘 8px 内、记下 draggingColumn) + 「同一个 th 的 mousedown」实现的
+ *      （见 table-header/event-helper.mjs 的 handleMouseMove/handleMouseDown）。
+ *      pointerdown 之后浏览器照例会派发 mousedown，所以只要我们自己不
+ *      preventDefault / stopPropagation，它的列宽逻辑完全不受影响；反过来，
+ *      原生 dragstart 一旦抢先开始，浏览器就不再派发 mousemove —— 列宽会当场拖不动。
+ *   3. 指针事件能精确划出"从哪儿起不算"：按在右边缘热区里的那一下整个让给列宽，
+ *      我们连定时器都不起。
+ *
+ * 监听挂在 NodeTable 自己的容器上做事件代理：表头单元格是 Element Plus 渲染的，
+ * 列一变整个 thead 都会重建，逐个 th 绑监听会跟着失效。
+ */
+/** 表头单元格类名前缀，与模板里 el-table-column 的 label-class-name 对应。 */
+const COL_CLASS_PREFIX = 'cp-col-'
+/** 长按多久才认。太短会跟"点一下表头"混在一起，太长显得迟钝。 */
+const LONG_PRESS_MS = 260
+/** 长按成立之前允许的指针抖动；超过就认为用户在干别的，撤销这一下。 */
+const PRESS_SLOP_PX = 6
+/** 长按成立后，横向位移越过它才真的进入排序状态（避免"长按了但没拖"就改了顺序）。 */
+const DRAG_START_PX = 4
+/**
+ * 表头右边缘这一段归 Element Plus 的列宽热区（它自己的判定是 8px：
+ * `rect.right - event.clientX < 8`，且要求列宽 > 12px）。这里取 10px ——
+ * 多留 2px 余量：宁可少排一次，也不能把列宽拖拽弄坏。
+ */
+const RESIZE_HOT_PX = 10
+
+/**
+ * 拖拽的临时状态。
+ *
+ * 刻意不用 ref：它驱动的只有 DOM 类名和那根竖线，不需要 Vue 重渲染；
+ * 排序结果最后一次性写进 store 就够（写 store 会让整张表重排，过程中反复写会闪）。
+ */
+const colDrag = {
+  key: '',
+  th: null,
+  pointerId: -1,
+  startX: 0,
+  startY: 0,
+  x: 0,
+  armed: false,
+  active: false,
+  timer: 0,
+}
+
+/** 插入位置的竖线。挂到 body 上，用视口坐标定位（原因见 placeDropLine）。 */
+let dropLine = null
+
+/** 表头单元格对应的列 key（label-class-name 写在 th 的 class 里）。 */
+function headerKeyOf(th) {
+  for (const cls of th.classList) {
+    if (cls.startsWith(COL_CLASS_PREFIX)) return cls.slice(COL_CLASS_PREFIX.length)
+  }
+  return ''
+}
+
+/** 表头里所有可参与重排的列（按当前渲染顺序），排除固定三列与被拖的那一列。 */
+function movableHeaders() {
+  const header = wrapRef.value?.querySelector('.el-table__header-wrapper')
+  if (!header) return []
+  const out = []
+  for (const th of header.querySelectorAll('thead th')) {
+    const key = headerKeyOf(th)
+    if (!key || key === colDrag.key) continue
+    if (FIXED_LEADING.includes(key)) continue
+    out.push({ th, key })
+  }
+  return out
+}
+
+/**
+ * 指针落在哪两个可拖列之间。
+ *
+ * 判定用每一列的**中线**和指针比：指针越过几条中线就往后放几位。用中线而不是
+ * 左右边界，往左拖一格 / 往右拖一格的手感才对称（用边界判定时，落在同一列的
+ * 左半区与右半区会差出一格）。
+ *
+ * 返回 null 表示无处可放（没有别的可拖列）；返回的 boundaryX 是竖线该画在视口
+ * 的哪个 x 上 —— 指针落在固定三列上时它是第一根可拖列的左边缘，也就是
+ * "紧跟在固定三列后面"，于是别的列永远插不到前三列前面去。
+ */
+function insertionAt(x) {
+  const items = movableHeaders()
+  if (!items.length) return null
+  const rects = items.map((it) => it.th.getBoundingClientRect())
+  let index = 0
+  for (const r of rects) {
+    if (x > r.left + r.width / 2) index++
+    else break
+  }
+  if (index === 0) {
+    return { key: items[0].key, placeAfter: false, boundaryX: rects[0].left }
+  }
+  return {
+    key: items[index - 1].key,
+    placeAfter: true,
+    boundaryX: rects[index - 1].right,
+  }
+}
+
+/**
+ * 把插入竖线画到当前落点。
+ *
+ * 【为什么用 position: fixed + 视口坐标，而不是塞进表头做绝对定位】
+ * `.el-table__header-wrapper` 本身不是定位元素，塞进去就得去改 Element Plus 的
+ * 布局类；而表格横向滚动时表头是被它内部同步平移/滚动的，相对坐标反而更容易算错。
+ * 视口坐标每次从 getBoundingClientRect 现取，滚到哪儿都对（横向滚动时会在
+ * onScroll 里重画，见那里）。
+ */
+function placeDropLine(x) {
+  const header = wrapRef.value?.querySelector('.el-table__header-wrapper')
+  const at = insertionAt(x)
+  if (!header || !at) {
+    hideDropLine()
+    return
+  }
+  const rect = header.getBoundingClientRect()
+  if (!dropLine) {
+    dropLine = document.createElement('div')
+    dropLine.className = 'cp-col-dropline'
+    document.body.appendChild(dropLine)
+  }
+  dropLine.style.top = `${rect.top}px`
+  dropLine.style.height = `${rect.height}px`
+  dropLine.style.left = `${at.boundaryX}px`
+  dropLine.style.display = 'block'
+}
+
+function hideDropLine() {
+  if (dropLine) dropLine.style.display = 'none'
+}
+
+function startColumnDrag() {
+  if (colDrag.active) return
+  colDrag.active = true
+  // 半透明表示"这一列正在被搬"：比整列抬起来省事，也不动表头布局
+  colDrag.th?.classList.add('cp-col-dragging')
+  document.body.classList.add('cp-col-reordering')
+  // 直接写 body 的光标，让"正在搬"这件事在指针跑到别的列上时也看得出来。
+  // 这个内联值可能被表头 mousemove（列宽那套）改成 col-resize，
+  // 所以真正生效的是上面样式里带 !important 的那条类规则。
+  document.body.style.cursor = 'grabbing'
+  hideDropLine()
+}
+
+/** 收掉拖动的全部痕迹与监听。顺序拖拽要么走 pointerup，要么走这里。 */
+function endColumnDrag() {
+  clearTimeout(colDrag.timer)
+  colDrag.timer = 0
+  window.removeEventListener('pointermove', onHeaderPointerMove, true)
+  window.removeEventListener('pointerup', onHeaderPointerUp, true)
+  window.removeEventListener('pointercancel', onHeaderPointerUp, true)
+  window.removeEventListener('blur', onHeaderDragCancel)
+  if (colDrag.active) {
+    colDrag.th?.classList.remove('cp-col-dragging')
+    document.body.classList.remove('cp-col-reordering')
+    document.body.style.cursor = ''
+  }
+  hideDropLine()
+  colDrag.key = ''
+  colDrag.th = null
+  colDrag.pointerId = -1
+  colDrag.armed = false
+  colDrag.active = false
+}
+
+/**
+ * 表头上按下指针。
+ *
+ * 固定三列直接返回（不是"拖了无效"，而是压根不进入这套逻辑）；右边缘热区也直接
+ * 返回，把这一整段留给列宽拖拽。
+ *
+ * 注意这里**不** preventDefault、**不** stopPropagation：Element Plus 的列宽靠
+ * 紧随 pointerdown 的 mousedown 起步，拦掉它列宽就废了。
+ */
+function onHeaderPointerDown(ev) {
+  if (ev.button !== 0 || colDrag.timer || colDrag.armed || colDrag.active) return
+  const th = ev.target?.closest?.('th')
+  if (!th || !wrapRef.value?.contains(th)) return
+  const key = headerKeyOf(th)
+  if (!key || FIXED_LEADING.includes(key)) return
+  if (th.getBoundingClientRect().right - ev.clientX <= RESIZE_HOT_PX) return
+
+  colDrag.key = key
+  colDrag.th = th
+  colDrag.pointerId = ev.pointerId
+  colDrag.startX = ev.clientX
+  colDrag.startY = ev.clientY
+  colDrag.x = ev.clientX
+  colDrag.armed = false
+  colDrag.active = false
+  colDrag.timer = setTimeout(() => {
+    colDrag.timer = 0
+    colDrag.armed = true
+  }, LONG_PRESS_MS)
+
+  // 拖动可能跑出表头甚至出表格，所以监听挂在 window 上（capture：抢在别的
+  // pointermove 处理之前拿到坐标）
+  window.addEventListener('pointermove', onHeaderPointerMove, true)
+  window.addEventListener('pointerup', onHeaderPointerUp, true)
+  window.addEventListener('pointercancel', onHeaderPointerUp, true)
+  // 鼠标在窗口外松开时收不到 pointerup，靠窗口失焦兜底，否则会卡在拖动状态
+  window.addEventListener('blur', onHeaderDragCancel)
+}
+
+function onHeaderPointerMove(ev) {
+  if (ev.pointerId !== colDrag.pointerId) return
+  colDrag.x = ev.clientX
+
+  if (colDrag.active) {
+    // 拖动途中禁掉浏览器默认行为（否则按住表头拖一段会把文字选中一片蓝）
+    ev.preventDefault()
+    placeDropLine(ev.clientX)
+    return
+  }
+
+  const dx = Math.abs(ev.clientX - colDrag.startX)
+  const dy = Math.abs(ev.clientY - colDrag.startY)
+  if (!colDrag.armed) {
+    // 长按还没成立指针就跑了：多半只是滑过表头或在拖列宽，不认这一下
+    if (dx > PRESS_SLOP_PX || dy > PRESS_SLOP_PX) endColumnDrag()
+    return
+  }
+  if (dx < DRAG_START_PX) return
+  startColumnDrag()
+  placeDropLine(ev.clientX)
+}
+
+function onHeaderPointerUp(ev) {
+  if (colDrag.pointerId !== -1 && ev.pointerId !== colDrag.pointerId) return
+  // 先按当前落点把新顺序算出来，再收痕迹，最后才写 store：
+  // 写 store 会让 Element Plus 按新顺序重建表头，收痕迹必须在那之前做完，
+  // 否则类名和竖线可能留在已经换位/重建的 DOM 上收不干净。
+  let next = null
+  if (colDrag.active) {
+    const at = insertionAt(colDrag.x)
+    if (at) {
+      const moved = moveColumn(store.columnOrder, colDrag.key, at.key, at.placeAfter)
+      if (moved.join() !== store.columnOrder.join()) next = moved
+    }
+  }
+  endColumnDrag()
+  if (next) store.setColumnOrder(next)
+}
+
+function onHeaderDragCancel() {
+  endColumnDrag()
 }
 
 function rowClass({ row }) {
@@ -231,6 +508,8 @@ function onScroll() {
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0
     updateSticky(el)
+    // 拖动重排期间表格横向滚了：插入竖线是按视口坐标画的，得跟着重画
+    if (colDrag.active) placeDropLine(colDrag.x)
   })
 }
 
@@ -273,6 +552,8 @@ function scrollToGroup(id) {
 }
 
 onMounted(async () => {
+  // 列顺序拖拽（事件代理，见上面 onHeaderPointerDown 的注释）
+  wrapRef.value?.addEventListener('pointerdown', onHeaderPointerDown)
   await nextTick()
   const el = scroller()
   if (!el) return
@@ -288,6 +569,10 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  wrapRef.value?.removeEventListener('pointerdown', onHeaderPointerDown)
+  endColumnDrag()
+  dropLine?.remove()
+  dropLine = null
   const el = scroller()
   if (el) el.removeEventListener('scroll', onScroll)
   if (scrollRaf) cancelAnimationFrame(scrollRaf)
@@ -322,6 +607,7 @@ onBeforeUnmount(() => {
         :min-width="minWidthOf(c)"
         :align="c.align || 'left'"
         :header-align="c.align || 'left'"
+        :label-class-name="'cp-col-' + c.key"
       >
         <template #default="{ row }">
           <!-- 组行：整行横跨，画成组头 -->
@@ -612,5 +898,38 @@ onBeforeUnmount(() => {
 .cp-fade-enter-from,
 .cp-fade-leave-to {
   opacity: 0;
+}
+
+/* ------------------------------------------------------------------
+   列顺序拖拽的视觉反馈
+   ------------------------------------------------------------------ */
+/* 正在被搬走的那一列：半透明，一眼能看出"搬的是它" */
+.cp-table-wrap .el-table__header th.cp-col-dragging {
+  opacity: 0.45;
+}
+/*
+ * 插入位置的竖线。
+ *
+ * 【为什么是 fixed】它是 document.body 的直接子元素、用**视口坐标**定位
+ * （原因见 placeDropLine）。换成 absolute 就会被 .cp-table-wrap 的
+ * overflow: hidden 裁掉，或者按别的定位祖先算错位置。
+ */
+.cp-col-dropline {
+  position: fixed;
+  display: none;
+  width: 2px;
+  background: var(--cp-brand);
+  box-shadow: 0 0 6px var(--cp-brand-soft);
+  pointer-events: none; /* 别抢拖动中的指针事件 */
+  z-index: 3000;
+}
+/*
+ * 拖动期间禁掉文本选择：否则按住表头往左/往右拖，会把表头文字选中一片蓝。
+ * 光标加 !important 是因为 Element Plus 的表头 mousemove 也在写
+ * document.body.style.cursor（列宽那套），内联值会盖掉类规则。
+ */
+body.cp-col-reordering {
+  user-select: none;
+  cursor: grabbing !important;
 }
 </style>

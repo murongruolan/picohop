@@ -38,6 +38,15 @@ export const DEFAULT_VISIBLE = [
   'speed',
 ]
 
+/**
+ * 永远排在最前面的三列。
+ *
+ * 【为什么要钉死】用户扫列表靠的就是"什么协议、叫什么、本地端口多少"这一组信息，
+ * 它们必须在同一个位置。所以这三列既不参与拖动，也不许别的列被拖到它们前面去
+ * （钳制见下面的 moveColumn）。
+ */
+export const FIXED_LEADING = ['protocol', 'name', 'listenPort']
+
 /** 全部可选列。 */
 export const ALL_COLUMNS = [
   { key: 'state', label: '状态', width: 88, min: 56, align: 'center' },
@@ -61,9 +70,62 @@ export const ALL_COLUMNS = [
   { key: 'totalConn', label: '累计连接', width: 94, min: 64, align: 'right' },
 ]
 
+/**
+ * 列的默认顺序：固定三列打头，其余按 ALL_COLUMNS 的声明顺序。
+ *
+ * 【为什么不直接用 ALL_COLUMNS 的顺序】那张表是按"重要程度"排的（state 写在最前），
+ * 而渲染顺序必须让固定三列在最前 —— 两件事。混用的话，用户一勾上「状态」，
+ * 它就会插到「类型」前面去。
+ */
+export const DEFAULT_ORDER = [
+  ...FIXED_LEADING,
+  ...ALL_COLUMNS.filter((c) => !FIXED_LEADING.includes(c.key)).map((c) => c.key),
+]
+
 /** 按 key 取列定义。 */
 export function columnByKey(key) {
   return ALL_COLUMNS.find((c) => c.key === key)
+}
+
+/**
+ * 把任意一份"列顺序"整理成一份合法且完整的顺序。
+ *
+ * 【为什么必须有这一步】顺序存在 localStorage 里，而列的目录会随版本变（加列、去列），
+ * 存下来的东西永远不能直接信。这里保证：未知 key 丢掉、重复的合并、目录里新增
+ * 但存储里没有的列补到尾部（不能因为"没存过"就整列消失）、固定三列强制归位。
+ * 于是哪怕存进去的是一串垃圾，也只是回落到一份可用的顺序，不会让表格少列或者报错。
+ */
+export function normalizeColumnOrder(list) {
+  const known = ALL_COLUMNS.map((c) => c.key)
+  const out = []
+  for (const k of Array.isArray(list) ? list : []) {
+    if (typeof k === 'string' && known.includes(k) && !out.includes(k)) out.push(k)
+  }
+  for (const k of known) {
+    if (!out.includes(k)) out.push(k)
+  }
+  return [...FIXED_LEADING, ...out.filter((k) => !FIXED_LEADING.includes(k))]
+}
+
+/**
+ * 把 dragKey 这一列移到 targetKey 的前面（placeAfter=false）或后面（placeAfter=true）。
+ *
+ * 纯函数：不碰 store、不碰 DOM。拖拽的"落点是谁"由组件算，顺序怎么变全在这里，
+ * 这样顺序规则（尤其"不许插到固定三列前面"）只有一处实现，也就只有一处会错。
+ * 返回值一定是 normalizeColumnOrder 规范化过的，调用方可以直接存。
+ */
+export function moveColumn(order, dragKey, targetKey, placeAfter) {
+  const base = normalizeColumnOrder(order)
+  // 固定三列根本不该被拖动；真被调到了也原样返回，不做任何变化。
+  if (FIXED_LEADING.includes(dragKey)) return base
+  const list = base.filter((k) => k !== dragKey)
+  const at = list.indexOf(targetKey)
+  if (at < 0) return base
+  // 【钳制】插入点不能落在固定三列里（索引 0~2），否则把「备注」拖到最左端
+  // 就等于把「类型」挤成了第二列。越过固定三列的落点统一算作"紧跟在它们后面"。
+  const index = Math.max(FIXED_LEADING.length, at + (placeAfter ? 1 : 0))
+  list.splice(index, 0, dragKey)
+  return normalizeColumnOrder(list)
 }
 
 // ---------------------------------------------------------------------------

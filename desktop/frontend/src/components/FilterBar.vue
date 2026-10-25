@@ -8,7 +8,6 @@
 import { computed, ref, watch } from 'vue'
 import {
   ArrowDown,
-  Close,
   Filter,
   Grid,
   Odometer,
@@ -123,10 +122,14 @@ watch(
       </el-checkbox-group>
       <div class="cp-col-foot">
         <span class="cp-hint">
-          默认显示产品要求的 8 列；表头右边缘可拖拽调列宽（最小 56px，约两个汉字）。
+          默认显示产品要求的 8 列。<b>在列头上长按再左右拖</b>可以换列的顺序
+          （前三列固定，拖不动）；表头右边缘可拖拽调列宽（最小 56px，约两个汉字）。
           最右边那一列是<b>填充列</b>，会自动占满右侧剩余空间，所以拖它改的是它的最小宽度。
         </span>
-        <el-button link size="small" @click="store.resetColumnWidths()">重置列宽</el-button>
+        <span class="cp-col-foot-btns">
+          <el-button link size="small" @click="store.resetColumnWidths()">重置列宽</el-button>
+          <el-button link size="small" @click="store.resetColumnOrder()">恢复列顺序</el-button>
+        </span>
       </div>
     </el-popover>
 
@@ -161,18 +164,13 @@ watch(
       </template>
     </span>
 
+    <!--
+      只用这个可关闭的 tag 表示"选中了哪些"，不再另配一个「取消选择」按钮 ——
+      两者做的是同一件事（清空选中），并排放着是重复。
+    -->
     <el-tag v-if="selectedCount" type="primary" size="small" effect="light" closable @close="store.clearSelection()">
       已选 {{ selectedCount }} 个
     </el-tag>
-    <el-button
-      v-if="selectedCount"
-      link
-      size="small"
-      :icon="Close"
-      @click="store.clearSelection()"
-    >
-      取消选择
-    </el-button>
   </div>
 </template>
 
@@ -210,6 +208,13 @@ watch(
 }
 .cp-col-foot .cp-hint {
   flex: 1 1 auto;
+}
+/* 两个"重置"链接竖着排在右边：横排会把这段本就不宽的说明挤成好几行 */
+.cp-col-foot-btns {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
 }
 .cp-col-foot .el-button {
   flex: 0 0 auto;

@@ -6,9 +6,17 @@
  */
 import { defineStore } from 'pinia'
 import api, { notify, subscribeAll } from './api'
-import { DEFAULT_VISIBLE, ALL_COLUMNS, MIN_COL_WIDTH, MAX_COL_WIDTH } from './columns'
+import {
+  DEFAULT_VISIBLE,
+  DEFAULT_ORDER,
+  ALL_COLUMNS,
+  MIN_COL_WIDTH,
+  MAX_COL_WIDTH,
+  normalizeColumnOrder,
+} from './columns'
 
 const LS_COLUMNS = 'cp.visibleColumns'
+const LS_COL_ORDER = 'cp.columnOrder'
 const LS_COL_WIDTHS = 'cp.columnWidths'
 const LS_THEME = 'cp.theme'
 const LS_STATUS = 'cp.statusFilter'
@@ -78,6 +86,29 @@ function loadVisibleColumns() {
 }
 
 /**
+ * 用户拖出来的列顺序（含全部列，不只是当前显示的）。
+ *
+ * 【为什么不复用 visibleColumns 的顺序】"显示哪些列"和"按什么顺序显示"是两件事。
+ * 只显示 5 列的人后来又勾上两列，这两列应该回到它们原本的位置附近，而不是因为
+ * "不在这份顺序表里"被当成新列扔到最右边。所以顺序表永远是一份**完整排列**，
+ * 显示与否照旧由 visibleColumns 过滤。
+ *
+ * 存进去的内容必须先过 normalizeColumnOrder：目录增删过列时它会补齐/丢弃，
+ * 读回来的东西再脏也只是回落到一份可用顺序（不会崩、不会少列）。
+ */
+function loadColumnOrder() {
+  try {
+    const raw = localStorage.getItem(LS_COL_ORDER)
+    if (!raw) return [...DEFAULT_ORDER]
+    const list = JSON.parse(raw)
+    if (!Array.isArray(list) || !list.length) return [...DEFAULT_ORDER]
+    return normalizeColumnOrder(list)
+  } catch {
+    return [...DEFAULT_ORDER]
+  }
+}
+
+/**
  * 用户拖拽过的列宽。
  *
  * 只记"用户改过的"，没改过的列仍然用列定义里的默认值 ——
@@ -129,6 +160,7 @@ export const useStore = defineStore('cp', {
     searchApplied: '',
     statusFilter: localStorage.getItem(LS_STATUS) || 'all',
     visibleColumns: loadVisibleColumns(),
+    columnOrder: loadColumnOrder(),
     columnWidths: loadColumnWidths(),
 
     // 选择
@@ -406,8 +438,26 @@ export const useStore = defineStore('cp', {
       localStorage.setItem(LS_COLUMNS, JSON.stringify(keys))
     },
 
+    /**
+     * 换一套列顺序（表头拖拽重排落定后调用）。
+     *
+     * 落点算出来的顺序也过一遍 normalizeColumnOrder：它是唯一保证
+     * "固定三列在最前 + 顺序表永远是一份完整排列"的地方，写进 localStorage 的
+     * 必须是这份规范化结果，否则下次读回来还得再兜一次底。
+     */
+    setColumnOrder(keys) {
+      this.columnOrder = normalizeColumnOrder(keys)
+      localStorage.setItem(LS_COL_ORDER, JSON.stringify(this.columnOrder))
+    },
+
+    resetColumnOrder() {
+      this.columnOrder = [...DEFAULT_ORDER]
+      localStorage.removeItem(LS_COL_ORDER)
+    },
+
     resetColumns() {
       this.setVisibleColumns([...DEFAULT_VISIBLE])
+      this.resetColumnOrder()
       this.resetColumnWidths()
     },
 
