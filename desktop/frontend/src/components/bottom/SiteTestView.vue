@@ -13,7 +13,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useStore } from '../../store'
 import api, { notify } from '../../api'
-import { pollIntervalMs, shouldPollIPInfo } from '../../ipinfo.js'
+import { pollIntervalMs, shouldPollIPInfo, skeletonRowIds, IPINFO_SKELETON_ROWS } from '../../ipinfo.js'
 
 const store = useStore()
 
@@ -174,6 +174,22 @@ const maskedIP = computed(() => {
   return p.length === 4 ? `${p[0]}.${p[1]}.•••.•••` : '••••••'
 })
 
+// 骨架屏：这一块现在该显示真值还是占位条，判定全在 ipinfo.js（纯函数 + 单测），
+// 这里只负责把它投影成模板数据 —— 条件留在模板里就没法被用例钉住了。
+//
+// 【为什么是一张 computed 的表】skel 是"这一刻该有骨架条的那些行"（条数、顺序、宽度
+// 档位都按 IPINFO_SKELETON_ROWS）。混合态里模板要逐行问"这一行是不是骨架"，
+// 于是先按 id 建好这张表再查：不管问几遍，"谁该是骨架"只随快照重算一次，
+// 而且每次都带着顺序 —— 界面上骨架的先后与真值的先后是同一份定义。
+const skel = computed(() => {
+  const ids = skeletonRowIds(info.value)
+  return IPINFO_SKELETON_ROWS.filter((r) => ids.includes(r.id))
+})
+/** 该行现在是不是骨架条？是就返回它的宽度档位（short/mid/long），否则 null = 显示真值。 */
+function skelBand(id) {
+  return skel.value.find((r) => r.id === id)?.band || null
+}
+
 onMounted(() => {
   loadInfo()
   loadInfoProgressive()
@@ -257,23 +273,59 @@ onBeforeUnmount(() => clearInterval(tick))
 
       <div v-if="info?.err" class="cp-ip-err">{{ info.err }}</div>
 
+      <!-- 骨架屏：条数、顺序、每条的档位（宽窄）都由 ipinfo.js 的 IPINFO_SKELETON_ROWS 决定。
+           判断这一行该不该是骨架条用的是 skelBand(id)（同一套规则），而不是在模板里另写条件 ——
+           条件一旦散进模板就只能靠肉眼验收，而"何时骨架、何时真值、何时错误"正是这次要能测试的部分。 -->
+      <template v-if="skel.length">
+        <div v-for="row in skel" :key="row.id" class="cp-ip-line">
+          <span v-if="row.label" class="cp-ip-label">{{ row.label }}</span>
+          <span class="cp-skel" :class="`cp-skel-${row.band}`"></span>
+        </div>
+      </template>
+
       <template v-else-if="info">
         <div class="cp-ip-line">
-          <span class="cp-country">{{ info.country || '—' }}</span>
-          <span class="cp-ellipsis">{{ countryName || '—' }}</span>
+          <!-- 国家那一行：旗标格与国名各自占位，宽度贴近真值；有 IP 时它们继续骨架。 -->
+          <span v-if="skelBand('country')" class="cp-country cp-skel" :class="`cp-skel-${skelBand('country')}`"></span>
+          <span v-else class="cp-country">{{ info.country || '—' }}</span>
+          <span v-if="skelBand('countryName')" class="cp-skel" :class="`cp-skel-${skelBand('countryName')}`"></span>
+          <span v-else class="cp-ellipsis">{{ countryName || '—' }}</span>
         </div>
         <div class="cp-ip-line">
           <span class="cp-ip-label">IP</span>
-          <span class="cp-num cp-ellipsis">{{ maskedIP }}</span>
-          <el-tooltip :content="masked ? '显示完整 IP' : '脱敏显示'" placement="top" :show-after="400">
-            <button class="cp-eye" @click="masked = !masked">{{ masked ? '👁' : '🙈' }}</button>
-          </el-tooltip>
+          <span v-if="skelBand('ip')" class="cp-skel" :class="`cp-skel-${skelBand('ip')}`"></span>
+          <template v-else>
+            <span class="cp-num cp-ellipsis">{{ maskedIP }}</span>
+            <el-tooltip :content="masked ? '显示完整 IP' : '脱敏显示'" placement="top" :show-after="400">
+              <button class="cp-eye" @click="masked = !masked">{{ masked ? '👁' : '🙈' }}</button>
+            </el-tooltip>
+          </template>
         </div>
-        <div class="cp-ip-line"><span class="cp-ip-label">位置</span><span class="cp-ellipsis">{{ [info.city, info.region].filter(Boolean).join(' · ') || '—' }}</span></div>
-        <div class="cp-ip-line"><span class="cp-ip-label">组织</span><span class="cp-ellipsis">{{ info.org || '—' }}</span></div>
-        <div class="cp-ip-line"><span class="cp-ip-label">自治域</span><span class="cp-num">{{ info.asn || '—' }}</span></div>
-        <div class="cp-ip-line"><span class="cp-ip-label">时区</span><span class="cp-ellipsis">{{ info.timezone || '—' }}</span></div>
-        <div class="cp-ip-line"><span class="cp-ip-label">经纬度</span><span class="cp-num">{{ info.lat && info.lon ? `${info.lat}, ${info.lon}` : '—' }}</span></div>
+        <div class="cp-ip-line">
+          <span class="cp-ip-label">位置</span>
+          <span v-if="skelBand('location')" class="cp-skel" :class="`cp-skel-${skelBand('location')}`"></span>
+          <span v-else class="cp-ellipsis">{{ [info.city, info.region].filter(Boolean).join(' · ') || '—' }}</span>
+        </div>
+        <div class="cp-ip-line">
+          <span class="cp-ip-label">组织</span>
+          <span v-if="skelBand('org')" class="cp-skel" :class="`cp-skel-${skelBand('org')}`"></span>
+          <span v-else class="cp-ellipsis">{{ info.org || '—' }}</span>
+        </div>
+        <div class="cp-ip-line">
+          <span class="cp-ip-label">自治域</span>
+          <span v-if="skelBand('asn')" class="cp-skel" :class="`cp-skel-${skelBand('asn')}`"></span>
+          <span v-else class="cp-num">{{ info.asn || '—' }}</span>
+        </div>
+        <div class="cp-ip-line">
+          <span class="cp-ip-label">时区</span>
+          <span v-if="skelBand('timezone')" class="cp-skel" :class="`cp-skel-${skelBand('timezone')}`"></span>
+          <span v-else class="cp-ellipsis">{{ info.timezone || '—' }}</span>
+        </div>
+        <div class="cp-ip-line">
+          <span class="cp-ip-label">经纬度</span>
+          <span v-if="skelBand('coords')" class="cp-skel" :class="`cp-skel-${skelBand('coords')}`"></span>
+          <span v-else class="cp-num">{{ info.lat && info.lon ? `${info.lat}, ${info.lon}` : '—' }}</span>
+        </div>
         <div class="cp-ip-foot">
           <span class="cp-dim">{{ countdown }}s 后刷新</span>
         </div>
@@ -440,6 +492,73 @@ onBeforeUnmount(() => clearInterval(tick))
 }
 .cp-eye:hover {
   color: var(--cp-brand);
+}
+
+/* ---- 骨架屏（「我的 IP 信息」加载态） ----
+ *
+ * 【为什么是骨架不是转圈】见 ipinfo.js 里 skeletonRowIds 的注释。这里只说尺寸：
+ * 这些条占的是**每一行真实值所在的位置**，所以加载态与真值态是同一套 flex 行、
+ * 同一个 gap、同一个行高 —— 值一到就把条换掉，纵向不跳。
+ *
+ * 【为什么高度固定写死 14px】骨架条一旦由内容撑高，条↔值的每一次替换都会让
+ * 下面几行上下抖一下（本块最多 8 行，抖动会被放大）。固定高度 = 不跳。
+ * 14px 夹在真值 12px 的字号与行高之间，换上真值前后观感基本平齐。
+ *
+ * 【为什么宽度分三档而不是一根铺满】8 个字段的真实宽度差着量级：
+ * 自治域是 "AS4134" 这种定长短串，组织是 "AS4134 CHINANET BACKBONE" 这种长串，
+ * 位置是"城市 · 省份"两段拼起来的。全铺成一根等宽长条一眼就假；
+ * 分档之后加载态的"形状"就已经接近真值的形状了。档位与字段的对应关系在
+ * ipinfo.js 的 IPINFO_SKELETON_ROWS（band），那边有单测钉着。
+ *
+ * 【为什么用百分比而不是固定 px】这一栏宽的在 250–360px 之间变（见 .cp-ipinfo），
+ * 固定 px 在窄的时候会溢出、宽的时候又显得太短。百分比跟着容器走。
+ * 减掉 52px = 12px 行间距（gap）+ 46px 标签列（.cp-ip-label）：
+ * 于是骨架条的左边缘与右侧真值那一列**对齐**，不是从标签下面钻出来。
+ *
+ * 【为什么动效这么轻】192px 点阵屏上长周期的高对比闪烁会晃眼。这里只在
+ * opacity 0.75↔1 之间呼吸，1.4 秒一轮 —— 看得出"在加载"，但不会抢注意力。
+ * 用 --cp-border-strong（而不是 --cp-brand 那类彩色）是为了亮/暗两套主题下都
+ * 是"灰底占位"的语义，也不会引入新的色板。
+ * 动画只挂在骨架条上：拿到真值就没有骨架条了，自然不会继续动（观感不发飘）。 */
+.cp-skel {
+  display: inline-block;
+  align-self: center;
+  height: 14px;
+  border-radius: 4px;
+  background: var(--cp-border-strong);
+  animation: cp-skel-breathe 1.4s ease-in-out infinite;
+}
+.cp-skel-short {
+  width: 72px;
+}
+.cp-skel-mid {
+  width: 44%;
+}
+.cp-skel-long {
+  width: calc(100% - 52px);
+  max-width: 200px;
+}
+/* 国家那个旗标格本来就是个 26px 起的小方块：骨架条要跟它同形，不能变成一根长条。 */
+.cp-country.cp-skel {
+  width: 34px;
+  min-width: 34px;
+  animation: cp-skel-breathe 1.4s ease-in-out infinite;
+}
+@keyframes cp-skel-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+/* 尊重系统的"减弱动态效果"：这时不留任何动画，静态灰条同样是"未就绪"的语义。 */
+@media (prefers-reduced-motion: reduce) {
+  .cp-skel,
+  .cp-country.cp-skel {
+    animation: none;
+  }
 }
 .cp-ip-err {
   color: var(--cp-danger);

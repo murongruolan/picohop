@@ -20,8 +20,10 @@ const {
   IPINFO_LOCATION_GRACE_MS,
   IPINFO_MAX_POLLS,
   IPINFO_POLL_INTERVALS,
+  IPINFO_SKELETON_ROWS,
   pollIntervalMs,
   shouldPollIPInfo,
+  skeletonRowIds,
 } = await import(modUrl)
 
 const sfcPath = fileURLToPath(new URL('../src/components/bottom/SiteTestView.vue', import.meta.url))
@@ -258,4 +260,135 @@ test('真定时器：IP 500ms 到、详情 2s 到 → 两段都被拉到，且�
   assert.ok(polls.some((p) => p.info.ip), 'IP 要被拉到')
   assert.ok(polls.some((p) => p.info.lat), '详情要被拉到')
   assert.ok(Date.now() - start < IPINFO_POLL_TOTAL_MS, '拿到数据后应当立刻收手')
+})
+
+// ---------------------------------------------------------------------------
+// 六、骨架屏：什么时候骨架、什么时候真值、什么时候错误
+//
+// 【为什么要单测这组判定】"加载态"最容易写成模板里的一句 v-if，然后没人能证明
+// 它什么时候该退场 —— 使用者这次要的正是"IP 先落下来、其余继续骨架"的渐进观感，
+// 以及"失败了别再假装还在加载"。三种退场路径（详情到位 / 明确失败 / 详情失败）
+// 都得有据可查，所以判定抽到 src/ipinfo.js 的 skeletonRowIds 里，这里逐态钉死。
+// ---------------------------------------------------------------------------
+
+/** 后端在"IP 定了、详情查不到"时给的真实形态：IP 有值 + detailErr，详情字段全空。 */
+const detailFailed = { ip: '27.187.130.163', detailErr: 'i/o timeout' }
+/** 详情只剩一部分字段（后端是按 IP 查的，可能只补上国家/城市）。 */
+const partialDetail = { ip: '27.187.130.163', country: 'CN', city: '保定' }
+
+const rowIds = IPINFO_SKELETON_ROWS.map((r) => r.id)
+
+test('还没 IP：整块骨架（八条占位，一个真值都不显示）', () => {
+  const ids = skeletonRowIds(shell)
+  assert.deepEqual(ids, rowIds, '刚进面板时每一行都该是骨架条')
+  assert.deepEqual(ids, skeletonRowIds(null), 'info 还没赋值（null）时同样是整块骨架')
+  assert.deepEqual(ids, skeletonRowIds(undefined))
+  assert.ok(ids.length >= 8, 'IP / 国家 / 位置 / 组织 / 自治域 / 时区 / 经纬度都得占位')
+})
+
+test('有 IP 没详情：混合态 —— IP 显示真值，其余继续骨架', () => {
+  const ids = skeletonRowIds(ipOnly)
+  assert.ok(!ids.includes('ip'), 'IP 已经到了，它那一行必须是真值（这正是渐进观感的落点）')
+  assert.deepEqual(
+    ids,
+    rowIds.filter((id) => id !== 'ip'),
+    '除了 IP 之外的行都还在等详情，继续骨架',
+  )
+})
+
+test('全部失败（后端给 err）：一根骨架都不留，直接显示错误文案', () => {
+  assert.deepEqual(skeletonRowIds(failed), [], 'err 说明这一轮已经结束，骨架只会让人一直等')
+  assert.deepEqual(skeletonRowIds({ ip: '1.2.3.4', err: '没有可用的公网 IP' }), [], '有 IP 也以 err 为准')
+})
+
+test('有 IP 且详情成功：全真值，没有一根骨架', () => {
+  assert.deepEqual(skeletonRowIds(full), [])
+})
+
+test('详情失败（detailErr、字段留空）：真值 + —，不是永远骨架', () => {
+  assert.deepEqual(skeletonRowIds(detailFailed), [], 'detailErr 是终态：缺的字段给 —，不能一直假装在加载')
+})
+
+test('详情只补了一部分字段：也算详情到位（否则那几行会永远骨架）', () => {
+  assert.deepEqual(skeletonRowIds(partialDetail), [])
+})
+
+test('骨架行的顺序 = 界面从上到下的真实顺序，且宽度分档贴近真值', () => {
+  // 组件是拿 skeletonRowIds 的返回值去 IPINFO_SKELETON_ROWS 里筛的：返回的 id
+  // 一旦不属于那张表，那一行就会被悄悄漏掉（不是报错，是少一条骨架）。
+  for (const info of [shell, null, ipOnly, full, failed, detailFailed, partialDetail]) {
+    for (const id of skeletonRowIds(info)) {
+      assert.ok(rowIds.includes(id), `skeletonRowIds 返回了表外的 id：${id}`)
+    }
+  }
+  // 整形那一块（整块骨架）里没有真值绑定，从它结束的位置往后找 ——
+  // 否则会连着把骨架模板里的字段名也算进来，比出来的顺序没有意义。
+  const realFrom = sfc.indexOf('v-else-if="info"')
+  assert.ok(realFrom > 0, '模板里应当有"有数据就显示真值"的分支')
+  const probes = [
+    ['country', 'info.country'],
+    ['countryName', 'countryName'],
+    ['ip', 'maskedIP'],
+    ['location', 'info.city, info.region'],
+    ['org', 'info.org'],
+    ['asn', 'info.asn'],
+    ['timezone', 'info.timezone'],
+    ['coords', 'info.lat && info.lon'],
+  ]
+  let last = realFrom
+  for (const [id, probe] of probes) {
+    const at = sfc.indexOf(probe, realFrom)
+    assert.ok(at > 0, `模板里应当能按 ${probe} 找到 ${id} 那一行`)
+    assert.ok(at > last, `${id} 在 IPINFO_SKELETON_ROWS 与模板里的先后顺序不一致`)
+    last = at
+  }
+  // 宽度分档：既不能一根等宽铺满全部（那样很假），也不能全挤成一档。
+  const bands = new Set(IPINFO_SKELETON_ROWS.map((r) => r.band))
+  assert.ok(bands.size >= 3, `骨架条至少要有三档宽度，实际 ${[...bands].join('/')}`)
+  for (const r of IPINFO_SKELETON_ROWS) {
+    assert.ok(['short', 'mid', 'long'].includes(r.band), `${r.id} 的档位 ${r.band} 没有对应样式`)
+  }
+  // 最短的字段（自治域）不该和最长的（组织）同一档。
+  const bandOf = (id) => IPINFO_SKELETON_ROWS.find((r) => r.id === id).band
+  assert.equal(bandOf('asn'), 'short')
+  assert.equal(bandOf('org'), 'long')
+  assert.notEqual(bandOf('asn'), bandOf('org'))
+  // 每个档位都得真的在样式里有宽度，否则档位名只是摆设。
+  for (const b of bands) assert.match(sfc, new RegExp(`\\.cp-skel-${b}\\s*\\{`), `样式里缺 .cp-skel-${b}`)
+})
+
+test('组件真的按判定渲染骨架，且没有在模板里另写一套条件', () => {
+  assert.match(sfc, /skeletonRowIds\(/, '组件必须用 ipinfo.js 的判定')
+  assert.match(sfc, /IPINFO_SKELETON_ROWS/, '组件必须按同一张表渲染骨架行（顺序/档位不各写一份）')
+  assert.match(sfc, /cp-skel/, '模板里要有骨架条的样式钩子')
+  assert.match(sfc, /skelBand\(/, '逐行的混合态判定也要走同一套规则，不能在模板里另判')
+  // 骨架条只能从表里来：模板里那一行不该出现别的"是不是还没有值"的写法。
+  const tpl = sfc.slice(sfc.indexOf('<template>'), sfc.indexOf('</template>'))
+  assert.doesNotMatch(
+    tpl,
+    /v-if="[^"]*\.\s*(ip|city|lat)\b/,
+    '模板里不该直接对 ip/city/lat 下 v-if —— 那等于把骨架判定又搬回模板',
+  )
+  // 错误态优先于骨架：err 的分支必须排在骨架分支之前，否则失败时会先闪一片骨架。
+  const errAt = sfc.indexOf('info?.err')
+  const skelAt = sfc.indexOf('skel.length')
+  assert.ok(errAt >= 0 && skelAt >= 0, '错误分支与骨架分支都应当在模板里')
+  assert.ok(errAt < skelAt, 'err 分支必须排在骨架分支前面（失败时不该有骨架）')
+})
+
+test('骨架条只占真实值所在的位置：尺寸定死、只做轻微呼吸、并尊重 reduced-motion', () => {
+  // 骨架样式那一块：从 .cp-skel 规则起到它后面第一条老规则（.cp-ip-err）为止。
+  const block = sfc.slice(sfc.indexOf('.cp-skel {'), sfc.indexOf('.cp-ip-err {'))
+  assert.ok(block.length > 0, '样式里应当有骨架条那一块')
+  assert.match(block, /height:\s*\d+px/, '骨架条必须有固定高度，否则条↔值切换时布局会跳')
+  assert.match(block, /prefers-reduced-motion:\s*reduce/, '要尊重系统的减弱动态效果')
+  assert.match(block, /animation:\s*none/, '减弱动态时不留动画（静态灰条即可）')
+  // 动效必须轻：只动 opacity，且周期不能短到刺眼。
+  assert.doesNotMatch(block, /background(-color)?\s*:\s*var\(--cp-brand\)/, '骨架条不该用高饱和品牌色闪')
+  assert.match(block, /@keyframes cp-skel-breathe\s*\{[^}]*opacity/, '呼吸动画只该动 opacity')
+  const dur = block.match(/animation:\s*cp-skel-breathe\s+([\d.]+)s/)
+  assert.ok(dur, '呼吸动画应当用 cp-skel-breathe')
+  assert.ok(Number(dur[1]) >= 1, `呼吸周期 ${dur[1]}s 太短，会晃眼`)
+  // 用项目已有的颜色变量取色，不引入新色板。
+  assert.match(block, /var\(--cp-border-strong\)/)
 })

@@ -11,6 +11,10 @@
  * 这里只回答两个问题：
  *   1. 还要不要继续拉？（shouldPollIPInfo）
  *   2. 下一次隔多久拉？（pollIntervalMs）
+ *
+ * 另外还回答第三组问题：**什么时候显示骨架条**（skeletonRowIds / IPINFO_SKELETON_ROWS）——
+ * 它和上面两条是同一个组件、同一份快照、同一批字段，放一起才不会各说各话；
+ * 界面只按这里的结论渲染，判定不再散在模板的 v-if 里。
  */
 
 /** 渐进轮询的**总时长上限**（从挂载那一刻算起）。
@@ -106,4 +110,69 @@ export function shouldPollIPInfo(s) {
   if (hasIP) return elapsed < IPINFO_LOCATION_GRACE_MS
 
   return elapsed < IPINFO_POLL_TOTAL_MS
+}
+
+// ---------------------------------------------------------------------------
+// 骨架屏：这一块"现在该显示骨架条，还是该显示真值/—"
+// ---------------------------------------------------------------------------
+
+/**
+ * 「我的 IP 信息」里需要骨架条覆盖的行，顺序 = 界面从上到下的真实顺序
+ * （见 SiteTestView.vue 的模板；测试会核对两边的顺序一致）。
+ *
+ * 【为什么连宽度分档也放这里】需求是"每条骨架条的宽度要贴近该字段真实内容的宽度"。
+ * 分档写进模板样式表里就没人能测了：JS 这边只交出档位名（见下），
+ * 具体像素由样式按档位给，于是"哪个字段用哪档"能被用例钉死。
+ *
+ * label 是给骨架行用的可见标签（与真值行完全同一套词）：标签这一列本来就
+ * 不加载，把它一起灰掉等于凭空多闪一次。
+ *
+ * band 分三档，按"真实内容大概多宽"分，不是按字段名长短：
+ *   short —— IP、自治域：定长或很短；
+ *   mid   —— 国家名（中文）、时区：中等；
+ *   long  —— 位置（城市 · 省份）、组织（形如 "AS4134 CHINANET BACKBONE"）：最宽。
+ */
+export const IPINFO_SKELETON_ROWS = [
+  { id: 'country', label: '', band: 'short' },
+  { id: 'countryName', label: '', band: 'mid' },
+  { id: 'ip', label: 'IP', band: 'short' },
+  { id: 'location', label: '位置', band: 'long' },
+  { id: 'org', label: '组织', band: 'long' },
+  { id: 'asn', label: '自治域', band: 'short' },
+  { id: 'timezone', label: '时区', band: 'mid' },
+  { id: 'coords', label: '经纬度', band: 'mid' },
+]
+
+/**
+ * 这一块现在该不该用骨架屏？（纯函数）
+ *
+ * 【为什么用骨架而不是转圈的 spinner】右侧这一栏最宽 360px、窄了只有 250px，
+ * 里面是 8 行「标签 + 值」。一个转圈图标占的地方不小，却对不上任何一行 ——
+ * 它只说明"在忙"，不说明"这里将会有哪几行、各多宽"。
+ * 骨架条占的是**每一行真实所在的位置**，所以值一到就直接落进原格子，观感是"填上"，
+ * 而不是"换一个界面"。
+ *
+ * 【为什么必须分"还没 IP"和"IP 到、详情未到"两段】后端是"立刻返回此刻的最佳答案
+ * + 后台取证"（见 internal/app/ipinfo.go 的 onProgress）：IP 通常 0.1–0.5 秒就来，
+ * 详情（国家/城市/经纬度/时区）大概 2 秒才补齐，最晚 30 秒收手。
+ * 如果整块一起等到详情到位，那 0.1–2 秒里界面明明已经有 IP 了却还是一条空条 ——
+ * 使用者要的渐进观感正是**先把 IP 落下来、其余继续骨架**。
+ *
+ * 【为什么有 err 就一根骨架都不留】后端给了 err 说明这一轮**已经结束**（三个源全失败
+ * 或 RPC 失败）：不会再有值落进来，骨架条只会让人一直等。这时该显示的是一句
+ * 人能看懂的原因。同理，详情失败时后端会把原因写进 detailErr（IP 已经有了、
+ * 详情确定拿不到了）—— 那也是"结束了"，缺的字段给 `—`，不能永远骨架。
+ *
+ * @param {object|null|undefined} info 后端快照（app.IPInfo 的形状）
+ * @returns {string[]} 该显示骨架条的字段 id（可能为空数组）
+ */
+export function skeletonRowIds(info) {
+  const it = info || {}
+  if (it.err) return []
+  // 有 IP 就说明"取证"这一段完成了：IP 显示真值，其余等详情 —— 只把详情那几行留成骨架。
+  // 用国家/城市的实际形态判断"详情到了"，而不是只看某个布尔：
+  // 详情失败时后端给的是 detailErr（字段留空），也会落进这里。
+  const hasDetail = !!(it.city || it.region || it.country || it.timezone || it.detailErr)
+  if (it.ip && hasDetail) return []
+  return IPINFO_SKELETON_ROWS.filter((r) => (it.ip ? r.id !== 'ip' : true)).map((r) => r.id)
 }
