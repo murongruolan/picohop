@@ -205,7 +205,7 @@ func (h *Handler) socksConnect(client net.Conn, br *bufio.Reader, host string, p
 		remote.Close()
 		return
 	}
-	h.logf("SOCKS5 隧道建立 → %s", target)
+	// 已停写：这是"每条连接一行"的调试信息，实测占日志总量的 43%；连接信息看底部「连接」面板
 	counter, finish := h.trackConn("socks5", target, client, client, remote)
 	up, down := Relay(&bufConn{Conn: client, r: br}, remote, h.Stats, h.Idle, counter)
 	finish(up, down, nil)
@@ -519,7 +519,7 @@ func (h *Handler) httpConnect(client net.Conn, br *bufio.Reader, head *httpHead)
 		remote.Close()
 		return
 	}
-	h.logf("HTTP CONNECT 隧道建立 → %s", target)
+	// 已停写：同上，逐条刷屏没意义；连接信息看底部「连接」面板
 	counter, finish := h.trackConn("http", target, client, client, remote)
 	up, down := Relay(&bufConn{Conn: client, r: br}, remote, h.Stats, h.Idle, counter)
 	finish(up, down, nil)

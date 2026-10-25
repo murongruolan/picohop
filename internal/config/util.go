@@ -52,8 +52,23 @@ func FormatLogTime(t, now time.Time) string {
 	}
 }
 
-// LogTimePrefix 是日志行首的完整前缀（时间 + 一个空格）。
+// logTimeFieldWidth 时间戳字段的固定宽度 = 最长那档（yyyy/mm/dd HH:MM:SS，19 字符）。
+const logTimeFieldWidth = len("2006/01/02 15:04:05")
+
+// logTimePadding 用来把短时间戳补到固定宽度的空格（够长即可，切片取用）。
+const logTimePadding = "                   "
+
+// LogTimePrefix 是日志行首的完整前缀（时间戳补齐到固定宽度 + 一个分隔空格）。
 //
 // 【为什么要这一层】调用方只需要 "前缀 + 正文" 拼在一起，不该各自决定
 // "时间与正文之间隔几个空格"—— 多一处拼接就多一处不一致。
-func LogTimePrefix(t, now time.Time) string { return FormatLogTime(t, now) + " " }
+func LogTimePrefix(t, now time.Time) string {
+	field := FormatLogTime(t, now)
+	// 【为什么补空格到固定宽度】三档格式长度不同（8 / 14 / 19），不补的话正文起始列会随
+	// "这行是不是今天的"左右跳。补在**右边**：正文列对齐，而且行首不会出现空格
+	//（补左边就成"有些行以空格开头"，使用者已经反馈过那种观感）。
+	if n := logTimeFieldWidth - len(field); n > 0 {
+		field += logTimePadding[:n]
+	}
+	return field + " "
+}

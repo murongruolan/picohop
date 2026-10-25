@@ -773,9 +773,15 @@ func (a *App) restartNode(id string) error {
 }
 
 // logfFor 给某条链路生成带名字前缀的日志函数。
-func (a *App) logfFor(name string) func(string, ...any) {
+// logfFor 是底层日志（代理 handler、内核适配层）的统一出口。
+//
+// 【为什么不在这里加 [节点名]】handler 自己已经加了一次（internal/proxy/handler.go 的
+// Handler.logf）；两层各加一次会让每一行出现两个一模一样的方括号 —— 使用者实测日志里
+// 有 400 多行是那样，又长又乱。内核适配层的日志自带 「名字」，去掉这里的前缀也不会
+// 丢掉"这行属于哪个节点"的信息。参数保留是为了调用点对称，故意不再使用。
+func (a *App) logfFor(_ string) func(string, ...any) {
 	return func(format string, args ...any) {
-		a.Logf("[%s] "+format, append([]any{name}, args...)...)
+		a.Logf(format, args...)
 	}
 }
 

@@ -35,7 +35,7 @@ func TestLogfPutsLocalTimePrefixOnSameString(t *testing.T) {
 
 	a.Logf("「测试节点」已启动")
 
-	wantLine := "12:08:14 「测试节点」已启动"
+	wantLine := "12:08:14            「测试节点」已启动"
 	if len(events) != 1 || events[0] != wantLine {
 		t.Fatalf("事件里的日志行 = %q，期望 %q", events, wantLine)
 	}
@@ -56,7 +56,7 @@ func TestLogfPutsLocalTimePrefixOnSameString(t *testing.T) {
 		t.Fatalf("日志文件里没有 %q，实际内容：\n%s", wantLine, text)
 	}
 	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		if !strings.HasPrefix(line, "12:08:14 ") {
+		if !strings.HasPrefix(line, "12:08:14            ") {
 			t.Fatalf("日志文件里这一行没有以时间戳开头（可能叠了第二个时间戳）：%q", line)
 		}
 	}
@@ -89,9 +89,9 @@ func TestLogfTimestampIsComputedWhenTheLineIsWritten(t *testing.T) {
 	snap := a.Logs()
 	want := []string{
 		// 每一行的档位都是"写它的那一刻"定的：三段各自都是当时的"今天"。
-		"12:00:00 第一段",
-		"09:30:00 第二段",
-		"03:04:05 第三段",
+		"12:00:00" + "            " + "第一段",
+		"09:30:00            第二段",
+		"03:04:05            第三段",
 	}
 	if len(snap) != len(want) {
 		t.Fatalf("应当有 %d 行日志，实际 %d 行：%q", len(want), len(snap), snap)
