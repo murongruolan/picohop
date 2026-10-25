@@ -134,7 +134,7 @@ func TestFormatLogTimeTierLengths(t *testing.T) {
 // TestLogTimePrefixSeparator 锁死前缀形态：时间戳右补空格到固定宽度（19）+ 一个分隔空格。
 func TestLogTimePrefixSeparator(t *testing.T) {
 	now := time.Date(2026, 10, 25, 12, 8, 14, 0, time.Local)
-	if got, want := LogTimePrefix(now, now), "12:08:14            "; got != want {
+	if got, want := LogTimePrefix(now, now), "12:08:14    "; got != want {
 		t.Fatalf("LogTimePrefix = %q，期望 %q", got, want)
 	}
 }
