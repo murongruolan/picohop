@@ -253,7 +253,7 @@ const ranking = computed(() => {
         <span class="cp-legend"><i class="down" />下载<b class="cp-num">{{ rateText(store.summary?.downRate) }}</b></span>
 
         <!-- 顺序按用户要求：网速（纵轴上限）→ 节点下拉 → 时间范围 -->
-        <span class="cp-traffic-max cp-num">{{ chart ? formatBytes(chart.max) + '/s' : '' }}</span>
+        <span class="cp-traffic-max cp-num" title="曲线纵轴的上限：所选时间范围内单秒采样的峰值向上取整到刻度值，不是实时速率。">{{ chart ? 'MAX: ' + formatBytes(chart.max) + '/s' : '' }}</span>
 
         <el-select v-model="pickNode" size="small" class="cp-node-select" placeholder="全部节点">
           <el-option label="全部节点" value="" />
