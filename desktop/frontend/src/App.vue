@@ -18,7 +18,6 @@ import FilterBar from './components/FilterBar.vue'
 import NodeTable from './components/NodeTable.vue'
 import BottomPanel from './components/BottomPanel.vue'
 import ContextMenu from './components/ContextMenu.vue'
-import LogDrawer from './components/LogDrawer.vue'
 import Notifications from './components/Notifications.vue'
 import NodeDialog from './components/dialogs/NodeDialog.vue'
 import PortOnlyDialog from './components/dialogs/PortOnlyDialog.vue'
@@ -217,9 +216,6 @@ async function handleDevOpen(name) {
     }
     case 'subadd':
       ui.subDialog = true
-      break
-    case 'logs':
-      ui.logDrawer = true
       break
     case 'share': {
       // 挑第一个"有通用分享格式"的节点（socks5/http/wireguard 没有）
@@ -1235,7 +1231,6 @@ function onKeydown(e) {
     <BottomPanel />
 
     <ContextMenu />
-    <LogDrawer />
     <Notifications />
 
     <NodeDialog />

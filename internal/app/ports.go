@@ -55,6 +55,13 @@ func (a *App) allocatorLocked(excludeID string) *ports.Allocator {
 	if a.cfg.Front.Type != config.FrontTypeDirect && a.cfg.Front.Host == "127.0.0.1" {
 		al.MarkProject(a.cfg.Front.Port, "全局前置代理")
 	}
+	// 「全局节点端口」同样是一个会被真的 bind 的本地监听口（见 globalport.go），
+	// 所以自动分配节点端口时也必须绕开它 —— 否则"新增一个节点"会悄悄把
+	// 全局节点端口抢走，那个监听器随后绑定失败、整条全局出口跟着失效。
+	// 用户手动填的端口照旧由 AddNode / startNode 那次查表拦下。
+	if a.cfg.Settings.GlobalNodePortEnabled() {
+		al.MarkProject(a.cfg.Settings.GlobalNodePort, "全局节点端口")
+	}
 	return al
 }
 

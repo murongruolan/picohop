@@ -27,9 +27,15 @@ const props = defineProps({
 
 const store = useStore()
 
-/** 这个节点正在被测试（且是对应这一列的那种测试）。 */
+/**
+ * 这个节点正在被测试（且是对应这一列的那种测试）。
+ *
+ * 【判据为什么放在 store 里】它决定"单元格显示转圈还是显示数值"，而这件事的
+ * 时序正是"多选测试要等全部测完才更新"那个缺陷所在（见 store.onTestDone）。
+ * 放在 store 里以后，模板与测试用的是同一份判据，不会各写一遍再走偏。
+ */
 function testingFor(kind) {
-  return store.testing && store.testKind === kind && store.testingIds.includes(props.row.id)
+  return store.isRowTesting(props.row.id, kind)
 }
 
 const stateClass = computed(() => {

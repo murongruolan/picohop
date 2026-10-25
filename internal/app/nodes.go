@@ -154,6 +154,9 @@ func (a *App) UpdateNode(n config.Node) (config.Node, error) {
 			a.Notify("error", "重启节点失败", fmt.Sprintf("「%s」：%v", n.Name, err))
 		}
 	}
+	// 改的可能就是**全局节点自己**（地址/凭据/前置），全局节点端口那条链路
+	// 必须跟着重建才会用上新配置 —— 它是一条独立链路，节点重启不会顺带刷新它。
+	a.syncGlobalNodePort()
 	return n, nil
 }
 
@@ -263,6 +266,9 @@ func (a *App) DeleteNodes(ids []string) error {
 		a.Notify("warning", "前置已被删除", fmt.Sprintf("这些节点的前置已改回「直连」：%s", strings.Join(orphans, "、")))
 	}
 	a.emit(EventNodes, "")
+	// 删掉的如果正是全局节点，它的固定端口必须跟着停 ——
+	// 「该不该监听」的判据里就有"这个节点还在不在"，这里只是把变化告诉状态机。
+	a.syncGlobalNodePort()
 	return a.Save()
 }
 
@@ -491,6 +497,12 @@ func (a *App) Activate(ids []string) error {
 	_ = a.Save()
 	a.emit(EventNodes, "")
 
+	// 【激活/停止节点为什么也要通知全局节点端口】这个口**不依赖**节点是否激活，
+	// 但它依赖"节点还在、配置没变"。这里通知一次是为了守住那条不变量：
+	// 任何一次可能影响"该不该监听"的动作之后，现实都必须被重新对齐一遍 ——
+	// 调用方不需要知道具体判据（那正是把状态机收在一处的意义）。
+	a.syncGlobalNodePort()
+
 	if len(failed) > 0 {
 		a.Notify("error", "部分节点激活失败", strings.Join(failed, "\n"))
 	}
@@ -561,6 +573,9 @@ func (a *App) Deactivate(ids []string) error {
 	}
 	a.persistStats(true)
 	a.emit(EventNodes, "")
+	// 与 Activate 同一个理由（见那边注释）：任何可能影响"全局节点端口该不该监听"
+	// 的动作之后，都只通知状态机一次，判断条件留在它自己那里。
+	a.syncGlobalNodePort()
 	return a.Save()
 }
 
@@ -638,6 +653,16 @@ func (a *App) AutoActivate() {
 		}
 	}
 	a.mu.RUnlock()
+
+	// 「全局节点端口」也要在启动时自动开始监听（见 globalport.go）。
+	//
+	// 【为什么放在"要不要自动激活节点"那个开关之外】它与节点是否激活无关：
+	// 使用者要的正是"不用激活也能从这个口出去"。跟着 AutoActivateOnLaunch 走的话，
+	// 关掉自动激活就等于把这个口也一起关掉了 —— 一个跟它毫无关系的开关。
+	// 【为什么要等 300ms】与下面的自动激活同一个理由：此刻监听、日志、界面事件
+	// 都还在陆续就位，太早起来的信息会掉在日志文件建好之前。
+	a.syncGlobalNodePort()
+
 	if !want || len(ids) == 0 {
 		return
 	}

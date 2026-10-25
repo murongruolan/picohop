@@ -19,7 +19,6 @@ import {
   Sunny,
   SwitchButton,
   Upload,
-  View,
   VideoPlay,
 } from '@element-plus/icons-vue'
 import { useStore } from '../store'
@@ -158,9 +157,6 @@ const themeTip = computed(() => {
     <el-tooltip :content="themeTip" placement="bottom" :show-after="400">
       <el-button :icon="themeIcon" circle @click="toggleTheme" />
     </el-tooltip>
-    <el-tooltip content="运行日志" placement="bottom" :show-after="400">
-      <el-button :icon="View" circle @click="ui.logDrawer = true" />
-    </el-tooltip>
     <el-tooltip content="设置" placement="bottom" :show-after="400">
       <el-button :icon="Setting" circle @click="ui.settingsDialog = true" />
     </el-tooltip>
@@ -197,5 +193,32 @@ const themeTip = computed(() => {
 }
 .cp-front-chip .el-icon {
   flex: 0 0 auto;
+}
+
+/* ---------------------------------------------------------------------------
+ * 纯图标圆按钮（主题 / 设置）。
+ *
+ * 【为什么单独放大】使用者反馈这两个图标"太小、容易看不见"。它们与左边那些
+ * 带文字的按钮（导入 / 添加节点 / 全部激活…）并排，只是"一个图标那么大"，
+ * 在 52px 高的工具栏里显得又小又轻。所以把**图形**和**可点区域**一起放大：
+ *   - 图标：14px → 18px（Element Plus 默认 --el-icon-size 是 14px）
+ *   - 按钮：32×32 → 36×36（.el-button.is-circle 的默认值），热区跟着一起变大
+ *
+ * 【为什么只动间距、不动外观】上下的负外边距是为了让"看起来"的间距与原来一致：
+ * 按钮大了 4px，左右/上下各多出 2px 空隙，补偿掉之后它与工具栏 gap 的关系没变，
+ * 不会把右边的按钮往外挤、也不会把工具栏撑高。配色、边框、圆角、悬停态全部沿用
+ * Element Plus 的默认（与带文字的按钮同一套），不额外加任何装饰。
+ * --------------------------------------------------------------------------- */
+.cp-toolbar .el-button.is-circle {
+  width: 36px;
+  height: 36px;
+  /* 放大字形而不是缩放整块：line-height 必须归零，否则图标会顺着行盒往下偏。
+     Element Plus 的按钮本身是 inline-flex + align-items:center，靠它居中就够了。 */
+  line-height: 0;
+  --el-icon-size: 18px;
+  margin: 0 -2px;
+}
+.cp-toolbar .el-button.is-circle .el-icon {
+  font-size: 18px;
 }
 </style>

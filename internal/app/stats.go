@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/murongruolan/picohop/internal/config"
+	"github.com/murongruolan/picohop/internal/proxy"
 )
 
 // NodeView 是界面列表里的一行 —— 把配置、运行状态、统计合成一份扁平数据。
@@ -95,8 +96,8 @@ type NodeView struct {
 }
 
 // Summary 是顶部的总览。
-// TrafficSample 是一次每秒采样的**总速率**快照（字节/秒）。
 //
+// TrafficSample 是一次每秒采样的**总速率**快照（字节/秒）。
 // 为什么在 Go 侧留历史、而不是让界面自己攒：界面侧的刷新是去抖合并的
 // （见 store.js 的 scheduleRefresh），拿到的样本时间间隔不规则；而这里是
 // 精确的每秒一次，画曲线才有意义。
@@ -303,6 +304,12 @@ func (a *App) Summary() Summary {
 //
 // 为什么要折算而不是直接用服务的累计值：服务对象在"停止再启动"后会被重建，
 // 计数从 0 开始；而"今日统计"必须跨重启累加，所以只能记增量。
+//
+// 【增量的口径依赖中继"边传边记"】这里每秒取一次 `Stats.Up/Down` 的差，
+// 所以一条连接传输期间就会**每秒**贡献一段增量；只有在中继把累加放在
+// "连接结束时"的实现下，长连接断开前才会一直算出 0、断开时一次性冒出尖峰。
+// 计数点见 internal/proxy/relay.go 与 handler.go 的 httpForward —— 别把它
+// 挪到写成功之后，那会让被取消/写超时的连接整段消失。
 func (a *App) statsLoop() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -322,6 +329,44 @@ func (a *App) statsLoop() {
 	}
 }
 
+// statsSourcesLocked 返回"这一秒要采集哪些监听服务，各自算到哪个节点头上"。
+//
+// 【为什么不能只遍历 a.servers】「全局节点端口」是一个独立于节点端口的监听器
+// （见 globalport.go），它不在 a.servers 里。少了它，从那个口走掉的流量就
+// 完全不计入今日统计 —— 而它可能正是用户天天在用的那一个口。
+//
+// 【为什么这里能如实算到节点头上】它用的就是我们自己的 proxy.Server，
+// 计数（Stats.Up/Down）按字节实时累加，所以"把它的增量加到该节点的今日流量里"
+// 是真实测量值，不是估算。
+//
+// 【为什么按"服务对象"而不是按节点 ID 归并】同一个节点可能同时有两条链路
+// （它自己的端口 + 全局端口），两者的计数各自独立累加。这里逐条算增量、
+// 各自与自己的基线比 —— 但如果两张表都用节点 ID 当 key 就会互相踩基线。
+// 所以下面循环里的基线键用指针本身（见 tickStats 里的 from/to 计算）。
+func (a *App) statsSourcesLocked() map[string]*proxy.Server {
+	out := make(map[string]*proxy.Server, len(a.servers)+1)
+	for id, srv := range a.servers {
+		out[id] = srv
+	}
+	if a.globalPort != nil && a.globalPort.srv != nil && a.globalPort.NodeID != "" {
+		out[a.globalPort.NodeID+"\x00global-port"] = a.globalPort.srv
+	}
+	return out
+}
+
+// statsSourceNode 从采集键里取出它归属的节点 ID。
+//
+// 采集键对节点自己的端口就是节点 ID；对全局节点端口是"节点 ID + 后缀"
+// （见 statsSourcesLocked），所以这里一律截到第一个 NUL 为止。
+func statsSourceNode(key string) string {
+	for i := 0; i < len(key); i++ {
+		if key[i] == 0 {
+			return key[:i]
+		}
+	}
+	return key
+}
+
 func (a *App) tickStats() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -332,7 +377,11 @@ func (a *App) tickStats() {
 	var tickUp, tickDown int64
 	// 本轮的按节点增量（循环里拿不到就别的地方再算一遍）
 	nodeDelta := make(map[string][2]int64, len(a.servers))
-	for id, srv := range a.servers {
+	// 采集键 -> 服务：节点自己的端口是节点 ID；「全局节点端口」带一个后缀
+	// （见 statsSourcesLocked），这样两条链路的基线互不干扰 ——
+	// 同一个节点同时有这两个口时，各自算各自的增量，再一起加到该节点头上。
+	for key, srv := range a.statsSourcesLocked() {
+		id := statsSourceNode(key)
 		idx := a.indexOfLocked(id)
 		if idx < 0 {
 			continue
@@ -340,19 +389,19 @@ func (a *App) tickStats() {
 		st := srv.Stats()
 		up, down := st.Up.Load(), st.Down.Load()
 
-		dUp := up - a.baseUp[id]
-		dDown := down - a.baseDown[id]
+		dUp := up - a.baseUp[key]
+		dDown := down - a.baseDown[key]
 		if dUp < 0 {
 			// 服务被重建过，重置基线
-			a.baseUp[id] = up
+			a.baseUp[key] = up
 			dUp = 0
 		}
 		if dDown < 0 {
-			a.baseDown[id] = down
+			a.baseDown[key] = down
 			dDown = 0
 		}
-		a.baseUp[id] = up
-		a.baseDown[id] = down
+		a.baseUp[key] = up
+		a.baseDown[key] = down
 
 		if dUp == 0 && dDown == 0 {
 			continue
@@ -364,7 +413,8 @@ func (a *App) tickStats() {
 
 		tickUp += dUp
 		tickDown += dDown
-		nodeDelta[id] = [2]int64{dUp, dDown}
+		prev := nodeDelta[id]
+		nodeDelta[id] = [2]int64{prev[0] + dUp, prev[1] + dDown}
 	}
 
 	// 留下来的这两个数原先算完就扔了 —— 于是界面既拿不到速率、也没法画曲线。
@@ -372,7 +422,6 @@ func (a *App) tickStats() {
 	a.downRate.Store(tickDown)
 	sampleAt := now.UnixMilli()
 	a.pushTrafficLocked(TrafficSample{At: sampleAt, Up: tickUp, Down: tickDown})
-
 	// 按节点各写一条：**遍历配置里的所有节点**（不只是运行中的），
 	// 这样每个节点的序列都按同一节拍推进，切节点看图时横轴才对得上。
 	for _, n := range a.cfg.Nodes {

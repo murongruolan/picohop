@@ -58,6 +58,23 @@ const relayBuffers = 32 * 1024
 // 把字节数**返回**出去而不是另外包一层计数连接：这里的拷贝本来就是手动循环，
 // 计数点已经有了（stats.Up/Down），顺手带回即可 —— 包一层反而会丢掉
 // 底层的读写优化，还要多一次接口转换。
+//
+// 【计数必须边传边记，不能等连接结束再结算】
+// 每个循环都是 `读一块 -> 立刻累加 -> 才去写`。理由有两层：
+//
+//  1. **可见性**：SSE / chunked / WebSocket 这类长连接可以持续几十分钟不关闭，
+//     而"今日流量"与速率曲线是 statsLoop **每秒取一次增量**算出来的
+//     （见 internal/app/stats.go 的 tickStats）。如果字节只在连接结束时才落账，
+//     整条长连接在断开前对统计完全不可见 —— 用户看到的就是"用着挺快、数字不动"，
+//     等到断开那一刻再一次性冒出一个尖峰。
+//  2. **失败路径**：连接被取消、被写超时打断、客户端中途消失时，已经读出来
+//     并交给对端的字节同样是真实传输量，必须计入。所以累加点在**读之后**、
+//     写之前，而不是写在成功之后 —— 见下面两处调用顺序的注释。
+//
+// 【为什么不按字节加锁】累加单位是"一次 Read 返回的字节数"（relayBuffers = 32KiB
+// 一块，实际多为 4KiB~32KiB），并且只走 atomic 加法。于是每秒的原子操作次数是
+// 块数（几十到几万）而不是字节数，与原来完全一致；这里没有任何 mutex，
+// 上行/下行两个 goroutine 也各写自己的计数器，不存在竞争。
 func Relay(client, remote net.Conn, stats *Stats, idle time.Duration, live *ConnCounter) (up, down int64) {
 	if stats != nil {
 		stats.Conns.Add(1)
@@ -80,13 +97,17 @@ func Relay(client, remote net.Conn, stats *Stats, idle time.Duration, live *Conn
 			setReadDeadline(client, idleDeadline(idle))
 			n, err := client.Read(buf)
 			if n > 0 {
-				_ = remote.SetWriteDeadline(time.Now().Add(writeTimeout))
-				if _, werr := remote.Write(buf[:n]); werr != nil {
-					break
-				}
+				// 【累加必须在写之前】顺序是"读出来就算数"，理由见 Relay 顶部的
+				// 第 2 条：写失败（写超时 / 连接被关 / 客户端中途消失）时已经读出的
+				// 字节同样是真实传输量。写在成功之后会让这些字节全部消失 ——
+				// 而那恰好就是"长连接被取消时统计没动"的成因之一。
 				live.AddUp(int64(n))
 				if stats != nil {
 					stats.Up.Add(int64(n))
+				}
+				_ = remote.SetWriteDeadline(time.Now().Add(writeTimeout))
+				if _, werr := remote.Write(buf[:n]); werr != nil {
+					break
 				}
 			}
 			if err != nil {
@@ -104,13 +125,16 @@ func Relay(client, remote net.Conn, stats *Stats, idle time.Duration, live *Conn
 			setReadDeadline(remote, idleDeadline(idle))
 			n, err := remote.Read(buf)
 			if n > 0 {
-				_ = client.SetWriteDeadline(time.Now().Add(writeTimeout))
-				if _, werr := client.Write(buf[:n]); werr != nil {
-					break
-				}
+				// 与上行对称：读出来就记（见上）。把累加放在 client.Write 之后，
+				// 就意味着"客户端一断开，这一整条下载的字节数全丢" ——
+				// 大文件下到一半取消、SSE 断开重连都属于这一类。
 				live.AddDown(int64(n))
 				if stats != nil {
 					stats.Down.Add(int64(n))
+				}
+				_ = client.SetWriteDeadline(time.Now().Add(writeTimeout))
+				if _, werr := client.Write(buf[:n]); werr != nil {
+					break
 				}
 			}
 			if err != nil {

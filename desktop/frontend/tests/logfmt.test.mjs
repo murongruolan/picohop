@@ -211,8 +211,10 @@ test('同一屏里两行正文起始列相同（三档混排）', () => {
 test('styles.css：对齐宽度只由变量决定，没有再写死列数', () => {
   const css = src('../src/styles.css')
 
-  const shared = css.match(/\.cp-log-line\s*,\s*\.cp-logs-line\s*\{([^}]*)\}/)
-  assert.ok(shared, 'styles.css 里找不到 .cp-log-line, .cp-logs-line 规则')
+  // 【为什么带上前瞻】styles.css 里 .cp-logs-line 出现在两处：一处是"可选中文本"的
+  // 基础样式，一处才是悬挂缩进。不带条件的正则匹配到的是前一处，断言就会指向错的东西。
+  const shared = css.match(/\.cp-logs-line\s*\{(?=[^}]*--cp-log-indent)([^}]*)\}/)
+  assert.ok(shared, 'styles.css 里找不到 .cp-logs-line 的悬挂缩进规则')
   assert.match(shared[1], /padding-left:\s*var\(--cp-log-indent/, '悬挂缩进必须用变量')
   assert.match(
     shared[1],
@@ -240,7 +242,9 @@ test('styles.css：对齐宽度只由变量决定，没有再写死列数', () =
 })
 
 test('两个日志视图的模板：容器下发变量，且时间戳段与正文段之间不留空白字符', () => {
-  for (const file of ['../src/components/LogDrawer.vue', '../src/components/BottomPanel.vue']) {
+  // 现在只剩底部面板的日志页（用户日志 / 网络日志两个页签共用同一段模板）：
+  // 顶栏那个"眼睛图标 + 日志抽屉"是遗留入口，已随组件一起删掉。
+  for (const file of ['../src/components/BottomPanel.vue']) {
     const vue = src(file)
     assert.match(vue, /--cp-log-indent/, `${file} 没有把对齐宽度用 CSS 变量下发`)
     assert.match(vue, /class="cp-log-ts"/, `${file} 里没有时间戳段`)

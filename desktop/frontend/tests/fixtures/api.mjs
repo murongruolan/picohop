@@ -29,6 +29,27 @@ export const mockApi = {
   /** 覆盖 ClearLogs：同上。 */
   clearLogsImpl: null,
 
+  /**
+   * GetNodes 返回的节点列表（测试按需替换）。
+   *
+   * "测完一个就更新一个"要验的正是"事件到达之后那一行拿到了新值"，所以这一份
+   * 必须能被测试驱动。
+   */
+  nodes: [],
+  /** GetNodes 被调用的次数（测试用它区分"立刻刷新"与"700ms 去抖"）。 */
+  getNodesCount: 0,
+  /** IsTesting 的返回值：真后端在整批测试期间为 true，结束时才变 false。 */
+  testing: false,
+
+  /**
+   * bindEvents 注册进来的事件处理器（由 subscribeAll 的替身存下来）。
+   *
+   * 【为什么要留这一手】"测完一个节点就更新一行"的唯一入口就是 testDone 事件
+   * （见 store.onTestDone）。没有这个开关，测试就只能复制一份事件处理逻辑去验，
+   * 验的就不是生产代码了。
+   */
+  handlers: {},
+
   getLogs() {
     mockApi.calls.push('GetLogs')
     if (mockApi.getLogsImpl) return mockApi.getLogsImpl()
@@ -49,10 +70,13 @@ export const mockApi = {
   getSettings: () => Promise.resolve({}),
   getMeta: () => Promise.resolve({}),
   getFront: () => Promise.resolve({}),
-  getNodes: () => Promise.resolve([]),
+  getNodes() {
+    mockApi.getNodesCount++
+    return Promise.resolve(mockApi.nodes)
+  },
   getSummary: () => Promise.resolve({}),
   getSubscriptions: () => Promise.resolve([]),
-  isTesting: () => Promise.resolve(false),
+  isTesting: () => Promise.resolve(mockApi.testing),
   getNetworkLogs: () => Promise.resolve([[], 0]),
   clearNetworkLogs: () => Promise.resolve(),
   setWindowTheme: () => Promise.resolve(),
@@ -63,11 +87,24 @@ export function resetMockApi() {
   mockApi.logs = []
   mockApi.getLogsImpl = null
   mockApi.clearLogsImpl = null
+  mockApi.nodes = []
+  mockApi.getNodesCount = 0
+  mockApi.testing = false
+  mockApi.handlers = {}
 }
 
 export function notify() {}
-export function subscribeAll() {
-  return () => {}
+/**
+ * 后端事件订阅的替身：把处理器存下来，测试就能像真后端那样"推一条事件"。
+ *
+ * 返回的取消函数会清掉它（与真 api.js 的 Events.On 取消语义一致），
+ * 这样"解绑之后事件不再生效"这件事也能验。
+ */
+export function subscribeAll(handlers = {}) {
+  mockApi.handlers = handlers
+  return () => {
+    if (mockApi.handlers === handlers) mockApi.handlers = {}
+  }
 }
 export function hasBridge() {
   return true

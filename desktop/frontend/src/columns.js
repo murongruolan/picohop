@@ -12,6 +12,13 @@
  *     冒出一条留白（见 NodeTable.vue 里的 widthOf / minWidthOf）。
  *     代价是"把它自己拖窄"在空间还有富余时看不出变化 —— 这是刻意的，
  *     拖它实际改的是它的最小宽度。
+ *
+ * 【首次打开为什么不直接用上面的 width】`width` 是按"够宽的大屏"定的：
+ * 八列加满是 1142px，而在 1280 这类小屏上（扣掉竖向滚动条与边框）只剩 ~1265px，
+ * 更小的窗口就更紧 —— 于是表头文字（比如「延迟(ms)」）会被挤成两行。
+ * 现在的做法是：**没有用户自定义列宽时**按可用宽度重新分配，每列不透支
+ * `columns.js` 里的 `min`（见 columnfit.js 的 fitColumnWidths）。
+ * 一旦用户拖过列宽，就完全按用户的值来，不再参与自适应。
  */
 
 /**
@@ -52,22 +59,22 @@ export const ALL_COLUMNS = [
   { key: 'state', label: '状态', width: 88, min: 56, align: 'center' },
   { key: 'protocol', label: '类型', width: 106, min: 56 },
   { key: 'name', label: '别名', width: 208, min: 72 },
-  { key: 'listenPort', label: '本地端口', width: 100, min: 64, align: 'right' },
+  { key: 'listenPort', label: '本地端口', width: 100, min: 90, align: 'right' },
   { key: 'server', label: '地址', width: 300, min: 80 },
-  { key: 'port', label: '远程端口', width: 96, min: 64, align: 'right' },
-  { key: 'transport', label: '传输协议', width: 122, min: 64 },
-  { key: 'latency', label: '延迟(ms)', width: 94, min: 64, align: 'right' },
-  { key: 'real', label: '真连接(ms)', width: 106, min: 64, align: 'right' },
-  { key: 'speed', label: '速度(MB/s)', width: 116, min: 64, align: 'right' },
-  { key: 'exitIp', label: '出口 IP', width: 134, min: 72 },
-  { key: 'today', label: '今日统计', width: 106, min: 64, align: 'right' },
-  { key: 'lastUsed', label: '最近使用', width: 152, min: 76 },
-  { key: 'createdAt', label: '创建时间', width: 152, min: 76 },
+  { key: 'port', label: '远程端口', width: 96, min: 90, align: 'right' },
+  { key: 'transport', label: '传输协议', width: 122, min: 90 },
+  { key: 'latency', label: '延迟(ms)', width: 94, min: 92, align: 'right' },
+  { key: 'real', label: '真连接(ms)', width: 106, min: 108, align: 'right' },
+  { key: 'speed', label: '速度(MB/s)', width: 116, min: 104, align: 'right' },
+  { key: 'exitIp', label: '出口 IP', width: 134, min: 76 },
+  { key: 'today', label: '今日统计', width: 106, min: 90, align: 'right' },
+  { key: 'lastUsed', label: '最近使用', width: 152, min: 90, align: 'right' },
+  { key: 'createdAt', label: '创建时间', width: 152, min: 90, align: 'right' },
   { key: 'remark', label: '备注', width: 180, min: 72 },
   { key: 'front', label: '前置', width: 200, min: 72 },
   { key: 'tls', label: 'TLS', width: 64, min: 56, align: 'center' },
-  { key: 'activeConn', label: '活动连接', width: 94, min: 64, align: 'right' },
-  { key: 'totalConn', label: '累计连接', width: 94, min: 64, align: 'right' },
+  { key: 'activeConn', label: '活动连接', width: 94, min: 90, align: 'right' },
+  { key: 'totalConn', label: '累计连接', width: 94, min: 90, align: 'right' },
 ]
 
 /**

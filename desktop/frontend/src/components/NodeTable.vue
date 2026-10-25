@@ -24,7 +24,7 @@
  *
  * 组行整行横跨所有列（span-method），所以组头长什么样与用户怎么排列表格列无关。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { GROUP_LIMIT, useStore } from '../store'
 import { useUi } from '../ui'
 import { useActions } from '../actions'
@@ -67,13 +67,77 @@ const cols = computed(() =>
 )
 
 /**
- * 最右边那一列 = **填充列**。
+ * 自适应列宽：**只在"用户没自定义过列宽"时**生效。
  *
- * 它负责吃掉右侧所有剩余空间：这样任何一列被拖窄省出来的空间都会被它吸收，
- * 表格右边永远不会冒出一条留白。切换「列显示」时填充列会跟着变 ——
- * 哪一列在最右边，哪一列就是填充列。
+ * 两种模式互斥，界限只有一条：`store.columnWidths` 里有没有东西（用户拖过任何一列
+ * 就会被写进那里，见 onHeaderDragEnd）。有 → 完全按用户的值来，一次都不重算；
+ * 没有 → 按窗口可用宽度分配（columnfit.js），让每列表头都放得下、不换行。
+ *
+ * 【为什么不做成"逐列记住用户改过哪一列"】那样会出现混合状态：用户拖窄了「别名」，
+ * 别的列还在自适应 —— 于是挂起列宽拖拽的那一列两边都在动，看起来就是"拖了又弹回去"。
+ * 一刀切更好解释，也更好测。
  */
+const isUserSet = () => Object.keys(store.columnWidths || {}).length > 0
+/**
+ * autoMode 是**粘性**的：它只在"用户真的拖过列宽"时被关掉。
+ *
+ * 【它为什么是组件本地状态，而不是由 store 反推】"当前有没有用户自定义宽度"这件事，
+ * 看 store.columnWidths 只能得到**本次启动那一刻**的答案；启动之后用户拖了一下、
+ * 又把「重置列宽」点掉，答案要在两次 store 变更之间来回翻。
+ * 用本地 ref 表达"这一屏现在归谁管"只有一处会被改写（onHeaderDragEnd 里那一行），
+ * 读起来不需要在 store 里再维护一个反向标记。
+ *
+ * 【为什么不能只看 autoColumnWidths 是否为空】清空一份自动宽度并不代表用户想放弃
+ * 自己的自定义 —— 比如"隐藏一列"会让列集合变化、又恰好赶上某次重算把表清空，
+ * 那就等于把用户拖好的宽度弄丢了。所以凭据只有 store.columnWidths。
+ *
+ * 【怎么重新打开】「重置列宽」（store.resetColumnWidths）会清掉用户那份记录；
+ * 下面那条 watch 监听到"用户记录变空"就把自适应交还回来。
+ */
+const autoMode = ref(!isUserSet())
+const wrapWidth = ref(0)
+/** 表格可用宽度 = 容器宽度 − 竖向滚动条。滚动条浮在内容之上，不扣就会多算一点，
+ *  于是最后一列刚好被挤出一条缝。 */
+const SCROLLBAR_PX = 6
+
 const tailKey = computed(() => cols.value[cols.value.length - 1]?.key)
+
+let layoutRAF = 0
+
+function applyFit() {
+  if (!autoMode.value) return
+  const w = store.fitAutoColumnWidths(Math.max(0, wrapWidth.value - SCROLLBAR_PX), cols.value)
+  if (!w) return
+  // 宽度是写进 el-table-column 的 prop 的，列头/列宽要等下一次重排才跟上。
+  // 放在 rAF 里做：一帧内多次触发（缩放窗口时 ResizeObserver 会连续来）只排一次队。
+  if (layoutRAF) cancelAnimationFrame(layoutRAF)
+  layoutRAF = requestAnimationFrame(() => {
+    layoutRAF = 0
+    tableRef.value?.doLayout?.()
+  })
+}
+
+// 容器尺寸（首帧、缩放窗口、明暗主题切换造成的滚动条出现/消失）、列集合
+// （勾选列、隐藏再显示）与 autoMode（点了「重置列宽」）任一变化都重算一次。
+// 用 ResizeObserver 而不是 window 的 resize 事件：它量的是**表格容器**本身，
+// 缩放、DPI 变化、以及"标题栏/底部栏高度变化把表格压窄"这些情况都能覆盖到，
+// 而 window.resize 在"界面内部占位变化"时根本不触发。
+watch(
+  [wrapWidth, () => cols.value.map((c) => c.key).join(','), autoMode],
+  applyFit,
+  { immediate: true },
+)
+
+// 「重置列宽」之后重新交还给自适应。
+// 【为什么单独一条 watch】applyFit 只在"容器宽度 / 列集合"变化时才跑，
+// 而点「重置列宽」这两样都没变 —— 没有这条的话，界面上用户记录已经清空了，
+// 却还按着刚才那份用户宽度画，要等下一次缩放窗口才恢复（看起来像"点了没反应"）。
+watch(
+  () => Object.keys(store.columnWidths || {}).length,
+  (n) => {
+    if (n === 0) autoMode.value = true
+  },
+)
 
 /**
  * 某一列当前该用多宽。
@@ -81,20 +145,31 @@ const tailKey = computed(() => cols.value[cols.value.length - 1]?.key)
  * 返回 undefined 表示"这一列不写死宽度"：
  * Element Plus 判断一列是否弹性，依据正是 `!isNumber(column.width)`
  * （见 table-layout.mjs 的 updateColumnsWidth）。
+ *
+ * 【顺序很重要】用户的自定义永远优先（`store.columnWidths` 有值就是它）；
+ * 其次是自适应算出来的（只在 autoMode 下存在）；最后才是目录里的默认 width。
  */
 function widthOf(c) {
-  if (c.key === tailKey.value) return undefined // 填充列：宽度交给"剩余空间"
-  return store.columnWidths[c.key] ?? c.width
+  // 填充列在**自适应**时不写死宽度：让它继续扮演"吸收剩余空间"的角色。
+  // 自适应已经把总宽算得正好等于可用宽度，所以此时它既是填充、又等于算出来的值；
+  // 而万一量出来的宽度有点偏差，它还能顺手把那一两像素吸收掉，不留白边。
+  if (c.key === tailKey.value && autoMode.value) return undefined // 填充列：宽度交给"剩余空间"
+  return store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width
 }
 
 /**
- * 填充列的 min-width = 它的「最小宽度」（用户拖出来的值，或它自己的默认宽度）。
+ * 填充列的 min-width = 它的「最小宽度」。
  *
  * 于是它的实际宽度 = minWidth + 剩余空间（table-layout.mjs 第 109 行），
  * 也就是永远铺满右端。
+ *
+ * 用户拖过它就是用户的值；否则用自适应算出来的值当**下限** —— 下限的作用是
+ * "中间某列被拖宽时不许把它压塌"（没有下限时它会被压到 0，几列直接叠在一起）。
  */
 function minWidthOf(c) {
-  if (c.key === tailKey.value) return store.columnWidths[c.key] ?? c.width ?? 120
+  if (c.key === tailKey.value) {
+    return store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width ?? 120
+  }
   return undefined
 }
 
@@ -111,6 +186,11 @@ function onHeaderDragEnd(newWidth, oldWidth, column) {
   const key = column?.property
   if (!key) return
   const clamped = Math.max(MIN_COL_WIDTH, Math.min(MAX_COL_WIDTH, Math.round(newWidth || 0)))
+
+  // 【用户一动列宽，自适应就永久让位】这一行必须在 setColumnWidth 之前：
+  // 下面 widthOf 会立刻改按用户的值来取宽度，而 store.setColumnWidth 同时会把
+  // autoColumnWidths 清掉。顺序反了的话，这一帧里 widthOf 还会读到那份自动宽度。
+  autoMode.value = false
 
   if (key === tailKey.value) {
     // 填充列：库刚刚把 column.width 写成了一个具体数字，那会让它不再是"弹性列"，
@@ -197,6 +277,9 @@ const colDrag = {
 
 /** 插入位置的竖线。挂到 body 上，用视口坐标定位（原因见 placeDropLine）。 */
 let dropLine = null
+
+/** 观察表格容器宽度的观察者（自适应列宽用，见 applyFit）。 */
+let resizeObserver = null
 
 /** 表头单元格对应的列 key（label-class-name 写在 th 的 class 里）。 */
 function headerKeyOf(th) {
@@ -698,6 +781,27 @@ onMounted(async () => {
   // 所以它先注册（同一个元素上按注册顺序触发）。
   wrapRef.value?.addEventListener('pointerdown', onHeaderPress)
   wrapRef.value?.addEventListener('pointerdown', onHeaderPointerDown)
+
+  // 量表格容器：首帧的宽度决定了"首次打开"的列宽（见 applyFit）。
+  // 一挂上就先量一次 —— 只在 observer 回调里赋值的话，挂载与第一次回调之间
+  // 会隔一帧，那一帧里表格还是按目录里的默认宽度画的，会闪一下。
+  wrapWidth.value = wrapRef.value?.clientWidth || 0
+  if (typeof ResizeObserver !== 'undefined' && wrapRef.value) {
+    let lastW = wrapWidth.value
+    resizeObserver = new ResizeObserver(() => {
+      const w = wrapRef.value?.clientWidth || 0
+      // 【为什么要比一下】ResizeObserver 在"尺寸没变、只是被重新观测"时也会回调，
+      // 而无条件写同一个值会白白触发一次 watch。用户拖动列宽会改变表格内部
+      // 每个元素的尺寸，但**容器**宽度不变，于是这里不会因为用户拖拽而重算 ——
+      // 这正是"用户拖过之后不许再自动改"所依赖的行为。
+      if (w !== lastW) {
+        lastW = w
+        wrapWidth.value = w
+      }
+    })
+    resizeObserver.observe(wrapRef.value)
+  }
+
   await nextTick()
   const el = scroller()
   if (!el) return
@@ -715,6 +819,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   wrapRef.value?.removeEventListener('pointerdown', onHeaderPress)
   wrapRef.value?.removeEventListener('pointerdown', onHeaderPointerDown)
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  if (layoutRAF) cancelAnimationFrame(layoutRAF)
   endColumnDrag()
   dropLine?.remove()
   dropLine = null
@@ -866,6 +973,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
+/* ------------------------------------------------------------------
+   表头：一律不换行。
+
+   【为什么必须由我们写】Element Plus 给 `.el-table .cell` 的默认值是
+   `white-space: normal` + `overflow-wrap: break-word`，CJK 还允许在任意字符间断行
+   （`word-break` 的常规行为）。于是列一旦偏窄，「延迟(ms)」这类列名就会**折成两行**，
+   行高一变、后面每一行的文字都跟着错位 —— 这是使用者在另一台电脑上实报的现象。
+   列宽自适应（columnfit.js）负责"别把列算窄"，这里负责"万一真窄了也不折行"：
+   两层各自独立成立，任一层失效都不会再出现两行表头。
+
+   溢出改走省略号（库已经在 .cell 上声明了 text-overflow: ellipsis + overflow: hidden），
+   被切掉的部分配合列的 title/省略策略，比折行好读得多。
+   ------------------------------------------------------------------ */
+.cp-table-wrap .el-table__header th .cell {
+  white-space: nowrap;
+}
+
 /* 选中行：用品牌色浅底，比 Element 自带的 current-row 更柔和 */
 .cp-table-wrap .el-table__body tr.cp-row-selected > td.el-table__cell,
 .cp-table-wrap .el-table__body tr.cp-row-selected:hover > td.el-table__cell {

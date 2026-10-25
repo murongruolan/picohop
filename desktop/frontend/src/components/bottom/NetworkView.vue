@@ -1,21 +1,27 @@
 <script setup>
 /**
- * 网络设置：本机对外暴露代理的方式（本地监听 / 端口 / 空闲断开）。
+ * 网络设置：本机对外暴露代理的方式（本地监听 / 端口 / 空闲断开 / 全局节点端口）。
  *
  * 这几项原先埋在设置弹窗的「前置与网络」「运行」两页里 —— 按 docs/BOTTOM_PANEL.md
  * 第 6 步**迁到这里**（是搬家，不是复制：同一件事有两个入口，迟早改漏一处）。
  *
- * 保存走 SaveSettings，后端会整体重启节点让监听地址生效（见 app.SetSettings）。
+ * 保存走 SaveSettings，后端会整体重启节点让监听地址生效（见 app.SetSettings）；
+ * 「全局节点端口」那一条不依赖节点激活状态，由后端的状态机单独维持
+ * （见 internal/app/globalport.go）。
  * 文案规则：只放标签与值，解释一律进 tooltip。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useStore } from '../../store'
 import api, { notify } from '../../api'
+import { GLOBAL_NODE_PORT_OFF, normalizeGlobalNodePort } from '../../netport'
 
 const store = useStore()
 
-const form = ref({ allowLan: false, portStart: 10810, idleTimeoutSec: 300 })
+const form = ref({ allowLan: false, portStart: 10810, idleTimeoutSec: 300, globalNodePort: GLOBAL_NODE_PORT_OFF })
 const saving = ref(false)
+
+// 「全局节点端口」当前的运行状态 / 为什么没在监听（后端算好，前端只显示）。
+const gpStatus = ref(null)
 
 function reset() {
   const s = store.settings || {}
@@ -23,18 +29,49 @@ function reset() {
     allowLan: !!s.allowLan,
     portStart: s.portStart || 10810,
     idleTimeoutSec: s.idleTimeoutSec || 300,
+    // 空/非法一律按 0（关闭）处理：0 在这里是有意义的值，不是"没设过"。
+    globalNodePort: normalizeGlobalNodePort(s.globalNodePort),
   }
 }
 // 设置是异步加载的（store.init 在 onMounted 里 await），所以要等它到位再填一次
 watch(() => store.settings, reset, { immediate: true, deep: false })
 reset()
 
+async function refreshGlobalPortStatus() {
+  try {
+    gpStatus.value = await api.getGlobalNodePortStatus()
+  } catch {
+    // 拿不到状态不影响设置本身：静默（下面按"未知"处理，不显示任何结论）
+    gpStatus.value = null
+  }
+}
+onMounted(refreshGlobalPortStatus)
+
+/**
+ * 「全局节点端口」那一行下面的说明。
+ *
+ * 【为什么把结论分成三档】用户填完端口、点保存之后真正会问的是
+ * "现在到底通不通、没通是为什么" —— 那三档正好对应三种可行动的处境。
+ */
+const globalPortHint = computed(() => {
+  const port = form.value.globalNodePort
+  if (!port) return { kind: 'off', text: '0 = 关闭（不监听）' }
+  const st = gpStatus.value
+  if (!st || !st.enabled) return { kind: 'off', text: '0 = 关闭（不监听）' }
+  if (st.running) {
+    return { kind: 'ok', text: `正在监听 ${st.addr}（走这个端口 = 走全局节点，无需激活它）` }
+  }
+  if (st.error) return { kind: 'warn', text: st.error }
+  return { kind: 'warn', text: '尚未开始监听' }
+})
+
 const dirty = computed(() => {
   const s = store.settings || {}
   return (
     form.value.allowLan !== !!s.allowLan ||
     Number(form.value.portStart) !== (s.portStart || 10810) ||
-    Number(form.value.idleTimeoutSec) !== (s.idleTimeoutSec || 300)
+    Number(form.value.idleTimeoutSec) !== (s.idleTimeoutSec || 300) ||
+    normalizeGlobalNodePort(form.value.globalNodePort) !== normalizeGlobalNodePort(s.globalNodePort)
   )
 })
 
@@ -77,10 +114,15 @@ async function save() {
       allowLan: form.value.allowLan,
       portStart: Number(form.value.portStart) || 10810,
       idleTimeoutSec: Number(form.value.idleTimeoutSec) || 300,
+      // 保存前再收口一次：空/非法一律按 0（关闭），与读回来时的规则同一处。
+      globalNodePort: normalizeGlobalNodePort(form.value.globalNodePort),
     }
     await api.saveSettings(next)
     store.settings = next
     notify('success', '网络设置已保存', '')
+    // 状态机是异步对齐的（起监听要建链路），稍等一下再问它的结论。
+    // 不这样做的话，刚点完保存就会看到上一轮的结论（例如"还没开始监听"）。
+    setTimeout(refreshGlobalPortStatus, 400)
   } catch (e) {
     notify('error', '保存失败', String(e?.message || e), 0)
   } finally {
@@ -125,6 +167,29 @@ async function save() {
         </el-input>
       </div>
 
+      <!-- 全局节点端口：给「全局节点」单独开的一个固定口，与它是否被激活无关 -->
+      <div class="cp-net-row">
+        <span class="cp-net-label">全局节点端口</span>
+        <el-input
+          v-model="form.globalNodePort"
+          size="small"
+          type="number"
+          class="cp-net-num"
+          placeholder="0 = 关闭"
+        />
+        <el-tooltip
+          content="设置全局节点后，不论该节点是否处于激活状态，从这个端口走都会走全局节点的流量（协议与节点端口一致：SOCKS5 + HTTP）。首次设置全局节点时会自动分配一个端口，之后换全局节点端口不变；填 0 = 关闭，空值/非法值按 0 处理"
+          placement="top"
+          :show-after="400"
+        >
+          <span class="cp-tip-icon">?</span>
+        </el-tooltip>
+      </div>
+      <div class="cp-net-row cp-net-hintrow">
+        <span class="cp-net-label" />
+        <span class="cp-net-hint" :class="`is-${globalPortHint.kind}`">{{ globalPortHint.text }}</span>
+      </div>
+
       <div class="cp-net-row">
         <el-button size="small" type="primary" plain :loading="saving" :disabled="!dirty" @click="save">
           保存
@@ -165,6 +230,19 @@ async function save() {
 }
 .cp-net-num {
   width: 140px;
+}
+.cp-net-hintrow {
+  margin-top: -2px;
+}
+.cp-net-hint {
+  font-size: 12px;
+  color: var(--cp-text-3);
+}
+.cp-net-hint.is-ok {
+  color: var(--cp-success);
+}
+.cp-net-hint.is-warn {
+  color: var(--cp-danger);
 }
 .cp-net-alert {
   margin: 0;

@@ -136,7 +136,7 @@ test('清空：之后的轮询拿到的是空（后端环已清），不靠前�
   await store.clearLogs()
   assert.deepEqual(store.logs, [])
 
-  // 界面的定时拉取（LogDrawer 每 2s 一次、面板展开时一次）走的就是这条
+  // 界面的定时拉取（底部面板日志页签每 2s 一次、面板展开时一次）走的就是这条
   mockApi.getLogsImpl = () => Promise.resolve([])
   await store.refreshLogs()
   assert.deepEqual(store.logs, [], '下一次轮询必须是空的')

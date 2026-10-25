@@ -214,8 +214,16 @@ type Settings struct {
 	// 负数一律当 0 处理。
 	LogMaxMiB int `json:"logMaxMiB"`
 
-	// IPInfoURL 是"我的 IP 信息"查询用的接口地址；空表示用内置默认值
-	// （https://ipinfo.io/json —— 实测直连可用且字段齐全）。
+	// IPInfoURL 是"我的 IP 信息"里**详情/地区**查询用的接口地址；
+	// 空表示用内置默认值（https://ipinfo.io/{ip}/json —— 实测直连可用且字段齐全）。
+	//
+	// 【注意语义】它**只管详情**：IP 本身由三个取证源并行定出来（见 internal/app/ipinfo.go
+	// 的 defaultIPSources），改这个地址不会改变 IP 的取值规则。
+	// 之所以是"按 IP 查"的接口：取证定出 IP 后带着它去查地区，
+	// 这样详情不受本机那层代理影响（查的是给定 IP，不是"调用方自己"）。
+	// {ip} 占位符会被替换成定出来的 IP；填成不带占位符的地址也能用
+	// （那就退化成"查调用方自己的 IP"，解析完全一样）。
+	//
 	// 做成可配置是因为这类免费接口随时可能限流或失效，换一个不该要改代码。
 	IPInfoURL string `json:"ipInfoUrl"`
 
@@ -231,6 +239,44 @@ type Settings struct {
 	// 启动时先还原系统代理、把这个开关置回 false，由用户点一下再开（见 docs）。
 	GlobalNodeID string `json:"globalNodeId"`
 	SystemProxy  bool   `json:"systemProxy"`
+
+	// GlobalNodePort 是「全局节点端口」：给全局节点**单独**开一个固定的本地
+	// mixed 端口（SOCKS5 + HTTP），只要程序在跑、全局节点还在，它就一直在监听。
+	//
+	// 【为什么要有它，而不是复用节点自己的监听口】节点端口（Node.ListenPort）的
+	// 生命周期与"这个节点有没有被激活"绑在一起：没激活就没有监听，
+	// 于是"全局代理模式"必须先把全局节点激活才能开（见 desktop 的
+	// SetSystemProxyMode 会拒绝未运行的全局节点）。而使用者的诉求正好相反：
+	// **不管全局节点是否激活**，只要把程序/浏览器指到这个固定端口，
+	// 就应该从全局节点出去。所以它是一个**独立**的监听器：自己建一条到全局节点的
+	// 链路（见 internal/app/globalport.go），既不需要该节点 Active，
+	// 也不占用、不依赖该节点自己的 ListenPort。
+	//
+	// 0 = 关闭（默认 0）。负数按 0 处理（不监听），由 Validate 报给用户看。
+	// 与其他本地监听口的冲突（任何节点的 listenPort、前置代理端口）由 Validate
+	// 拦下 —— 那种冲突一定会导致"有一个监听起不来"，属于配置错误。
+	//
+	// 【为什么没有 omitempty】这个键**在不在**就是"用户有没有显式设过它"的判据
+	// （见下一个字段）。省掉一个 0 会让"用户显式关掉"在重启后退化回"从没设过"，
+	// 那个被他关掉的端口会在下次设置全局节点时自己长回来。
+	GlobalNodePort int `json:"globalNodePort"`
+
+	// GlobalNodePortExplicit 记录用户**有没有显式设过**这个端口。
+	//
+	// 【为什么非要单独记一个布尔，不能拿"端口 == 0"当判据】
+	// 需求要求区分两种 0：
+	//   从未设置过 —— 首次把某个节点设为全局节点时，自动分配一个空闲端口；
+	//   用户显式设成 0（= 关闭）—— 尊重他，**不要**再自动分配。
+	// 反序列化后两者都是 0，分辨不出来，必须有额外信息。这里沿用
+	// logMaxMiBKeyPresent 那套"看 JSON 里有没有这个键"的思路 ——
+	// 但**不能照抄**：那一位是 int（能用 omitempty 表示"没这个键"），
+	// 而 bool 没有"缺省"这一说，永远会被写出来。所以做法是：
+	// 把探测到的结论**落成这个字段**，让它自己当权威（Load 里那段只兜
+	// "老配置被手工写过 globalNodePort 键"这一种历史情形，且要求值非 0）。
+	//
+	// 【omitempty 是为了"没设过"时不污染配置文件】为假时不写，文件里就干净；
+	// 为真（含用户显式设成 0）时一定写出来，重启之后这份记忆还在。
+	GlobalNodePortExplicit bool `json:"globalNodePortSet,omitempty"`
 
 	// 【已删除】EngineMode（json engineMode）曾经用来在 sing-box 与 mihomo 之间切内核。
 	// sing-box 摘除后只剩 mihomo 一个内核，没有可切的东西 —— 设置里那个开关也随之删除。
@@ -288,6 +334,76 @@ func (s Settings) IdleTimeout() time.Duration {
 		sec = DefaultIdleTimeoutSec
 	}
 	return time.Duration(sec) * time.Second
+}
+
+// GlobalNodePortEnabled 说明「全局节点端口」是不是开着的。
+//
+// 【判据只有端口号，不看有没有设全局节点】"端口开着但全局节点被删了"是一个
+// 真实存在、且必须能表达出来的中间态（见 internal/app/globalport.go 的
+// reconcileGlobalNodePort）：那时监听器不该起、日志里要说明原因。
+// 把"有没有节点"并进这个判据，调用方就分不清"用户关了"和"用户开着但节点没了"，
+// 于是要么少记一条日志、要么把两种状态混成一个。
+//
+// 0 与负数一律当"关闭"（负数多半是手工把配置文件改坏了，Validate 会报出来）。
+func (s Settings) GlobalNodePortEnabled() bool { return s.GlobalNodePort > 0 }
+
+// GlobalNodePortHost 返回「全局节点端口」实际监听的地址。
+//
+// 【为什么与节点端口用同一套规则】这个端口就是"节点的 mixed 口换个固定号"，
+// 两者对局域网的暴露程度应当一致：打开「允许局域网」时一起对局域网开放，
+// 关着时一起只监听回环。规则只能有一份，否则就会出现"节点拉回了回环、
+// 这个口却还开在 0.0.0.0 上"的缝。
+//
+// 注意监听地址非回环时，proxy.NewServer 会要求配齐本地端口鉴权否则拒绝启动
+// （审查 #22）——这条对全局节点端口同样生效：宁可这个口起不来并在日志里说明，
+// 也不能在局域网上开一个匿名代理。
+func (s Settings) GlobalNodePortHost() string {
+	if s.AllowLan {
+		return "0.0.0.0"
+	}
+	return "127.0.0.1"
+}
+
+// LocalListenPorts 返回本项目**所有会去 bind 的本地端口** -> 占用它的东西。
+//
+// 全局节点端口必须与它们全部错开（Validate 会拦住冲突）。这里是"本项目自己
+// 已经占了哪些口"的唯一一份清单：节点端口、全局前置代理端口、以及全局节点端口
+// 自己。谁将来再多一个本地监听口，都应该加进这张表 —— 端口冲突只有一个判据，
+// 散成几处各判一次，就一定会漏。
+func (c *Config) LocalListenPorts() map[int]string {
+	out := c.localListenPorts()
+	// 自己也算一个（界面展示"这个口归谁"时用得着）。校验那边要的是
+	// **除自己以外**的占用者，见 localListenPorts 的注释。
+	if c.Settings.GlobalNodePortEnabled() {
+		out[c.Settings.GlobalNodePort] = "全局节点端口"
+	}
+	return out
+}
+
+// localListenPorts 返回"除全局节点端口自己以外"的所有本地监听口。
+//
+// 【为什么校验要用这一份】判据是"全局节点端口有没有撞上**别人**"。
+// 如果拿包含它自己的那张表去查，查到的永远是它自己 —— 一条冲突都报不出来。
+func (c *Config) localListenPorts() map[int]string {
+	out := map[int]string{}
+	for _, n := range c.Nodes {
+		if n.ListenPort <= 0 {
+			continue // 未分配端口（订阅节点）不会 bind，不算占用
+		}
+		name := strings.TrimSpace(n.Name)
+		if name == "" {
+			name = "未命名节点"
+		}
+		out[n.ListenPort] = "节点「" + name + "」"
+	}
+	// 前置代理也是本机的一个端口：撞上它就是"自己拨自己"的环路
+	// （与 internal/app/ports.go 的 allocatorLocked 同一个理由）。
+	if c.Front.Type == FrontTypeSocks5 || c.Front.Type == FrontTypeHTTP {
+		if c.Front.Port > 0 {
+			out[c.Front.Port] = "全局前置代理"
+		}
+	}
+	return out
 }
 
 // Config 是完整的应用配置。
@@ -541,6 +657,24 @@ func (c *Config) Validate() []Issue {
 	if c.Settings.PortStart < 1 || c.Settings.PortStart > 65535 {
 		add("设置", "portStart", "端口起始值 %d 非法（应在 1-65535 之间）", c.Settings.PortStart)
 	}
+	// 全局节点端口：0 = 关闭；负数与超过 65535 都是配置错误（那里注释说了为什么
+	// 负数不能只要"运行期按 0 处理"就完事）。
+	if p := c.Settings.GlobalNodePort; p != 0 {
+		if p < 0 || p > 65535 {
+			add("设置", "globalNodePort", "全局节点端口 %d 非法：应为 1-65535，或填 0 关闭", p)
+		} else {
+			// 【为什么这里必须报错，而不是"记一条日志、让其中一个起不来"】
+			// 撞上本项目自己的监听口时，两个监听器**注定有一个起不来**，
+			// 而起不来的是哪一个取决于启动顺序 —— 用户看到的是"有时能用、
+			// 重启一下又不行了"。这种冲突没有正确的运行时处置方式，只能在配置层
+			// 拒绝。反过来，"端口被**本机别的程序**占着"不是配置冲突（我们的配置
+			// 自己没毛病），那种情况由运行期处理：记一条含端口与原因的日志、
+			// 把这个口标为不可用，下次条件变化时再试（见 internal/app/globalport.go）。
+			if owner, dup := c.localListenPorts()[p]; dup {
+				add("设置", "globalNodePort", "全局节点端口 %d 已被「%s」占用，请换一个端口或把那个端口改掉", p, owner)
+			}
+		}
+	}
 	// 0 是"用默认值"（见 mergeWithDefaults），不算错；上限之外才是配置错误。
 	if c.Settings.RealTestAttempts < 0 || c.Settings.RealTestAttempts > MaxRealTestAttempts {
 		add("设置", "realTestAttempts", "真连接延迟的取样次数应在 1-%d 之间", MaxRealTestAttempts)
@@ -736,6 +870,23 @@ func Load(path string) (*Config, error) {
 	// 而"老配置里根本没写过这个键"反序列化后同样是 0。不区分的话，
 	// 用户显式设的 0 会在下次启动时被默认值 20 覆盖掉，那个开关就永远关不掉。
 	cfg.normalize(logMaxMiBKeyPresent(data))
+	// 【同一个理由的第二个字段】「全局节点端口」也要区分"从没设过"与"显式设成 0"
+	// （见 Settings.GlobalNodePortExplicit）：JSON 里没有这个键 = 从没设过，
+	// 那样首次设置全局节点时可以自动给它分配一个端口；有键（哪怕是 0）
+	// = 用户表达过意愿，一切以他的值为准。走的是上面同一套"按键在不在区分"。
+	//
+	// 【这里只能置真、绝不能置假 —— 而且还要带上"端口非 0"这个条件】
+	// 本字段落盘（见下一个字段），所以正常情况下它自己就是权威；
+	// 这个探测只兜一种历史情形：老配置被人手工写过 "globalNodePort": 0、
+	// 而 globalNodePortSet 还不存在（本功能刚上线时的文件）。那种文件里
+	// 键在、值却是 0，必须按"用户显式关掉"理解。
+	//
+	// 【为什么必须带上端口非 0】去掉 omitempty 之后，任何一次保存都会写下
+	// "globalNodePort": 0（哪怕用户从没碰过这个字段）。只看"键在不在"就会把
+	// **所有人**都判成"显式设置过"，自动分配再也发生不了 —— 这条判据就废了。
+	if p, ok := globalNodePortKeyPresent(data); ok && p != 0 {
+		cfg.Settings.GlobalNodePortExplicit = true
+	}
 	return cfg, nil
 }
 
@@ -759,6 +910,33 @@ func logMaxMiBKeyPresent(data []byte) bool {
 		return true
 	}
 	return probe.Settings != nil && probe.Settings.LogMaxMiB != nil
+}
+
+// globalNodePortKeyPresent 判断原始 JSON 里有没有 settings.globalNodePort 这个键。
+//
+// 与 logMaxMiBKeyPresent 完全同一套写法（连"解析失败一律当键存在"这条保守规则
+// 也一样），因为要回答的是同一个问题：用户到底表过态没有。
+//
+// 【为什么这次探的是 settings 里面那一层】globalNodePort 在 settings 对象**里**，
+// 只探顶层永远探不到 —— 那样所有配置都会被判成"没有这个键"，
+// 于是"用户显式设成 0"每次启动都退化回"从没设过"，下一次设置全局节点时
+// 那个被他关掉的端口会自己长回来。
+//
+// 返回的第二个值表示"键存不存在"，第一个值才是里面的数 —— 调用方要按
+// "键在 **且** 值非 0"判断，理由见 Load 里那段注释。
+func globalNodePortKeyPresent(data []byte) (int, bool) {
+	var probe struct {
+		Settings *struct {
+			GlobalNodePort *int `json:"globalNodePort"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return 0, true // 解析失败一律当键存在（保守）
+	}
+	if probe.Settings == nil || probe.Settings.GlobalNodePort == nil {
+		return 0, false
+	}
+	return *probe.Settings.GlobalNodePort, true
 }
 
 // Save 把配置原子写入 path（先写临时文件再改名，避免半截文件）。

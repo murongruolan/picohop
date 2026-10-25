@@ -309,19 +309,38 @@ func (a *API) GetNodes() []app.NodeView {
 //
 // 它只是"指定用哪个节点做全局代理"，本身不改系统设置 —— 改系统代理是
 // SetSystemProxyMode(true) 的事。分开是有意的：指定节点没有副作用，随时可改。
+//
+// 【顺带处理的唯一一件事：首次设置时自动分配「全局节点端口」】
+// 使用者要求"第一次把某个节点设为全局节点时就有个固定端口可用"，
+// 所以这里先问一次 App.EnsureGlobalNodePort（判据与理由见那里）：
+// 只有在"端口还是 0 且用户从没显式设过、而且这次确实换了节点"时才会分配，
+// 已手动填过、或用户显式关掉（0）时一律不动。
 func (a *API) SetGlobalNode(id string) error {
 	if a.app == nil {
 		return fmt.Errorf("应用尚未就绪")
+	}
+	// 先分配端口再保存设置：这样"分配"与"设置全局节点"是同一次落盘，
+	// 不会出现"分配好了但没存"的中间态。
+	port, allocated, err := a.app.EnsureGlobalNodePort(id)
+	if err != nil {
+		return err
 	}
 	s := a.app.Settings()
 	s.GlobalNodeID = id
 	if err := a.app.SetSettings(s); err != nil {
 		return err
 	}
+	if allocated {
+		a.app.Logf("首次设置全局节点：已自动分配「全局节点端口」%d（以后换全局节点这个端口不变；填 0 可关闭）", port)
+	}
 	if id == "" {
 		a.app.Logf("已取消全局节点")
 	} else {
 		a.app.Logf("已把「%s」设为全局节点", a.nodeName(id))
+		if allocated {
+			a.app.Notify("info", "已自动分配全局节点端口",
+				fmt.Sprintf("首次设置全局节点，已分配本地端口 %d：指定到它就能走全局节点，无需激活。可在「网络设置」里改或填 0 关闭。", port))
+		}
 	}
 	return nil
 }
@@ -330,6 +349,10 @@ func (a *API) SetGlobalNode(id string) error {
 //
 // 开：把 Windows 系统代理指到全局节点的本地端口；关：还原（有备份按备份还原）。
 // **必须先备份再改**：进程外状态一旦没还原，用户就整机断网（见 sysproxy_windows.go）。
+//
+// 【与「全局节点端口」的分工】这里用的是全局节点**自己**的端口（listenPort），
+// 所以必须先激活那个节点；而设置里的「全局节点端口」是另一个固定端口，
+// 不需要激活、也不受这个开关影响（见 GetGlobalNodePortStatus）。
 func (a *API) SetSystemProxyMode(on bool) error {
 	if a.app == nil {
 		return fmt.Errorf("应用尚未就绪")
@@ -393,6 +416,18 @@ func (a *API) nodeName(id string) string {
 	return id
 }
 
+// GetGlobalNodePortStatus 返回「全局节点端口」（网络设置里那个固定端口）的运行状态。
+//
+// 【界面为什么要问它】这个口的成败条件（端口 > 0、全局节点还在、端口没被别的
+// 程序占着、允许局域网时那个节点配齐了鉴权）全都只有后端知道。设置页把原因
+// 直接显示在输入框旁边，用户就不用"填完端口、发现不能用、再来问为什么"。
+func (a *API) GetGlobalNodePortStatus() app.GlobalNodePortStatus {
+	if a.app == nil {
+		return app.GlobalNodePortStatus{Error: "应用尚未就绪"}
+	}
+	return a.app.GlobalNodePortStatus()
+}
+
 // GetConnections 返回连接表（活动的在前，随后是最近关闭的）。
 func (a *API) GetConnections() []app.ConnRecord {
 	if a.app == nil {
@@ -409,12 +444,18 @@ func (a *API) CloseAllConnections() int {
 	return a.app.CloseAllConnections()
 }
 
-// GetIPInfo 查一次本机直连 IP 信息（底部栏「网站测试」右侧那块）。
+// GetIPInfo 返回本机 IP 信息的**渐进快照**（底部栏「网站测试」右侧那块）。
+//
+// 【为什么不是同步查一次】IP 取证要并行问三个站（每源 2.5 秒预算），
+// 同步等就等于让这次 RPC 卡两秒多、界面在那段时间里是空的。
+// 改成"立刻返回我此刻知道的最佳答案 + 需要时后台再取一轮"之后，
+// 界面任何一次拉取（挂载时、300 秒倒计时、刷新按钮）都能马上拿到值，
+// 中间态（第一个源已到）也会在随后几次拉取里被看到。详见 ipinfo_cache.go。
 func (a *API) GetIPInfo() app.IPInfo {
 	if a.app == nil {
 		return app.IPInfo{Err: "应用尚未就绪"}
 	}
-	return a.app.FetchIPInfo(context.Background())
+	return a.app.IPInfoState().Info
 }
 
 // TestSites 通过各节点的本地端口测站点可达性与延迟。
@@ -515,6 +556,19 @@ func (a *API) SaveSettings(s config.Settings) error {
 	if s.RealTestAttempts < 1 || s.RealTestAttempts > config.MaxRealTestAttempts {
 		return fmt.Errorf("真连接延迟的取样次数应在 1-%d 之间", config.MaxRealTestAttempts)
 	}
+	// 【全局节点端口在这里只挡"明显非法"的那一半】范围与冲突的**权威**判据在
+	// config.Validate（它是唯一知道全部节点端口与前置端口的地方）。
+	// 这里提前拦一刀是为了让"填了 70000"这类手滑立刻看到红字，而不是先存进
+	// 配置、再去别处看校验结果。0 是"关闭"，原样放行。
+	if s.GlobalNodePort < 0 || s.GlobalNodePort > 65535 {
+		return fmt.Errorf("全局节点端口 %d 非法：应为 1-65535，或填 0 关闭", s.GlobalNodePort)
+	}
+	// 【用户按下"保存"= 对这两个字段表过态了】把"显式设置过"这一位置真：
+	// 从此以后"端口是 0"要按"他就是要关闭"理解，程序不再自动分配端口
+	// （见 internal/app/globalport.go 的 EnsureGlobalNodePort）。
+	// 反过来说，从没打开过这个对话框的用户不会被这一位影响 ——
+	// 前端每次都把整份 Settings 发回来，所以这一位本身可能在往返中丢失。
+	s.GlobalNodePortExplicit = true
 	// 存之前归一化，让"空格键"这类写法在配置里就落成规范名字（Space）
 	s.ShortcutToggleWindow = normalizeAccel(s.ShortcutToggleWindow)
 	s.ShortcutToggleAll = normalizeAccel(s.ShortcutToggleAll)

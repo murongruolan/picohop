@@ -66,8 +66,10 @@ func (a *App) Connections() []ConnRecord {
 	a.connMu.Lock()
 	defer a.connMu.Unlock()
 
-	// 活动连接的字节数从"实时计数"里补：它们还在传输，
-	// 不到结束那一刻是不会回传最终值的（否则界面上一直显示 0，看不出在不在动）。
+	// 活动连接的字节数从"实时计数"里补：open 事件本身不带字节（那时还没有），
+	// 而 close 事件要等连接结束才发 —— 长连接（SSE / 下载 / 隧道）可能几十分钟
+	// 不结束，只靠 close 事件的话那一行的上下行会一直是 0。
+	// 这里读的是 relay/handler 边传边累加的同一份计数（见 proxy.ConnCounter）。
 	live := proxy.LiveConnStats()
 
 	out := make([]ConnRecord, 0, len(a.conns)+len(a.closedConns))

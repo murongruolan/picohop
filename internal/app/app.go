@@ -54,6 +54,18 @@ type App struct {
 	// 每个节点一个监听服务，key 是节点 ID。
 	servers map[string]*proxy.Server
 
+	// globalPort 是「全局节点端口」这一个**独立**监听器的状态：
+	// 它挂在全局节点上，但不属于上面那张 servers 表 —— 与节点自己的端口
+	// 互不影响（关键：StopAll / RestartAll 都按 servers 走，所以"停止全部节点"
+	// 或"改了前置整体重启"都不会顺手把这个口关掉或重置）。
+	// 状态的推演与动作全部集中在 reconcileGlobalNodePort（见 globalport.go）。
+	globalPort *globalPortState
+	// globalPortMu 把「全局节点端口」的状态迁移串起来（见 globalport.go 里
+	// reconcileGlobalNodePort 的注释：并发对齐会留下没人引用的孤儿监听器）。
+	// 它必须在 a.mu **之前**获取（锁序：globalPortMu → a.mu），
+	// 反过来的写法会与 reconcile 互相死锁。
+	globalPortMu sync.Mutex
+
 	// 最近一次启动失败的原因（按节点 ID）。
 	errs map[string]string
 
@@ -67,6 +79,17 @@ type App struct {
 	// 它随 NodeView 一起发给界面，让那两个字有得悬停（见 NodeView.SpeedError）。
 	// 与 exitIPs 一样不落盘：这是"这次运行里的最近一次"，不是配置。
 	speedErrs map[string]string
+
+	// ipInfoState 是「我的 IP 信息」的渐进快照（见 ipinfo_cache.go）。
+	//
+	// 【为什么在这里而不是让界面等接口】IP 取证要并行问三个站（每源 2.5 秒预算），
+	// 直连式地等会让界面空白两秒多。用原子量存"此刻知道的最佳答案"，
+	// 界面每一次拉取都立刻有值，后台取证完再覆盖。
+	// 用 atomic.Pointer 而不是加进 a.mu：这条路径会在 HTTP 处理里被读，
+	// 而取证 goroutine 每写一次快照都会走到它 —— 不去抢配置锁，避免无谓的耦合。
+	ipInfoState atomic.Pointer[IPInfoState]
+	// ipInfoFetching 保证同一时刻只有一轮本机 IP 取证在跑（见 startIPInfoRefresh）。
+	ipInfoFetching atomic.Bool
 
 	logger  *log.Logger
 	logFile *os.File
@@ -88,6 +111,11 @@ type App struct {
 
 	// 统计基线：服务内部的计数是"本次运行累计"，
 	// 用它的增量去累加"今日"统计，停掉再启动才不会重复计。
+	//
+	// 【key 是"采集键"而不是节点 ID】同一个节点可能同时有两条被采集的链路
+	// （它自己的端口、以及「全局节点端口」），两条各自的计数器要各自算增量，
+	// 混用同一个 key 会互相踩基线。节点的采集键就是它的 ID，
+	// 全局节点端口的采集键带一个后缀（见 stats.go 的 statsSourcesLocked）。
 	baseUp   map[string]int64
 	baseDown map[string]int64
 
@@ -222,6 +250,10 @@ func New(cfgPath string) (*App, error) {
 func (a *App) Close() {
 	a.closeOne.Do(func() { close(a.closing) })
 	a.StopAll()
+	// 「全局节点端口」挂在 servers 之外，StopAll 不会碰它，必须在这里显式收掉：
+	// 否则进程退出时那个监听口会一直挂到进程真的结束（GUI 版退出路径上还有
+	// 系统代理要还原，中间那段时间它是"没人管但还在监听"的）。
+	a.closeGlobalNodePort()
 	a.persistStats(true)
 	// 关句柄统一走 sink：轮转后 a.logFile 可能指向旧的那个文件，
 	// 真正"现在开着的"句柄只有 sink 知道。
@@ -398,6 +430,7 @@ func (a *App) SetFront(f config.Front) error {
 		return err
 	}
 	a.RestartAll()
+	a.syncGlobalNodePort()
 	a.emit(EventNodes, "")
 	return nil
 }
@@ -416,8 +449,37 @@ func (a *App) SetSettings(s config.Settings) error {
 		return err
 	}
 	a.RestartAll()
+	// 「全局节点端口」的端口号、以及"允许局域网"（监听地址）都可能刚被改过，
+	// 所以整体重启之后必须让它跟着走。注意它是独立于节点端口的，
+	// 上面那句 RestartAll 一点也没碰它，状态全靠这一步对齐。
+	a.syncGlobalNodePort()
 	a.emit(EventNodes, "")
 	return nil
+}
+
+// syncGlobalNodePort 是「全局节点端口」在**后台**做一次状态对齐（见 globalport.go）。
+//
+// 【为什么放到 goroutine 里】起一个监听器要建出口链路（重协议节点会在这里握手、
+// 拉内核实例），是几秒级的慢动作；而它的调用点全都在"用户刚点了什么"的路径上
+// （保存设置、激活/停止节点、删节点）。同步做就等于让界面等它 ——
+// 与节点自己的 startNode 是同一个取舍，那里也是放锁之后才做。
+//
+// 【为什么先看 closing】对齐是异步的，而它的调用点可能正好在退出流程里
+// （最后一刻保存设置、或界面在收尾时又触发了一次）。不看这一位的话，
+// 一个排在队列里的对齐会在 closeGlobalNodePort 之后把监听器**重新**建起来
+// —— 进程带着一个没人管的监听口退出（测试 TestGlobalNodePortClosedWithApp
+// 抓到的就是这个时序：Close 之后端口仍被占着）。
+//
+// 【为什么只调一处就够了】所有调用点都只是"条件可能变了"的信号，
+// 真正的判断集中在 reconcileGlobalNodePort 里（幂等，重复调用无副作用）。
+func (a *App) syncGlobalNodePort() {
+	select {
+	case <-a.closing:
+		// 已经在退出：不要再起任何东西。Close 里会把在跑的那个收掉。
+		return
+	default:
+	}
+	go a.reconcileGlobalNodePort()
 }
 
 // ------------------------------------------------------------------

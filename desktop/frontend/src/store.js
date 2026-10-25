@@ -14,6 +14,7 @@ import {
   MAX_COL_WIDTH,
   normalizeColumnOrder,
 } from './columns'
+import { fitColumnWidths } from './columnfit'
 
 const LS_COLUMNS = 'cp.visibleColumns'
 const LS_COL_ORDER = 'cp.columnOrder'
@@ -162,6 +163,14 @@ export const useStore = defineStore('cp', {
     visibleColumns: loadVisibleColumns(),
     columnOrder: loadColumnOrder(),
     columnWidths: loadColumnWidths(),
+    /**
+     * 自适应算出来的列宽（见 columnfit.js 与 NodeTable 的 columnFit）。
+     *
+     * 刻意**不落盘**：它是"这台机器这次窗口多宽"的产物，不是用户意图。
+     * 落盘会造成两种坏结果 —— 换台电脑打开还是用旧宽度（正是要修的"首次打开"问题），
+     * 或者把自动宽度混进 cp.columnWidths 里，于是下次启动被当成"用户自定义"而不再自适应。
+     */
+    autoColumnWidths: {},
 
     // 选择
     selectedIds: [],
@@ -174,7 +183,6 @@ export const useStore = defineStore('cp', {
 
     // 界面
     theme: localStorage.getItem(LS_THEME) || 'system',
-    logDrawer: false,
 
     // 圈选
     scanning: false,
@@ -334,7 +342,10 @@ export const useStore = defineStore('cp', {
         log: () => this.markLogDirty(),
         nodes: () => this.scheduleRefresh(),
         stats: () => this.scheduleRefresh(),
-        testDone: () => this.scheduleRefresh(true),
+        // testDone 的文本是 "<节点 id>\0<测试种类>"（见 internal/app/test.go 的
+        // updateTest）。**必须把那个 id 用起来**，否则多选测试时界面要等整批
+        // 测完才更新 —— 原因见 onTestDone。
+        testDone: (text) => this.onTestDone(text),
         // 订阅本身变了（增删/改名/更新完成后的元信息）：只重拉订阅表，不重画节点列表。
         subscriptions: () => this.refreshSubscriptions(),
       })
@@ -353,6 +364,55 @@ export const useStore = defineStore('cp', {
         this._pending = null
         this.refresh()
       }, 700)
+    },
+
+    /**
+     * 一个节点的某项测试刚出结果（后端逐条广播，见 internal/app/test.go 的 updateTest）。
+     *
+     * 【为什么必须在这里把这一行从 testingIds 里摘掉】
+     * 单元格显示"转圈"还是"数值"只由两件事决定：整批还在不在测（store.testing）、
+     * 这一行还在不在 testingIds 里（见 isRowTesting 与 NodeCell.vue）。而 testingIds
+     * 是在 actions.runTest 里把**整批**一次性写进去的，批次不结束它就一直不变 ——
+     * 于是先测完的那些行，哪怕后端早就把延迟/速度写回、store.nodes 里已经是新值，
+     * 界面上也仍然是一个转圈图标：使用者看到的就是"要等全部测完才更新结果"。
+     * 后端在这个事件里本来就说了是**哪个节点**测完了，这里把它用掉：摘掉这一行，
+     * 转圈立刻让位给数值。
+     *
+     * 【为什么不给单行再发一个"轻量事件"，而是继续整表刷新一次】
+     * 数值本来就在节点列表那一份数据里（refresh 取回的 NodeView 已含延迟、速度、
+     * 失败原因、出口 IP）。真正挡住它的从来不是"数据没拉到"，而是这一行的"测试中"
+     * 判定；再引入一条"只带一行"的数据来源，等于让同一份节点状态有两个来源，
+     * 反而更容易出现"表格里的值和别处显示的值不一致"。所以这里只修"这一行什么时候
+     * 不再算测试中"，数据仍旧走既有的一条路。
+     *
+     * 【为什么这一次刷新不能进去抖】
+     * 去抖（700ms）是给每秒一次的 stats 事件准备的重活合并，用它会让"测完一个更新
+     * 一个"退化成一秒一批 —— 那正是要修的现象。逐条结果走立刻刷新，可见延迟因此
+     * 只等于一次拉取的往返，与整批还要跑多久无关。
+     *
+     * 【批次结束时不必再清 testingIds】摘掉的是"已经出结果的行"，剩下没摘的（例如
+     * 被"停止"打断、根本没跑的行）不会一直转圈：isRowTesting 还要求 store.testing
+     * 为真，而批次一结束 refresh 就会把它置回 false。
+     */
+    onTestDone(text) {
+      const id = String(text ?? '').split('\u0000')[0]
+      if (id && this.testingIds.includes(id)) {
+        this.testingIds = this.testingIds.filter((x) => x !== id)
+      }
+      this.scheduleRefresh(true)
+    },
+
+    /**
+     * 某一行此刻是不是"正在被测试"（决定单元格显示转圈还是数值）。
+     *
+     * 【为什么抽成一个方法】这个判据以前写在 NodeCell.vue 里，于是"什么时候显示
+     * 转圈"只存在于模板中，测试没法直接验它，只能复制一份表达式 —— 而复制出来的
+     * 那份一旦与模板走偏，测试就是假绿。现在模板与测试用的是同一处。
+     *
+     * 测试种类也要对得上：测速中的行不该在「延迟」列转圈。
+     */
+    isRowTesting(id, kind) {
+      return this.testing && this.testKind === kind && this.testingIds.includes(id)
     },
 
     async refresh() {
@@ -382,13 +442,15 @@ export const useStore = defineStore('cp', {
 
     async markLogDirty() {
       this._logDirty = true
-      if (this.logDrawer) await this.refreshLogs()
+      // 【这里为什么不再顺手拉一次】以前是"日志抽屉开着就立刻拉"，那个抽屉已经删掉；
+      // 现在唯一的日志视图是底部面板的日志页签，它自己在可见时按节拍拉（见 BottomPanel）。
+      // 留一个"看得见才拉"的条件在这里，只会多一处不知道该跟谁对齐的分支。
     },
 
     async refreshLogs() {
       // 【世代号：清空之后，清空之前发出的那次拉取必须作废】
       //
-      // 竞态是真实存在的：LogDrawer 每 2s 拉一次，用户点的"清空"完全可能正好
+      // 竞态是真实存在的：底部面板的日志页签每 2s 拉一次，用户点的"清空"完全可能正好
       // 落在那次请求的路上。响应回来时带着的是**清之前**的旧行，如果照写不误，
       // 界面就会在"清空"之后又被旧行填满 —— 表现为"点了清空，一秒后日志自己回来了"。
       // 只靠"clearLogs 先 await 后端"挡不住这一条：那解决的是"之后发的请求"，
@@ -408,7 +470,7 @@ export const useStore = defineStore('cp', {
      *
      * 【为什么必须先 await 后端、再清前端数组】
      * 后端那份日志是"环 + 序号"的形态：只清前端数组的话，环里的旧行还在，
-     * 下一次 GetLogs（LogDrawer 每 2s 一次）会把它们**原样送回来** ——
+     * 下一次 GetLogs（底部面板日志页签每 2s 一次）会把它们**原样送回来** ——
      * 用户看到的就是"点了清空，两秒后旧日志全回来了"。
      * 先等后端清完再清前端，两个方向都不会被旧数据回填：
      *   - 清空之前已经发出去、还在路上的那次 GetLogs：由 _logGen 作废（见 refreshLogs）；
@@ -501,16 +563,46 @@ export const useStore = defineStore('cp', {
     // -----------------------------------------------------------------
     // 列宽
     // -----------------------------------------------------------------
-    /** 记录用户拖出来的列宽（已钳制到 [MIN_COL_WIDTH, MAX_COL_WIDTH]）。 */
+    /**
+     * 记录用户拖出来的列宽（已钳制到 [MIN_COL_WIDTH, MAX_COL_WIDTH]）。
+     *
+     * 【为什么要清掉 autoColumnWidths】用户一旦亲手动过列宽，自适应就必须让位：
+     * 留着一份自动宽度在旁边，会在"换列显示 / 缩放窗口"时被重新算出来用上，
+     * 于是用户刚拖好的宽度又被悄悄改掉 —— 那是比"首次打开不好看"严重得多的问题。
+     */
     setColumnWidth(key, width) {
       if (!ALL_COLUMNS.some((c) => c.key === key)) return
       const w = Math.min(MAX_COL_WIDTH, Math.max(MIN_COL_WIDTH, Math.round(width)))
       this.columnWidths = { ...this.columnWidths, [key]: w }
+      this.autoColumnWidths = {}
       localStorage.setItem(LS_COL_WIDTHS, JSON.stringify(this.columnWidths))
     },
 
+    /** 记下这一次算出来的自适应列宽（不落盘，见 autoColumnWidths 的注释）。 */
+    setAutoColumnWidths(widths) {
+      this.autoColumnWidths = widths && typeof widths === 'object' ? widths : {}
+    },
+
+    /**
+     * 把"当前可见列"按可用宽度重新分配一遍（首次打开 / 换列显示 / 缩放窗口都走这里）。
+     *
+     * @returns {object|null} 算出来的宽度（null = 这次算不了，调用方保持现状）
+     */
+    fitAutoColumnWidths(available, cols) {
+      const widths = fitColumnWidths({
+        available,
+        cols,
+        storedWidths: this.columnWidths,
+        minColWidth: MIN_COL_WIDTH,
+      })
+      if (widths) this.setAutoColumnWidths(widths)
+      return widths
+    },
+
+    /** 「重置列宽」：连同自动宽度一起清掉，于是下一帧又回到"按可用宽度自适应"。 */
     resetColumnWidths() {
       this.columnWidths = {}
+      this.autoColumnWidths = {}
       localStorage.removeItem(LS_COL_WIDTHS)
     },
 

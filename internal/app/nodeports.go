@@ -60,5 +60,8 @@ func (a *App) UnassignNodePorts(ids []string) (int, error) {
 	}
 	a.Logf("已把 %d 个节点的本地端口置于未分配：%s", count, strings.Join(names, "、"))
 	a.emit(EventNodes, "")
+	// 端口被拿掉也可能影响「全局节点端口」：如果被拿掉的是全局节点自己、
+	// 或它与全局端口撞过，现实都必须重新对齐一次（判据在状态机里）。
+	a.syncGlobalNodePort()
 	return count, a.Save()
 }

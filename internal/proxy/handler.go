@@ -556,6 +556,14 @@ func writeBackToClient(c net.Conn, p []byte) error {
 // 刻意取舍：本路径**每条客户端连接只处理一个请求**，转发时对上游声明 Connection: close。
 // 原因是浏览器绝大多数流量都是 HTTPS→CONNECT（已走全双工隧道），
 // 明文 HTTP 代理场景对 keep-alive 的收益很小，却会显著增加状态机复杂度与出错面。
+//
+// 【为什么要和 CONNECT 那条路一样登记连接】这条路径以前从头到尾**没有调过 trackConn**：
+// 于是任何明文 HTTP 请求（包括 `text/event-stream` 的 SSE over http、chunked 长响应、
+// 大文件 GET）在底部「连接」面板里**完全不存在** —— 不是"数字不动"，而是连一行都没有，
+// 而同一时刻走 CONNECT 的流量却看得到。使用者遇到的正是这种"两条路表现不一致"。
+// 现在登记点与 CONNECT 完全对齐：解析出目标之后就 trackConn，函数返回时 finish。
+// 字节数本来就在下面按块累加（h.Stats.Up/Down），登记进活动表之后界面读的是
+// ConnCounter 的实时值，因此传输过程中就能看到它在涨。
 func (h *Handler) httpForward(client net.Conn, br *bufio.Reader, head *httpHead) {
 	host, port, path, err := parseAbsoluteTarget(head.target, 80)
 	if err != nil {
@@ -563,6 +571,8 @@ func (h *Handler) httpForward(client net.Conn, br *bufio.Reader, head *httpHead)
 		h.fail("HTTP 目标解析失败: %v", err)
 		return
 	}
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+
 	if head.Has("transfer-encoding") {
 		writeHTTPStatus(client, 501, "Not Implemented")
 		h.fail("暂不支持 chunked 请求体")
@@ -604,7 +614,17 @@ func (h *Handler) httpForward(client net.Conn, br *bufio.Reader, head *httpHead)
 		"cache-control", "pragma", "content-type", "content-length", "cookie", "referer",
 		"origin", "connection"}
 
-	target := net.JoinHostPort(host, strconv.Itoa(port))
+	// 登记点选在"协议层已经放行、马上要拨上游"这一刻，与 CONNECT 那条路对齐
+	// （那边也是在链路建好之后才 trackConn）。放在更早的位置会让 400/413/501
+	// 这类**根本不会建立目标连接**的协议层拒绝也留下一条马上变 closed 的记录。
+	//
+	// 【为什么必须是 defer】这条路径的出口分支很多（上游建链失败、写请求头失败、
+	// 读应答失败、写回失败、正常 EOF）。漏掉任何一条，activeConns 里就会永远挂着
+	// 一条幽灵记录：界面上那行永远 active、字节永远不动、「关闭全部」也清不掉
+	// （close 事件只在 finish 里发）。defer 是唯一"所有路径都覆盖"的写法。
+	counter, finish := h.trackConn("http", target, client, client)
+	defer func() { finish(counter.Up(), counter.Down(), nil) }()
+
 	ctx, cancel := context.WithTimeout(context.Background(), h.Upstream.DialTimeout())
 	defer cancel()
 	remote, err := h.Upstream.Dial(ctx, h.Front, target)
@@ -626,9 +646,12 @@ func (h *Handler) httpForward(client net.Conn, br *bufio.Reader, head *httpHead)
 			h.fail("转发请求体失败: %v", err)
 			return
 		}
-	}
-	if h.Stats != nil {
-		h.Stats.Up.Add(int64(len(body)))
+		// 请求体只在这里记一次，而且与 Relay 一样"写出去就记"：
+		// 写失败时未计入的那部分才是真的没发出去。
+		counter.AddUp(int64(len(body)))
+		if h.Stats != nil {
+			h.Stats.Up.Add(int64(len(body)))
+		}
 	}
 
 	// 把上游应答原样回给客户端（前端写超时的理由见 writeBackToClient）。
@@ -651,6 +674,10 @@ func (h *Handler) httpForward(client net.Conn, br *bufio.Reader, head *httpHead)
 	for {
 		n, rerr := rbr.Read(buf)
 		if n > 0 {
+			// 与 Relay 的下行同一口径、同一位置：读出来就记（不等写成功）。
+			// 这条路径是 SSE over http 的主路径，chunked 分块会一块一块地
+			// 推进这两个计数器，于是「连接」面板与今日流量在传输期间就在涨。
+			counter.AddDown(int64(n))
 			if h.Stats != nil {
 				h.Stats.Down.Add(int64(n))
 			}

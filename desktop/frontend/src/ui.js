@@ -63,8 +63,6 @@ export const useUi = defineStore('cp-ui', {
      * User-Agent、更新间隔），还要先预览一次"会导入什么"。
      */
     subDialog: false,
-    /** 日志抽屉 */
-    logDrawer: false,
     /** 右键菜单：node 与 group 二选一（节点菜单 / 订阅组头菜单）。 */
     contextMenu: { open: false, x: 0, y: 0, node: null, group: null },
     /** 正在进行的耗时操作（用于按钮 loading） */
