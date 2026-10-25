@@ -62,6 +62,45 @@ const DefaultRealTestAttempts = 2
 // MaxRealTestAttempts 是取样次数上限。再多只是拖长测试时间，最小值也不会更小。
 const MaxRealTestAttempts = 5
 
+// DefaultSpeedTestURL 是「速度」测试的默认下载地址。
+//
+// 【为什么换掉原来那条】原先默认的是 speed.cloudflare.com/__down?bytes=…，
+// 它在**本机直连**时就返回 403（size_download=1），节点侧同样 403 —— 也就是
+// "服务器收到了请求但拒绝服务"，与节点好坏毫无关系。可用户看到的是"速度：失败"，
+// 而同一节点的真连接延迟明明是通的 —— 于是"链路很好"被读成"节点坏了"。
+//
+// 【本机直连实测（2026-10，直连、不经任何代理）】
+//
+//	curl -sS -D - -o NUL --max-time 4 https://cachefly.cachefly.net/100mb.test
+//	HTTP/1.1 200 OK
+//	content-type: application/octet-stream
+//	content-length: 104857600
+//	accept-ranges: bytes
+//
+// 选它的理由（按重要性排）：
+//  1. **不带任何查询参数**。带参数的端点（Cloudflare 那条要 bytes=）只要参数
+//     或路径规则一变就是 4xx，而 4xx 又极易被误读成"节点不通"；无参数就没有
+//     这个余地 —— 缺陷的根因正是这种"参数化端点"，不该换个参数再赌一次。
+//  2. 固定 100 MiB 大文件 + accept-ranges: bytes：任何采样窗口都读得满，不会
+//     出现"文件太小、几秒就读完、速度被文件大小而不是链路限制"。
+//  3. 是 CDN 端点而不是某一台源站：全球都有就近节点，跨境节点量到的是链路速度，
+//     而不是"某个远端机房的上传带宽"。
+//  4. HTTPS：测速数字不该被中间的透明缓存/劫持改写（明文 HTTP 在部分网络里会被
+//     缓存甚至改写，量出来的是缓存而不是链路）。
+//
+// 【直连能通 ≠ 走节点一定通】出口所在国家/机房仍可能被该 CDN 拒绝（403/451）、
+// 或者该 CDN 在那边根本没有节点。所以这只是一个**默认值**，不是保证：
+// internal/app 里另有"配置的地址被 4xx 拒绝时改用这个默认地址再试一次"的兜底，
+// 而失败本身**不会**把节点判成无效（见 internal/app/test.go 的测速分支）。
+const DefaultSpeedTestURL = "https://cachefly.cachefly.net/100mb.test"
+
+// DefaultSpeedTestSeconds 是单节点测速的默认采样时长（秒）。
+//
+// 【为什么是 8】采样窗口内的平均速度几秒就收敛了，再长只是拖时间：每一秒都是
+// 实打实的流量（默认地址是 100 MiB 的大文件），而结论不会更准。它与设置界面里
+// 显示的那个默认值是同一个数，改这里就够。
+const DefaultSpeedTestSeconds = 8
+
 // DefaultLogMaxMiB 是日志文件总占用上限的默认值（MiB），0 表示不清理。
 //
 // 【为什么是 20】它与 internal/app 的单文件上限 4 MiB 是配套的：
@@ -242,8 +281,8 @@ func Default() *Config {
 			TestConcurrency:        8,
 			RealTestURL:            DefaultRealTestURL,
 			RealTestAttempts:       DefaultRealTestAttempts,
-			SpeedTestURL:           "https://speed.cloudflare.com/__down?bytes=104857600",
-			SpeedTestSeconds:       8,
+			SpeedTestURL:           DefaultSpeedTestURL,
+			SpeedTestSeconds:       DefaultSpeedTestSeconds,
 			Theme:                  "system",
 			NotificationDurationMs: 4000,
 			LogLines:               500,
@@ -952,7 +991,10 @@ func (c *Config) normalize(logMaxMiBPresent ...bool) {
 	if s.SpeedTestURL == "" {
 		s.SpeedTestURL = d.Settings.SpeedTestURL
 	}
-	if s.SpeedTestSeconds == 0 {
+	// 0（没设过）与负数（非法值）都拉回默认值：负数原样传下去，下游
+	// tester.Speed 会把它当成"没设过"再补默认值，看着一样，但界面设置里
+	// 会显示一个负数秒数，用户无从判断到底生效的是几秒。
+	if s.SpeedTestSeconds <= 0 {
 		s.SpeedTestSeconds = d.Settings.SpeedTestSeconds
 	}
 	if s.Theme == "" {

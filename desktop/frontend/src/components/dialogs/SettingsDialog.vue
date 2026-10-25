@@ -409,7 +409,7 @@ const meta = computed(() => store.meta || {})
             <el-tooltip content="取多次里的最小值：第 2 次起复用连接，量到的是隧道建好之后的往返；设为 1 只测冷连接" placement="top" :show-after="400"><span class="cp-tip-icon">?</span></el-tooltip>
           </el-form-item>
           <el-form-item label="测速地址">
-            <el-input v-model="form.speedTestUrl" placeholder="https://speed.cloudflare.com/__down?bytes=104857600" />
+            <el-input v-model="form.speedTestUrl" placeholder="https://cachefly.cachefly.net/100mb.test" />
           </el-form-item>
           <el-form-item label="测速时长">
             <el-input v-model="form.speedTestSeconds" type="number" style="width: 120px">

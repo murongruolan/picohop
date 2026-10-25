@@ -60,6 +60,14 @@ type App struct {
 	// 各节点最近一次探测到的出口 IP（按节点 ID，不落盘）。
 	exitIPs map[string]string
 
+	// 各节点最近一次**测速失败的原因**（按节点 ID，不落盘）。
+	//
+	// 【为什么要留它】失败时界面上只有"失败"两个字，而真正的原因（HTTP 403 /
+	// 超时 / 域名解析失败）只写进了日志文件 —— 用户没有任何可行动的信息，只能来问。
+	// 它随 NodeView 一起发给界面，让那两个字有得悬停（见 NodeView.SpeedError）。
+	// 与 exitIPs 一样不落盘：这是"这次运行里的最近一次"，不是配置。
+	speedErrs map[string]string
+
 	logger  *log.Logger
 	logFile *os.File
 	logs    *ringBuffer

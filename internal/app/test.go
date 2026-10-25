@@ -172,10 +172,7 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 	// m 里的 ok 由调用方显式给出"本次到底有没有测出数值"：失败路径统一传零值
 	// （m.ok == false），updateTest 据此**保留上次的有效数值**而不是写 0（审查 #19）。
 	write := func(unreachable bool, m measured) {
-		if ctx.Err() != nil {
-			return
-		}
-		a.updateTest(n.ID, kind, unreachable, m)
+		a.writeTestResult(ctx, n.ID, kind, unreachable, m)
 	}
 
 	switch kind {
@@ -247,18 +244,11 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 		write(false, measured{ok: true, ms: d.Milliseconds()})
 
 	case TestSpeed:
-		url := s.SpeedTestURL
-		secs := s.SpeedTestSeconds
-		mbps, total, err := tester.Speed(ctx, dial, url, secs, 15*time.Second)
-		if err != nil {
-			a.Logf("「%s」速度测试失败：%v", n.Name, err)
-			// 同上：链路通了就算"节点有效"，测速失败与节点是否可用无关，
-			// 也因此不该把上一次测出来的速度写成 0。
-			write(false, measured{})
-			return
-		}
-		a.Logf("「%s」速度 %.2f MB/s（%s 用时约 %d 秒）", n.Name, mbps, FormatBytes(total), secs)
-		write(false, measured{ok: true, speed: mbps})
+		// 测速这一项拆成独立方法：它多了一段"配置的地址被 4xx 拒绝时改用默认
+		// 地址再试一次"的兜底，而兜底的分支只有用假服务器才测得动
+		// （runOneTest 在 switch 之前就已经建了一条真实链路，喂不进假服务器）。
+		// 见 speedTestRun / speedTestWith。
+		a.speedTestRun(ctx, n, dial, s, config.DefaultSpeedTestURL)
 
 	case TestExit:
 		res := tester.FetchIP(ctx, dial, "https://api.ipify.org?format=json", n.Name)
@@ -271,6 +261,127 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 		a.Logf("「%s」出口 IP = %s（%d ms）", n.Name, res.IP, res.Latency.Milliseconds())
 		write(false, measured{ok: true, exitIP: res.IP})
 	}
+}
+
+// writeTestResult 是 runOneTest 里那个 write 闭包的等价物，供拆出去的动作复用。
+//
+// 【取消后一律不写】理由见 runOneTest 开头那段注释（审查 #14）：用户点"停止"之后
+// 链路上的一切都会立刻失败，但那不是节点的结论 —— 写回去会把节点标成"连不上"
+// （随后被「移除测试无效项」删掉），还会把已经测出来的数值覆盖掉。
+func (a *App) writeTestResult(ctx context.Context, id, kind string, unreachable bool, m measured) {
+	if ctx.Err() != nil {
+		return
+	}
+	a.updateTest(id, kind, unreachable, m)
+}
+
+// speedTestSetup 返回测速在"采样窗口开始之前"允许花掉的时间（建链、前置与节点
+// 协议握手、TLS、等响应头/首字节）。采样窗口本身另算，总预算是二者之和。
+//
+// 【为什么与 SpeedTestSeconds 联动】测速的总预算 = 建链预算 + 采样窗口
+// （tester.Speed 里 ctx 与 HTTP 客户端超时都是按这个和算的）。窗口由用户设，
+// 建链预算若写死，把窗口调大就只是把总时间拉长，并没有给慢链路更多机会；
+// 反过来"愿意花 30 秒测吞吐、却只肯等 15 秒让链路起来"也说不通。
+//
+// 规则取 max(15s, 采样秒数)：
+//   - 15 秒是下限。测速要走前置 + 节点协议握手（REALITY 之类还要 uTLS）再打到
+//     测速端点，冷链路几秒是常态；沿用 TCP 那个 5 秒设置会把能用的节点判成失败
+//     （与真连接那条路同样的理由，见上面 TestReal 分支）。
+//   - 采样窗口比 15 秒更长时，就给同样长的建链时间：两个量级相当，总预算随用户
+//     设置自然放大，而不是"窗口越大、留给建链的相对越少"。
+func speedTestSetup(secs int) time.Duration {
+	d := 15 * time.Second
+	if w := time.Duration(secs) * time.Second; w > d {
+		d = w
+	}
+	return d
+}
+
+// shouldFallbackSpeedTest 判断"配置的测速地址失败之后，要不要用兜底地址再试一次"。
+//
+// 【为什么只有 4xx 才兜底】4xx 的含义很确定：请求**已经到达对端**、对端明确拒绝了
+// 它 —— 网络是通的，问题出在"这个地址本身"，换一个地址重试是有意义的一次尝试
+// （用户遇到的那次 403 正是这个情形）。其余失败一律不兜底，因为归属无法判断：
+//
+//	超时 / 连不上 / DNS 失败 —— 可能是节点、可能是本机网络、也可能是对端；
+//	5xx                    —— 对端自己出错，换个地址只是碰运气。
+//
+// 在这些情况下再花一整个采样窗口去打第二条地址，会把一次 20 多秒的测试变成
+// 40 多秒，却并没有让结论更可信 —— 用户不如直接看到真正的原因（这也正是本缺陷的
+// 另一半诉求：失败原因要看得见）。
+//
+// 【为什么只做一次】"4xx"这个判据本身就足够确定：两条地址都 4xx 就是"两个地址都
+// 不可用"，反复换地址只是拖时间，不会有新信息。地址本来就是兜底地址时也不兜底
+// （那等于用同一个地址再打一次）。
+func shouldFallbackSpeedTest(err error, cfgURL, fallbackURL string) bool {
+	if err == nil {
+		return false
+	}
+	if strings.TrimSpace(fallbackURL) == "" {
+		return false
+	}
+	if strings.TrimSpace(cfgURL) == strings.TrimSpace(fallbackURL) {
+		return false
+	}
+	return tester.IsClientStatusError(err)
+}
+
+// speedTestRun 解析测速参数（时长、地址、建链预算）后交给 speedTestWith。
+//
+// 【为什么把测速从 runOneTest 里拆出来】runOneTest 在进入 switch 之前就已经建了
+// 一条真实链路（openTestChain），而建链要真起协议栈、真连服务器 —— 单测没法给它
+// 喂一个"会返回 403 的假服务器"。把拨号能力作为参数传进来之后，测试只要传 nil
+// （tester.targetDial 对 nil 的处理就是直连），就能用一个本机假服务器跑完整条路径：
+// 真的走兜底、真的写回节点、真的记下失败原因。
+//
+// fallbackURL 是"配置的地址不可用时改用的地址"，由调用方传 config.DefaultSpeedTestURL
+// —— 做成参数而不是内部常量，是为了让测试把它指向第二个假服务器来数请求次数。
+func (a *App) speedTestRun(ctx context.Context, n config.Node, dial tester.DialFunc, s config.Settings, fallbackURL string) {
+	secs := s.SpeedTestSeconds
+	if secs <= 0 {
+		secs = config.DefaultSpeedTestSeconds
+	}
+	// 空地址按默认（兜底）地址处理，与真连接那条路同一规则：配置被手工改坏、
+	// 或从很旧的版本升级上来时，不能把"地址为空"变成一次必然失败的测试。
+	url := strings.TrimSpace(s.SpeedTestURL)
+	if url == "" {
+		url = fallbackURL
+	}
+	a.speedTestWith(ctx, n, dial, url, fallbackURL, secs, speedTestSetup(secs))
+}
+
+// speedTestWith 采样下载一次（必要时兜底一次），并把结论写回节点。
+func (a *App) speedTestWith(ctx context.Context, n config.Node, dial tester.DialFunc, url, fallbackURL string, secs int, setup time.Duration) {
+	mbps, total, err := tester.Speed(ctx, dial, url, secs, setup)
+	if shouldFallbackSpeedTest(err, url, fallbackURL) {
+		a.Logf("「%s」配置的测速地址 %s 不可用（%v），已改用默认地址 %s 重试一次",
+			n.Name, url, err, fallbackURL)
+		// 兜底只做一次：失败就到此为止（见 shouldFallbackSpeedTest 的注释）。
+		cfgErr := err
+		mbps, total, err = tester.Speed(ctx, dial, fallbackURL, secs, setup)
+		if err != nil {
+			// 两条地址都失败时把两条原因都带上：只报后一条的话，用户换回默认
+			// 地址之后仍然不知道原来那条错在哪 —— 而"原来那条为什么不可用"
+			// 恰恰是他要判断"该不该改设置"的依据。
+			err = fmt.Errorf("配置的地址失败（%v）；默认地址也失败（%w）", cfgErr, err)
+		}
+	}
+	if err != nil {
+		a.Logf("「%s」速度测试失败：%v", n.Name, err)
+		// 【失败 ≠ 节点无效】与真连接那条路同一判据：链路已经建起来了，测速失败
+		// 只说明**这个测速地址**这次没给数据 —— 403/451（对端拒绝）、超时、对端
+		// 限速都可能，而这些都是"目标站或网络"的结论，推不出"节点连不上"。
+		// 所以这里记 unreachable=false（与上面真连接失败时写的一样）。
+		//
+		// 【也不碰上次测出来的速度】失败路径统一传 m.ok == false，updateTest 据此
+		// 保留旧的 SpeedMBps、只把 SpeedFailed 立起来（审查 #19）—— 数据没了，
+		// 用户只能重测，而重测又要再走一次链路。失败原因经 m.errText 交给界面，
+		// 让"失败"两个字有得悬停。
+		a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{errText: err.Error()})
+		return
+	}
+	a.Logf("「%s」速度 %.2f MB/s（%s 用时约 %d 秒）", n.Name, mbps, FormatBytes(total), secs)
+	a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{ok: true, speed: mbps})
 }
 
 // chain 是一条用于测试的临时链路。
@@ -330,6 +441,10 @@ type measured struct {
 	ms     int64   // 延迟（TCP / 真连接）
 	speed  float64 // 速度
 	exitIP string  // 出口 IP
+	// errText 是本次失败的原因（成功时为空），只用于"让界面上的失败两个字有得
+	// 悬停"：它进 NodeView.SpeedError，不落盘。刻意不把它塞进数值里 —— 数值
+	// 只在 ok 为真时有效，两者是不同的东西。
+	errText string
 }
 
 // updateTest 把测试结果写回节点并广播。
@@ -348,6 +463,10 @@ type measured struct {
 // （TestFailed / TestedAt / TestedAddr）与该族的失败标记
 // （LatencyFailed / SpeedFailed）。界面据此分三态：没测过 / 有效 / 上次成功值
 // （已过期），见 config.Node 那四个字段的注释。
+//
+// 【失败原因也要留下】测速失败时 m.errText 会存进 a.speedErrs，随 NodeView.SpeedError
+// 送到界面上那两个字上做悬停 —— 只有"失败"两个字，用户没有可行动的信息（HTTP 403
+// 与超时要他做的事完全不同）。成功时清掉，免得用户照着一条过期原因去改设置。
 //
 // 失败结论与时间戳仍然按"谁最后测谁覆盖"更新：一次成功的测试必须把上一次的
 // 失败结论清掉，否则一个已经恢复的节点会一直被当成无效项。
@@ -388,8 +507,19 @@ func (a *App) updateTest(id, kind string, unreachable bool, m measured) {
 				node.SpeedMBps = m.speed
 				node.SpeedAt = now
 				node.SpeedFailed = false
+				// 成功了就没有"失败原因"可悬停：清掉，否则界面会把上一次的原因
+				// 挂在这一次的成功值上，用户会照着一条过期的原因去改设置。
+				delete(a.speedErrs, id)
 			} else {
 				node.SpeedFailed = true
+				// 失败原因交给界面（见 NodeView.SpeedError）：只有"失败"两个字，
+				// 用户没有任何可行动的信息。空原因不写，让界面退回通用提示。
+				if m.errText != "" {
+					if a.speedErrs == nil {
+						a.speedErrs = map[string]string{}
+					}
+					a.speedErrs[id] = m.errText
+				}
 			}
 		case TestExit:
 			// 【出口 IP 刻意不做"上次成功值"】它是"当前的实际出口"，探测失败时

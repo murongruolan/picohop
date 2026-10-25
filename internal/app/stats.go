@@ -60,6 +60,13 @@ type NodeView struct {
 	LatencyFailed bool      `json:"latencyFailed"`
 	SpeedAt       time.Time `json:"speedAt"`
 	SpeedFailed   bool      `json:"speedFailed"`
+	// SpeedError 是最近一次测速**失败的原因**（HTTP 403 / 超时 / 域名解析失败…），
+	// 成功时为空。
+	//
+	// 【为什么要带出来】界面上失败只有"失败"两个字，原因只写在日志里 —— 而
+	// "403（目标站拒绝了这个测速地址，节点其实是通的）"与"超时"要用户做的事
+	// 完全不同。它由后端在写回测试结论时一并记下，不落盘（见 App.speedErrs）。
+	SpeedError string `json:"speedError"`
 	// ExitIP 是最近一次"出口 IP"测试的结果（不落盘）。
 	ExitIP string `json:"exitIp"`
 
@@ -161,12 +168,17 @@ func (a *App) Nodes() []NodeView {
 	for k, v := range a.exitIPs {
 		exits[k] = v
 	}
+	speedErrs := make(map[string]string, len(a.speedErrs))
+	for k, v := range a.speedErrs {
+		speedErrs[k] = v
+	}
 	a.mu.RUnlock()
 
 	out := make([]NodeView, 0, len(nodes))
 	for _, n := range nodes {
 		v := a.buildView(n, servers[n.ID], errs[n.ID])
 		v.ExitIP = exits[n.ID]
+		v.SpeedError = speedErrs[n.ID]
 		// 订阅归属相关字段在这里补：分组名要查订阅表，而 buildView 不该自己去取锁。
 		if n.SubID != "" {
 			v.SubID = n.SubID

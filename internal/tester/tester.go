@@ -11,20 +11,130 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 // DialFunc 是测试需要的最小拨号能力（与 proxy.Front / proxy.Upstream 兼容）。
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// ------------------------------------------------------------------
+// 失败原因的"可区分"
+// ------------------------------------------------------------------
+
+// StatusError 表示"测试地址用 HTTP 状态码拒绝了这次请求"。
+//
+// 【为什么要一个专门的类型，而不是 fmt.Errorf("HTTP %d")】调用方必须能分辨
+// 这两种完全不同的失败：
+//
+//	4xx —— 请求**已经到达对端**、对端明确拒绝了它。网络是通的，问题出在
+//	        "这个地址本身"，所以换一个地址重试是有意义的；
+//	其它 —— 超时 / 连不上 / DNS / 5xx：可能是节点、可能是网络、也可能是对端，
+//	        换地址只是碰运气。
+//
+// 判据写进类型（而不是在错误字符串里找 "403"），调用方用 errors.As 取，
+// 既可靠又不怕文案改动。见 internal/app/test.go 的测速兜底。
+type StatusError struct {
+	Code   int    // HTTP 状态码
+	Status string // 完整状态行，例如 "403 Forbidden"
+	URL    string // 出问题的测试地址
+}
+
+func (e *StatusError) Error() string {
+	status := strings.TrimSpace(e.Status)
+	if status == "" {
+		status = strconv.Itoa(e.Code)
+	}
+	if e.URL != "" {
+		return fmt.Sprintf("测试地址 %s 返回 HTTP %s", e.URL, status)
+	}
+	return fmt.Sprintf("测试地址返回 HTTP %s", status)
+}
+
+// ClientError 为真表示 4xx：请求到达了对端并被它拒绝 —— "这个地址不可用"。
+func (e *StatusError) ClientError() bool { return e.Code >= 400 && e.Code < 500 }
+
+// IsClientStatusError 判断错误是不是"测试地址用 4xx 明确拒绝了这次请求"。
+func IsClientStatusError(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.ClientError()
+}
+
+// statusErrorOf 在状态码 >= 400 时返回 StatusError（判据与改动前一致），
+// 否则返回 nil 表示这次响应可以用。
+func statusErrorOf(resp *http.Response, rawURL string) error {
+	if resp.StatusCode < 400 {
+		return nil
+	}
+	return &StatusError{Code: resp.StatusCode, Status: resp.Status, URL: rawURL}
+}
+
+// netFailReason 把网络层失败翻译成一句能区分的短说明。
+//
+// 【为什么非分不可】界面上这一格只有一个悬停提示。直接摊 Go 的原始错误串
+// （`Get "https://…": dial tcp: lookup x: no such host`）用户得自己从里面找重点，
+// 而这三类的处置动作完全不同：超时 → 换节点或加大超时；域名解析失败 → 查 DNS；
+// 连接被拒绝 → 目标端口/地址写错了。分开之后一眼就能判断该改什么。
+//
+// 判据全部走类型/接口（net.Error、*net.DNSError、syscall.Errno），不去匹配
+// 错误字符串 —— 文案会随 Go 版本与系统语言变，字符串匹配迟早失效。
+func netFailReason(err error) string {
+	if err == nil {
+		return "未知原因"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return "超时"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "超时"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.IsNotFound {
+			return "域名解析失败"
+		}
+		return "DNS 查询失败"
+	}
+	if isConnRefused(err) {
+		return "连接被拒绝"
+	}
+	return "连接失败"
+}
+
+// wsaConnRefused 是 Winsock 的 WSAECONNREFUSED（"目标计算机积极拒绝"）。
+//
+// 【为什么非要硬编码这个数字】Windows 上 Go 的 syscall.ECONNREFUSED 是 Go 自己
+// "发明"的值（APPLICATION_ERROR+n，本机实测为 536870934），而 Winsock 真正返回的是
+// 10061 —— 于是 errors.Is(err, syscall.ECONNREFUSED) 在 Windows 上恒为 false。
+// 本机实测（本项目 Windows 环境）：
+//
+//	err  = dial tcp 127.0.0.1:8423: connectex: No connection could be made …
+//	errors.Is(err, syscall.ECONNREFUSED) = false
+//	syscall.Errno(err)                   = 10061
+//
+// 两边都认，才能在 Windows 与 Unix 上都把"连接被拒绝"和"其它连接失败"分开。
+const wsaConnRefused = 10061
+
+// isConnRefused 判断错误是不是"对端把连接明确拒掉了"（端口没在监听）。
+func isConnRefused(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var errno syscall.Errno
+	return errors.As(err, &errno) && uintptr(errno) == wsaConnRefused
+}
 
 // ------------------------------------------------------------------
 // TCP 延迟
@@ -213,8 +323,8 @@ func realPingOnce(ctx context.Context, client *http.Client, rawURL string) (time
 	// （后续样本退化成冷连接），但已经测出来的延迟不受影响。
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	_ = resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	if err := statusErrorOf(resp, rawURL); err != nil {
+		return 0, err
 	}
 	return elapsed, nil
 }
@@ -227,6 +337,9 @@ func realPingOnce(ctx context.Context, client *http.Client, rawURL string) (time
 //
 // 单位说明：1 MB = 1024*1024 字节。之所以不用 10^6，是为了和
 // 这类工具界面上"MB/s"的口径一致。
+//
+// timeout 是**采样窗口开始之前**允许花掉的时间（建链、前置与节点协议握手、
+// TLS、等响应头/首字节），不含采样窗口本身 —— 总预算是二者的和。
 func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, timeout time.Duration) (float64, int64, error) {
 	if maxSeconds <= 0 {
 		maxSeconds = 8
@@ -234,14 +347,21 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(maxSeconds)*time.Second+timeout)
+	window := time.Duration(maxSeconds) * time.Second
+	ctx, cancel := context.WithTimeout(ctx, window+timeout)
 	defer cancel()
 
 	bound, err := targetDial(dial, rawURL)
 	if err != nil {
 		return 0, 0, err
 	}
-	client := newHTTPClient(bound, timeout)
+	// 【为什么客户端的整体超时是"窗口 + 建链预算"，而不是只给建链预算】
+	// http.Client.Timeout 覆盖的是**整个请求**（含读 body），而测速的采样窗口
+	// 只有在拿到第一个字节之后才开始。若把客户端超时设成建链预算（例如 15s），
+	// 那么"建链花了 12 秒"的节点就只剩 3 秒采样窗口：分子不足、分母也小，
+	// 速度被系统性低估，甚至直接误报超时 —— 而这恰恰是跨境慢链路的常态。
+	// 总预算统一交给 ctx（同样是 窗口+预算），客户端这一层不再另设更小的上限。
+	client := newHTTPClient(bound, window+timeout)
 	defer client.CloseIdleConnections()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -251,11 +371,13 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, 0, err
+		// 带上可区分的原因（超时 / 域名解析失败 / 连接被拒绝 / 连接失败）：
+		// 界面上只有一个悬停提示，用户得从中看出该改地址、查 DNS 还是换节点。
+		return 0, 0, fmt.Errorf("请求测速地址失败（%s）：%w", netFailReason(err), err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	if err := statusErrorOf(resp, rawURL); err != nil {
+		return 0, 0, err
 	}
 
 	// 只采样 maxSeconds 秒，时间到就主动断开 —— 测速地址通常是 100MB 的大文件，
@@ -269,7 +391,7 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 	// 让分子分母都只覆盖真正的传输窗口（审查 #20）。
 	// 别再把它挪回 client.Do 之前。
 	windowStart := time.Now()
-	deadline := windowStart.Add(time.Duration(maxSeconds) * time.Second)
+	deadline := windowStart.Add(window)
 	buf := make([]byte, 64*1024)
 	var total int64
 	for {
@@ -285,7 +407,7 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 				break
 			}
 			if total == 0 {
-				return 0, 0, rerr
+				return 0, 0, fmt.Errorf("读取测速响应失败（%s）：%w", netFailReason(rerr), rerr)
 			}
 			break
 		}
@@ -294,7 +416,9 @@ func Speed(ctx context.Context, dial DialFunc, rawURL string, maxSeconds int, ti
 	// 这样它和 total 的口径才一致（审查 #20）。
 	elapsed := time.Since(windowStart).Seconds()
 	if elapsed <= 0 || total == 0 {
-		return 0, 0, fmt.Errorf("没有收到数据")
+		// 服务器接受了请求却一个字节都没发（或窗口小到量不出）。这不是网络层
+		// 错误，但同样要能区分出来 —— 它指向"换一个测速地址"，而不是"节点不通"。
+		return 0, 0, fmt.Errorf("测试地址 %s 在 %d 秒的采样窗口内没有返回任何数据", rawURL, maxSeconds)
 	}
 	mbps := float64(total) / (1024 * 1024) / elapsed
 	return mbps, total, nil
