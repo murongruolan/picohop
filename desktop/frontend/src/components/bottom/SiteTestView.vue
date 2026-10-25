@@ -129,6 +129,20 @@ async function loadInfo() {
   }
 }
 
+// 渐进拉取：后端是"立刻返回此刻的最佳答案 + 后台取证"（见 ipinfo_cache.go），
+// 而这里原有的节奏是挂载时一次、之后每 300 秒一次 —— 首次进入面板时后端那轮
+// 还没跑完，界面就会空在那里直到下一次 300 秒倒计时。
+// 【为什么必须动前端】后端只有拉取式接口、这个面板不订阅任何事件，没有"推"的通道：
+// 不补这几次短轮询，中间态（第一个源已到、详情还在路上）永远没机会显示。
+// 只在前几秒补几次，拿到 IP 且详情到位就停；300 秒的倒计时与刷新按钮的行为都不动。
+async function loadInfoProgressive() {
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 1000))
+    if (!info.value?.ip || info.value?.lat) return
+    await loadInfo()
+  }
+}
+
 // 国名本地化：用 Intl.DisplayNames 把 ISO 码转成中文国名 ——
 // 这样就不必在代码里硬编码一张"国家码 → 国名"的映射表（那种表一定会过期）。
 const countryName = computed(() => {
@@ -152,6 +166,7 @@ const maskedIP = computed(() => {
 
 onMounted(() => {
   loadInfo()
+  loadInfoProgressive()
   tick = setInterval(() => {
     countdown.value -= 1
     if (countdown.value <= 0) loadInfo()
