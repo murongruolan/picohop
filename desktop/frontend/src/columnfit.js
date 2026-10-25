@@ -29,8 +29,14 @@ export const CELL_PADDING_PX = 24
 /**
  * 排序图标预留宽度。
  *
- * 列头一旦 `sortable`，Element Plus 在标签后面渲染 .caret-wrapper 参与排版；
- * 不给它留位置，「延迟(ms)」这种本来刚好放得下的标签就会被图标顶得换行。
+ * 【只给"正在排序的那一列"留】列头一旦 `sortable`，Element Plus 会在标签后面渲染
+ * .caret-wrapper 参与排版；但它**不该在未排序时占位** —— 未排序的列头上那个占位
+ * 宽度白占着，等于无缘无故把列名挤窄（「延迟(ms)」这种刚好放得下的标签就换行了）。
+ * 所以界面上未排序列的 .caret-wrapper 由 CSS 彻底 display:none（连盒子都不生成），
+ * 这里也就只在 sortKey 命中这一列时才把这 16px 算进下限。
+ *
+ * 不这么做就会两边打架：CSS 里藏了、下限里还算着，算出来的宽度会比实际需要宽
+ * 十几个像素，用户看到的仍是一个"为了看不见的图标而留白"的表头。
  */
 export const SORT_ICON_PX = 16
 
@@ -56,13 +62,24 @@ export function estimateTextWidth(text) {
  *
  * 取三者的最大：
  *   - 目录里的 min：作者已经按列的语义定过下限（例如「别名」72px），要尊重；
- *   - 表头文字 + 内边距 + 排序图标：这一次要解决的正是它；
+ *   - 表头文字 + 内边距（**正在排序的那一列**还要再 + 排序图标，见下）；
  *   - MIN_COL_WIDTH：拖拽下限，保证最窄也能看清一个汉字。
+ *
+ * @param {object} o
+ * @param {number} o.minColWidth 全局拖拽下限（columns.js 的 MIN_COL_WIDTH）
+ * @param {string} o.sortKey     当前**正在排序**的列 key；只有它 + SORT_ICON_PX。
+ *                               传空串 / 不传 = 没在排序，任何列都不留图标位。
+ *                               它必须由调用方跟着排序状态传进来：排序一变，
+ *                               "哪一列该宽一点"就跟着变（见 fitColumnWidths）。
  *
  * 结果保证 >= MIN_COL_WIDTH，所以"某列被压成 0 宽"在这条路径上不可能发生。
  */
-export function headerMinWidth(col, { minColWidth = 56 } = {}) {
-  const byText = Math.ceil(estimateTextWidth(col?.label) * 1.06) + CELL_PADDING_PX + SORT_ICON_PX
+export function headerMinWidth(col, { minColWidth = 56, sortKey = '' } = {}) {
+  // 【为什么图标位是个条件项】未排序的列表头不显示图标（CSS 里 display:none），
+  // 却还按"图标 + 16px"算下限的话，等于给一个不存在的盒子留了 16px 永远用不上的宽度
+  // —— 那正是这次要修的"未排序也被挤窄"。只有正在排序的那一列真的多出一个箭头。
+  const icon = col?.key && sortKey && col.key === sortKey ? SORT_ICON_PX : 0
+  const byText = Math.ceil(estimateTextWidth(col?.label) * 1.06) + CELL_PADDING_PX + icon
   const byDeclared = Number(col?.min) || 0
   return Math.max(minColWidth, byDeclared, byText)
 }
@@ -77,10 +94,21 @@ export function headerMinWidth(col, { minColWidth = 56 } = {}) {
  *                                    不直接参与分配：有它就没必要调用本函数了，但"记录里有已删/
  *                                    已隐藏的列"这种情况必须不炸、也不影响结果，所以按 key 取用。
  * @param {number}   o.minColWidth    全局拖拽下限（columns.js 的 MIN_COL_WIDTH）
+ * @param {string}   o.sortKey        当前正在排序的列 key（没有在排序就传空串）。
+ *                                    只有这一列的表头多出一个排序箭头，所以只有它
+ *                                    的下限要带上 SORT_ICON_PX；其余列一律不带。
+ *                                    调用方必须让它跟着排序状态变 —— 排序换一列，
+ *                                    "谁多占 16px"就跟着换，于是这里要重算一次。
  * @returns {object|null} key -> 宽度整数；或 null 表示"这次算不了，保持现状"
  *                        （列集合为空 / 可用宽度还没量出来 / 连填充列都放不下）
  */
-export function fitColumnWidths({ available, cols, storedWidths = {}, minColWidth = 56 }) {
+export function fitColumnWidths({
+  available,
+  cols,
+  storedWidths = {},
+  minColWidth = 56,
+  sortKey = '',
+}) {
   const list = Array.isArray(cols) ? cols.filter(Boolean) : []
   if (!list.length) return null
   const avail = Math.floor(Number(available) || 0)
@@ -89,7 +117,7 @@ export function fitColumnWidths({ available, cols, storedWidths = {}, minColWidt
   // 每一列的"不得再低"和"期望宽度"。storedWidths 只有这个用途：
   // 记录里若有这一列（哪怕是老版本留下来的），把它也算作一条下限。
   const items = list.map((c) => {
-    const floor = headerMinWidth(c, { minColWidth })
+    const floor = headerMinWidth(c, { minColWidth, sortKey })
     const stored = Number(storedWidths?.[c.key])
     const min = Number.isFinite(stored) && stored > 0 ? Math.max(floor, Math.round(stored)) : floor
     return { key: c.key, min, want: Math.max(Number(c.width) || min, min) }

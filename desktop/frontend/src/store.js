@@ -586,14 +586,18 @@ export const useStore = defineStore('cp', {
     /**
      * 把"当前可见列"按可用宽度重新分配一遍（首次打开 / 换列显示 / 缩放窗口都走这里）。
      *
+     * @param {string} sortKey 当前正在排序的列 key（没排序就传空串）。
+     *   只有这一列的表头多一个排序箭头，所以只有它的下限要多留 SORT_ICON_PX；
+     *   其余列不留 —— 未排序的列头上不显示图标，留了就是白占列宽。
      * @returns {object|null} 算出来的宽度（null = 这次算不了，调用方保持现状）
      */
-    fitAutoColumnWidths(available, cols) {
+    fitAutoColumnWidths(available, cols, sortKey = '') {
       const widths = fitColumnWidths({
         available,
         cols,
         storedWidths: this.columnWidths,
         minColWidth: MIN_COL_WIDTH,
+        sortKey,
       })
       if (widths) this.setAutoColumnWidths(widths)
       return widths

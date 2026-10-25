@@ -31,13 +31,18 @@ const src = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 /** 当前可见的列定义（按 DEFAULT_VISIBLE 的顺序，最后一个是填充列）。 */
 const defaultCols = () => DEFAULT_VISIBLE.map(columnByKey)
 
+/** 一套布局里每一列的下限之和。sortKey 非空时那一列多一个排序图标的宽度（见下）。 */
+function sumFloors(cols, sortKey = '') {
+  return cols.reduce((s, c) => s + headerMinWidth(c, { minColWidth: MIN_COL_WIDTH, sortKey }), 0)
+}
+
 /** 一套布局里每一列的下限之和。 */
 const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0)
 
 /** 断言：没有任何一列低于它的表头下限（下限本身就是"表头不该换行"的门槛）。 */
-function assertNoColumnBelowHeaderFloor(widths, cols, minColWidth = MIN_COL_WIDTH) {
+function assertNoColumnBelowHeaderFloor(widths, cols, minColWidth = MIN_COL_WIDTH, sortKey = '') {
   for (const c of cols) {
-    const floor = headerMinWidth(c, { minColWidth })
+    const floor = headerMinWidth(c, { minColWidth, sortKey })
     assert.ok(
       widths[c.key] >= floor,
       `「${c.label}」被压到 ${widths[c.key]}px，低于表头下限 ${floor}px（表头会换行/被切）`,
@@ -49,10 +54,14 @@ function assertNoColumnBelowHeaderFloor(widths, cols, minColWidth = MIN_COL_WIDT
 // 一、表头下限本身
 // ---------------------------------------------------------------------------
 
-test('表头下限：扣掉内边距与排序图标后仍放得下标签', () => {
+test('表头下限（未排序）：留的文字空间 = 内边距之外全给标签，不留排序图标位', () => {
+  // 【为什么这里**不**扣 SORT_ICON_PX】未排序的列头不显示排序标志（CSS 里
+  // .caret-wrapper 是 display:none，连盒子都不生成），所以它的下限里也不该有图标位。
+  // 这条断言把"两边必须一致"钉住：一旦有人只改了一边（比如 CSS 藏了、
+  // 下限还算着图标），这里就会红。
   for (const c of ALL_COLUMNS) {
     const floor = headerMinWidth(c, { minColWidth: MIN_COL_WIDTH })
-    const textRoom = floor - CELL_PADDING_PX - SORT_ICON_PX
+    const textRoom = floor - CELL_PADDING_PX
     assert.ok(
       textRoom >= estimateTextWidth(c.label),
       `「${c.label}」：可用文字宽度 ${textRoom}px < 标签估算宽度 ${estimateTextWidth(c.label)}px`,
@@ -61,17 +70,93 @@ test('表头下限：扣掉内边距与排序图标后仍放得下标签', () =>
   }
 })
 
+test('表头下限（正在排序）：只有那一列多留一个排序图标位', () => {
+  // 【门槛设为"文字 + 内边距 + 图标"时，正好多 16px】用一个下限由文字决定的列
+  // 来验（下限 = max(目录 min, 文字 + 内边距 + 图标)）：
+  const textLimited = { key: 'abc', label: 'ABCDEFGHIJ', min: 40 } // 文字 70px
+  const plain = headerMinWidth(textLimited, { minColWidth: 40 })
+  const sorted = headerMinWidth(textLimited, { minColWidth: 40, sortKey: 'abc' })
+  assert.equal(plain, Math.ceil(estimateTextWidth('ABCDEFGHIJ') * 1.06) + CELL_PADDING_PX)
+  assert.equal(sorted - plain, SORT_ICON_PX, '正在排序的那一列必须正好多出一个图标位')
+
+  // 【真实列上则不是"无条件 +16"】下限取 max(目录 min, 文字 + 内边距 + 图标)：
+  // 所以只有目录 min 卡在"文字 + 内边距"附近的那几列会因为图标而变宽，
+  // 而且变宽量是**被目录 min 截掉一部分**的（例如「本地端口」：文字 + 内边距 = 96，
+  // 目录 min = 90 → 只多 6px）；目录 min 已经兜住的列则一分都不多。
+  // 两类都钉住 —— 写错成"每一列都 +16"（那就是使用者投诉的占位）或
+  // "排序列完全不 +16"（箭头会去挤标签）都会当场变红。
+  const iconDelta = (key) =>
+    headerMinWidth(columnByKey(key), { minColWidth: MIN_COL_WIDTH, sortKey: key }) -
+    headerMinWidth(columnByKey(key), { minColWidth: MIN_COL_WIDTH })
+  assert.ok(
+    iconDelta('protocol') >= SORT_ICON_PX - 4,
+    `「类型」的目录 min(56) 低于文字下限，排序时应当明显为图标变宽（实际 +${iconDelta('protocol')}px）`,
+  )
+  assert.ok(iconDelta('listenPort') > 0, '「本地端口」排序时应当为图标变宽')
+  assert.ok(iconDelta('latency') > 0, '「延迟(ms)」排序时应当为图标变宽')
+  assert.ok(iconDelta('speed') > 0, '「速度(MB/s)」排序时应当为图标变宽')
+
+  for (const key of ['name', 'listenPort', 'latency', 'speed']) {
+    const col = columnByKey(key)
+    const base = headerMinWidth(col, { minColWidth: MIN_COL_WIDTH })
+    const withIcon = headerMinWidth(col, { minColWidth: MIN_COL_WIDTH, sortKey: key })
+    assert.ok(withIcon >= base, `「${col.label}」的下限不该因为排序而变小`)
+    assert.ok(
+      withIcon - base <= SORT_ICON_PX,
+      `「${col.label}」因为排序最多只该多出一个图标位，实际多了 ${withIcon - base}px`,
+    )
+    // 换别的列排序时，这一列**不能**跟着多留（否则又变成"未排序也被挤窄"）。
+    // 这里特意用「类型」当排序列：它既不在这个循环的名单里，也是真实可排的四列之一。
+    assert.equal(
+      headerMinWidth(col, { minColWidth: MIN_COL_WIDTH, sortKey: 'protocol' }),
+      base,
+      `「${col.label}」没在排序，不该因为"别处有排序"而多留图标位`,
+    )
+  }
+
+  // 每一个 sortKey 都必须让"总和"**最多**抬高 SORT_ICON_PX：不重复、不遗漏、不叠加
+  // —— 若有第二列也吃到了图标位，总和就会超过 +16，这条正好挡住"给所有列都加"。
+  // 注意下限会被目录 min 截掉一部分，所以真实列上可能只 +9（见上面的 iconDelta），
+  // 边界是"<= 16"而不是"== 16"。
+  const cols = defaultCols()
+  const floors = sumFloors(cols)
+  for (const key of ['name', 'listenPort', 'latency', 'speed']) {
+    const delta = sumFloors(cols, key) - floors
+    assert.ok(delta >= 0, `排序列换成「${key}」时全表下限之和不该变小（实际 ${delta}）`)
+    assert.ok(delta <= SORT_ICON_PX, `「${key}」排序最多只该让总下限多一个图标位，实际 +${delta}px`)
+  }
+  assert.equal(sumFloors(cols, '不存在的列'), floors, 'sortKey 指向不可见的列时不该有任何列多留')
+
+  // 【"只给一列"这条规则本身怎么钉住】拿两个标签足够长的列：它们各自的下限都由
+  // 文字决定（不被目录 min 截断），于是"总和恰好 +16"是一个精确等式 ——
+  // 只要有人把图标位加到了每一列上（哪怕只多加一列），这里立刻变成 +32。
+  const longLabeled = [
+    { key: 'protocol', label: '类型类型类型', width: 106, min: 56 },
+    { key: 'latency', label: '延迟延迟延迟', width: 94, min: 92 },
+  ]
+  assert.equal(sumFloors(longLabeled, 'protocol'), sumFloors(longLabeled) + SORT_ICON_PX)
+  assert.equal(sumFloors(longLabeled, 'latency'), sumFloors(longLabeled) + SORT_ICON_PX)
+  assert.equal(
+    sumFloors(longLabeled, 'speed'),
+    sumFloors(longLabeled),
+    'sortKey 指向不在这一屏里的列时，谁都不该多留',
+  )
+})
+
 test('表头下限：估算把汉字按满宽算，别把「延迟(ms)」算成放得下', () => {
   // 汉字 13px / ASCII 7px：这是这套估算的全部前提。写错的话所有下限都会偏窄。
   assert.equal(estimateTextWidth('延迟'), 26)
   assert.equal(estimateTextWidth('(ms)'), 28)
   assert.equal(estimateTextWidth('延迟(ms)'), 54)
   assert.equal(estimateTextWidth(''), 0)
-  // 纯 ASCII 的列名（TLS）本来就短：下限不该因为估算而明显变大
+  // 纯 ASCII 的列名（TLS）本来就短：下限不该因为估算而明显变大。
+  // 未排序的「TLS」下限由目录的 min(56) 说了算 —— 减去内边距只剩 32px，
+  // 装 21px 的标签够用，图标那 16px 是"正在排序时才付"的。
   const tlsFloor = headerMinWidth({ key: 'tls', label: 'TLS', min: 56 })
+  assert.equal(tlsFloor, 56, '「TLS」未排序时的下限应当就是目录里的 56px')
   assert.ok(
-    tlsFloor <= 56 + 8,
-    `「TLS」这种短标签的下限不该被撑到 ${tlsFloor}px（内边距 + 排序图标之外只剩几个像素）`,
+    tlsFloor - CELL_PADDING_PX >= estimateTextWidth('TLS'),
+    '「TLS」未排序时也必须有放得下标签的文字区',
   )
 })
 
@@ -86,11 +171,40 @@ test('首次打开（1280 宽）：总宽精确等于可用宽度，且每列都
 
   assert.equal(sum(w), avail, '四舍五入的零头必须归到最后一列，总宽不能差 1px')
   assertNoColumnBelowHeaderFloor(w, cols)
-  // 默认八列的表头下限之和是 719px（见下面"极窄窗口"那条用例）：可用宽度只要不小于它，
-  // 就必须精确铺满，不该出现横向滚动。
+  // 默认八列**未排序**时的表头下限之和是 674px：可用宽度只要不小于它，
+  // 就必须精确铺满，不该出现横向滚动。这个数是算出来的（sumFloors），
+  // 不写死 —— 列目录一改（加列、改标签），写死的数字就会变成一条假断言。
   assert.ok(
-    sum(w) >= 719,
+    sum(w) >= sumFloors(cols),
     `总宽 ${sum(w)}px 不该低于"八列下限之和"，否则说明有列被压到表头以下`,
+  )
+})
+
+test('首次打开：没排序时所有列都按"不含排序图标"算下限（不再为不显示的标志留白）', () => {
+  const cols = defaultCols()
+  const avail = 1265
+  const noSort = fitColumnWidths({ available: avail, cols, storedWidths: {}, minColWidth: MIN_COL_WIDTH })
+  // 排序列多一个图标位 → 那一列要更宽；但总宽必须仍然精确铺满，
+  // 所以省下来的空间只会被别的列吸收，不会在右端留一条白边。
+  const sorted = fitColumnWidths({
+    available: avail,
+    cols,
+    storedWidths: {},
+    minColWidth: MIN_COL_WIDTH,
+    sortKey: 'listenPort',
+  })
+  assert.equal(sum(sorted), avail, '有排序列时也必须精确铺满（多出来的 16px 由别的列让出）')
+  assertNoColumnBelowHeaderFloor(sorted, cols, MIN_COL_WIDTH, 'listenPort')
+  // 【为什么用两条明细断言，而不是比"总和"】总宽两边都精确等于 avail，所以"谁多谁少"
+  // 只能逐列看。下限抬高会同时产生两个方向的影响：这一列的分母变大（它自己多分到），
+  // 可分的富余变小（别的列各让一点）—— 两种效应混在一起，比总和什么也看不出。
+  assert.ok(
+    sorted.listenPort > noSort.listenPort,
+    `正在排序的那一列下限更高，应当分到更多宽度（本地端口 ${noSort.listenPort} → ${sorted.listenPort}）`,
+  )
+  assert.ok(
+    sorted.transport < noSort.transport,
+    `多出来的那点宽度要从别处让出（传输协议 ${noSort.transport} → ${sorted.transport}）`,
   )
 })
 
@@ -110,7 +224,7 @@ test('窄窗口（1000 宽）：列变窄但一个都不低于下限', () => {
   const avail = 994
   const w = fitColumnWidths({ available: avail, cols, storedWidths: {}, minColWidth: MIN_COL_WIDTH })
   assertNoColumnBelowHeaderFloor(w, cols)
-  // 下限之和 719 < 994，所以仍然放得下：没有横向滚动的必要
+  // 未排序的下限之和 674 < 994，所以仍然放得下：没有横向滚动的必要
   assert.equal(sum(w), avail)
   // 最宽的那一列也被压缩了（证明"按可用宽度分配"确实起作用）
   assert.ok(w.server < 300, `「地址」应被压到 300 以下，实际 ${w.server}`)
@@ -118,10 +232,9 @@ test('窄窗口（1000 宽）：列变窄但一个都不低于下限', () => {
 
 test('极窄窗口（下限都放不下）：每列取下限，整表横向滚动而不是把列压塌', () => {
   const cols = defaultCols()
-  // 719 是默认八列的表头下限之和：比它小就是"再分也分不下去"的区间
   const avail = 500
   const w = fitColumnWidths({ available: avail, cols, storedWidths: {}, minColWidth: MIN_COL_WIDTH })
-  assert.equal(sum(w), 719, '极窄区间里每列都取下限，总宽 = 下限之和')
+  assert.equal(sum(w), sumFloors(cols), '极窄区间里每列都取下限，总宽 = 下限之和')
 
   assertNoColumnBelowHeaderFloor(w, cols)
   for (const c of cols) {
@@ -134,13 +247,41 @@ test('极窄窗口（下限都放不下）：每列取下限，整表横向滚�
 
 test('边界：可用宽度正好等于下限之和时，既不滚动也不压塌', () => {
   const cols = defaultCols()
-  const w = fitColumnWidths({ available: 719, cols, storedWidths: {}, minColWidth: MIN_COL_WIDTH })
-  assert.equal(sum(w), 719, '正好放得下时必须精确铺满（此时不该有横向滚动条）')
+  const exact = sumFloors(cols)
+  const w = fitColumnWidths({
+    available: exact,
+    cols,
+    storedWidths: {},
+    minColWidth: MIN_COL_WIDTH,
+  })
+  assert.equal(sum(w), exact, '正好放得下时必须精确铺满（此时不该有横向滚动条）')
   assertNoColumnBelowHeaderFloor(w, cols)
   // 再少 1px 就进入"每列取下限"的区间，结果不再随可用宽度缩小
-  const under = fitColumnWidths({ available: 718, cols, storedWidths: {}, minColWidth: MIN_COL_WIDTH })
-  assert.equal(sum(under), 719, '低于下限之和以后，总宽不再跟着可用宽度缩')
+  const under = fitColumnWidths({
+    available: exact - 1,
+    cols,
+    storedWidths: {},
+    minColWidth: MIN_COL_WIDTH,
+  })
+  assert.equal(sum(under), exact, '低于下限之和以后，总宽不再跟着可用宽度缩')
   assert.deepEqual(under, w, '这一区间里布局是稳定的（不会越缩越窄）')
+})
+
+test('极窄 + 正在排序：排序列的下限自带图标位，横向滚动的总宽跟着它走', () => {
+  const cols = defaultCols()
+  const w = fitColumnWidths({
+    available: 500,
+    cols,
+    storedWidths: {},
+    minColWidth: MIN_COL_WIDTH,
+    sortKey: 'latency',
+  })
+  const exact = sumFloors(cols, 'latency')
+  assert.equal(sum(w), exact, '排序列多 16px，滚动区的总宽也应当是"排序列带图标的下限之和"')
+  assert.ok(
+    w.latency >= headerMinWidth(columnByKey('latency'), { minColWidth: MIN_COL_WIDTH, sortKey: 'latency' }),
+    '排序列在最窄的区间里也必须放得下"标签 + 箭头"',
+  )
 })
 
 test('可用宽度还没量出来（0 / 负数 / 非数）：返回 null，调用方保持现状', () => {
@@ -254,6 +395,63 @@ test('NodeTable 用 ResizeObserver 量容器宽度（窗口缩放 / 主题切换
   assert.match(vue, /resizeObserver\?\.disconnect\(\)/, '卸载时必须断开（否则整表泄漏）')
   assert.match(vue, /store\.fitAutoColumnWidths\(/, '没调用 store 的自适应入口')
   assert.match(vue, /doLayout/, '宽度改完要触发一次重排，否则列头不跟着变')
+})
+
+// ---------------------------------------------------------------------------
+// 五、"排序标志不该挤占列宽"这条要求在界面侧真的落地了
+// ---------------------------------------------------------------------------
+/**
+ * 【这些是文本契约检查，不是 DOM 验证】本设施没有 DOM（见文件末尾），所以下面用
+ * 正则去读 CSS / 组件源码，证明"规则写了、入口传了参数"。真正的渲染结果
+ * （未排序的表头里到底有没有那个 24px 的盒子）只能靠真窗口或 DOM 测试来验。
+ * 这里能挡住的是"改坏"：有人把规则删了、或者只算宽度不改 CSS 造成的两边不一致。
+ */
+test('排序标志：未排序的列头把它整块藏掉，只有正在排序的那一列放回来', () => {
+  const vue = src('../src/components/NodeTable.vue')
+
+  // 1) 隐藏：必须是 display:none 而不是 visibility:hidden —— 后者仍占排版宽度，
+  //    等于没解决"被图标挤占列宽"这件事。
+  const hide = vue.match(/\.cp-table-wrap\s+\.el-table__header\s+th\s+\.caret-wrapper\s*\{([^}]*)\}/)
+  assert.ok(hide, '找不到隐藏 .caret-wrapper 的规则（未排序的列头又会显示排序标志）')
+  assert.match(hide[1], /display:\s*none/, '隐藏必须用 display:none（visibility:hidden 仍然占宽度）')
+
+  // 2) 显示：只给正在排序的那一列。类名来自 Element Plus 2.14.7：
+  //    th 的 class 里带 column.order（'ascending' / 'descending'），见
+  //    node_modules/element-plus/es/components/table/src/table-header/style.helper.mjs
+  const show = vue.match(
+    /\.cp-table-wrap\s+\.el-table__header\s+th:is\(([^)]*)\)\s+\.caret-wrapper\s*\{([^}]*)\}/,
+  )
+  assert.ok(show, '找不到"排序列显示箭头"的规则')
+  assert.match(show[1], /ascending/, '显示规则要覆盖 .ascending（升序那一列）')
+  assert.match(show[1], /descending/, '显示规则要覆盖 .descending（降序那一列）')
+  assert.match(show[2], /display:\s*(inline-flex|inline-block|block)/, '排序列要把它放回排版')
+})
+
+test('排序标志的宽度：NodeTable 把"正在排序的列"传给自适应（未排序的列不留图标位）', () => {
+  const vue = src('../src/components/NodeTable.vue')
+  const fit = vue.match(/store\.fitAutoColumnWidths\([\s\S]*?\n\s*\)/)
+  assert.ok(fit, '找不到 fitAutoColumnWidths 的调用')
+  assert.match(
+    fit[0],
+    /active\.value\?\.key/,
+    '自适应必须知道"现在排的是哪一列"：不知道就只能给每一列都留图标位',
+  )
+
+  // 换一列排序 = 另一列要多 16px，所以排序状态必须在重算的依赖里
+  const watch = vue.match(/watch\(\s*\[([\s\S]*?)\]\s*,\s*applyFit/)
+  assert.ok(watch, '找不到 applyFit 的 watch 依赖数组')
+  assert.match(
+    watch[1],
+    /active\.value\?\.key/,
+    '排序状态不在依赖里的话，换一列排序后宽度还按旧的排序列算（新排序列的表头会被挤）',
+  )
+
+  // store 这一层要真的把 sortKey 透传下去，不能接住就丢
+  const store = src('../src/store.js')
+  const fn = store.match(/fitAutoColumnWidths\(([^)]*)\)\s*\{([\s\S]*?)\n    \}/)
+  assert.ok(fn, '找不到 store.fitAutoColumnWidths')
+  assert.match(fn[1], /sortKey/, '入口签名要收 sortKey')
+  assert.match(fn[2], /sortKey/, '入口要把 sortKey 转交给 fitColumnWidths')
 })
 
 test('NodeTable：用户自定义优先于自适应，最后才退回目录默认宽度', () => {

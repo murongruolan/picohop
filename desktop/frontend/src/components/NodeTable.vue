@@ -106,7 +106,13 @@ let layoutRAF = 0
 
 function applyFit() {
   if (!autoMode.value) return
-  const w = store.fitAutoColumnWidths(Math.max(0, wrapWidth.value - SCROLLBAR_PX), cols.value)
+  // 第三个参数是"现在排的是哪一列"：只有它表头多一个排序箭头，宽度下限才多留图标位。
+  // 没在排序时传 undefined → 空串，于是**任何列都不留图标位**（未排序的列头上不显示图标）。
+  const w = store.fitAutoColumnWidths(
+    Math.max(0, wrapWidth.value - SCROLLBAR_PX),
+    cols.value,
+    active.value?.key || '',
+  )
   if (!w) return
   // 宽度是写进 el-table-column 的 prop 的，列头/列宽要等下一次重排才跟上。
   // 放在 rAF 里做：一帧内多次触发（缩放窗口时 ResizeObserver 会连续来）只排一次队。
@@ -122,8 +128,17 @@ function applyFit() {
 // 用 ResizeObserver 而不是 window 的 resize 事件：它量的是**表格容器**本身，
 // 缩放、DPI 变化、以及"标题栏/底部栏高度变化把表格压窄"这些情况都能覆盖到，
 // 而 window.resize 在"界面内部占位变化"时根本不触发。
+//
+// 【为什么排序状态也要在依赖里】图标位只算给正在排序的那一列，所以"排的是哪一列"
+// 是这份布局的一个输入：换一列排序 = 另一列要多 16px。不监听它的话，排序切换后
+// 宽度还是按旧的那一列算的，新排序列的图标就会把那列表头挤窄（回到这次要修的病）。
 watch(
-  [wrapWidth, () => cols.value.map((c) => c.key).join(','), autoMode],
+  [
+    wrapWidth,
+    () => cols.value.map((c) => c.key).join(','),
+    autoMode,
+    () => active.value?.key || '',
+  ],
   applyFit,
   { immediate: true },
 )
@@ -988,6 +1003,48 @@ onBeforeUnmount(() => {
    ------------------------------------------------------------------ */
 .cp-table-wrap .el-table__header th .cell {
   white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------
+   排序标志：只有**正在排序的那一列**显示箭头，其余列连占位都没有。
+
+   【为什么要藏掉而不是留着】Element Plus 对每一列 sortable 的列头都渲染一个
+   `.caret-wrapper`（两个小箭头叠在一起）。它是 inline-flex、宽 24px，参与排版 ——
+   所以**没在排序的列头也照样被它占掉二十几个像素**，列名因此变窄；
+   「延迟(ms)」这类刚好放得下的标签就会被顶得换成两行（表头一换行，
+   后面每一行的文字都跟着错位）。使用者的要求就是"没排序的时候不要展示排序标志"。
+
+   【类名从哪儿核实的（不凭记忆）】Element Plus 2.14.7 的渲染代码：
+     node_modules/element-plus/es/components/table/src/table-header/index.mjs
+       第 154-165 行：column.sortable && h('button', { class: 'caret-wrapper' }, [
+                        h('i', { class: 'sort-caret ascending' }),
+                        h('i', { class: 'sort-caret descending' }) ])
+     同一目录 style.helper.mjs 第 35-57 行：th 的 class 里含 `column.order`
+       （取值 'ascending' / 'descending' / null，见 table-column/defaults.mjs），
+       所以"这一列正在排序"在 DOM 上就是 th 上多出 .ascending 或 .descending。
+       —— 这就是本规则里两个后缀的来历，也是下面那条 :is() 的依据。
+
+   【为什么用 display:none 而不是 visibility:hidden】后者仍占排版宽度，
+   等于什么都没解决（这就是要修的"被挤占"）。display:none 连盒子都不生成，
+   列名能直接用满这一列的宽度。
+
+   【第三态：悬浮】EP 没有"悬浮才显示箭头"的类（2.14.7 里 .caret-wrapper 只有
+   :focus-visible 一条，见 theme-chalk 的 el-table.css），未排序列上那对箭头是
+   **一直画着**的（灰色），所以鼠标一进这一列就看到"两个箭头都亮起来"。
+   把它整体 display:none 之后这一态自然没有了，不需要单独写 hover 规则。
+   ------------------------------------------------------------------ */
+.cp-table-wrap .el-table__header th .caret-wrapper {
+  display: none;
+}
+/* 正在排序的那一列：把整个箭头组件放回来 —— 一套里两个箭头本来就只有对应方向
+   那一个会上色（.ascending .sort-caret.ascending / .descending .sort-caret.descending，
+   见 theme-chalk/src/table.scss），所以"升序只有向上的箭头亮、降序只有向下的亮"
+   由 Element Plus 自己保证，这里不去改它的大小与颜色。
+
+   :is() 把"升序列"与"降序列"写进一条规则；特异性 (0,4,1) 高于上面那条 (0,3,1)，
+   所以排序列不会被上面的 display:none 拦住（不需要 !important）。 */
+.cp-table-wrap .el-table__header th:is(.ascending, .descending) .caret-wrapper {
+  display: inline-flex;
 }
 
 /* 选中行：用品牌色浅底，比 Element 自带的 current-row 更柔和 */
