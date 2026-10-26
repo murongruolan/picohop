@@ -484,7 +484,12 @@ const flowOptions = [
            取出来（与拖动同一条路径，保存前会弹一次确认）；选回它自己那条订阅则等于没改。
            与「前置节点」同一套写法：哨兵值 + 一个 ? 悬浮说明，不占正文篇幅。 -->
       <el-form-item label="分组">
-        <div class="cp-group-row">
+        <!-- 【这类名不能叫 cp-group-row】列表里分组头那一行 `<tr class="cp-group-row">`
+             （见 NodeTable.vue 的 rowClass）已经占用了这个名字，而 styles.css 里那条
+             规则是 `display: flex` —— 一旦被它命中，表格行就不再是 table-row，
+             整行会被当成 flex 容器：`<td colspan=N>` 被收缩到内容宽度（实测 100px，
+             而表格可用宽度 1164px），组头不再是横贯整行的一条连续带。 -->
+        <div class="cp-group-field">
           <el-select v-model="groupChoice" style="width: 240px">
             <el-option v-for="o in groupOptions" :key="o.value" :label="o.label" :value="o.value" />
           </el-select>

@@ -1116,8 +1116,18 @@ body.cp-float-window .el-overlay-dialog {
  * 分组选择：下拉 + 一个「?」说明（或"跟随订阅"提示）并排。
  * 与上面的端口行同一种布局：说明贴着控件，而不是被 100% 宽的下拉推到行尾 ——
  * 推到行尾之后它离控件很远，看不出是在解释哪一个字段。
+ *
+ * 【类名为什么不是 cp-group-row（原来就是它）】那个名字已经被**列表里的分组头行**
+ * 占用（NodeTable.vue 的 rowClass 给组头 tr 加的就是 cp-group-row）。本规则里的
+ * display:flex 一旦落到那个 tr 上，整行就从 table-row 变成 flex 容器：
+ *   · `<td colspan=N>` 不再按列宽铺开，而是被收缩到内容宽度（实测 100px，
+ *     而表格可用宽度 1164px）—— 组头看起来只占第一格、右边是空格子；
+ *   · 表格的列宽算法随之失效。
+ * 这类"样式名字撞上了别处用同名类名标记的 DOM"的坑不会有任何报错，只会画歪
+ * （实测：组头行 tr 的 computed display 是 flex、宽 100px，改名前一直如此），
+ * 所以名字必须与列表那套彻底分开。改名前后这条规则本身一个字节都没动。
  */
-.cp-group-row {
+.cp-group-field {
   display: flex;
   align-items: center;
   gap: 8px;

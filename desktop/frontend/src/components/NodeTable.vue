@@ -46,6 +46,7 @@ import {
   rowDropZone,
 } from '../nodedrag'
 import { nodeGroupKey } from '../nodegroup'
+import { groupSpan } from '../groupspan'
 import { notify } from '../api'
 import { Refresh, Top } from '@element-plus/icons-vue'
 import NodeCell from './NodeCell.vue'
@@ -1061,12 +1062,14 @@ function cellClass({ row, column }) {
  *
  * 这样组头（名字、节点数、流量/到期、更新按钮）就与用户怎么排列表格列无关；
  * 不这么做的话，组头会被塞进"当前第一列"，用户一拖列宽就散了。
+ *
+ * 【判据为什么搬去 groupspan.js】"这一行是不是组头"错了不会报错，只会画歪：
+ * 组头被塞进第一列、右边一排空单元格。所以判据放在一个能被单测直接喂行的
+ * 纯函数里；这里只负责把**当前可见列数**（cols.length，列显示可多选）
+ * 现算出来传进去 —— 用列目录总数会多跨不存在的格子。
  */
 function spanMethod({ row, columnIndex }) {
-  if (row.__group) {
-    return columnIndex === 0 ? [1, cols.value.length] : [0, 0]
-  }
-  return [1, 1]
+  return groupSpan(row, columnIndex, cols.value.length)
 }
 
 function onRowClick(row, column, ev) {
@@ -1317,7 +1320,7 @@ onBeforeUnmount(() => {
       >
         <template #default="{ row }">
           <!-- 组行：整行横跨，画成组头 -->
-          <div v-if="row.__group" class="cp-group" @click.stop="store.toggleGroup(row.group.id)">
+          <div v-if="row.__group" class="cp-group cp-group-cell" @click.stop="store.toggleGroup(row.group.id)">
             <!--
               方向标 + 分组名放在固定宽度的 lead 里：名字短的时候也把后面撑到同一条竖线上，
               于是所有分组的「N 个节点 / 流量 / 到期」都从同一个 x 开始，扫一眼就能竖着比。
@@ -1516,6 +1519,32 @@ onBeforeUnmount(() => {
 }
 .cp-table-wrap .el-table__body tr.cp-group-row:hover > td.el-table__cell {
   background: var(--cp-group-bg-hover);
+}
+/* ------------------------------------------------------------------
+   组头文字的垂直居中：与节点行**同一套口径**（单元格内容做成 flex 容器）。
+
+   【为什么必须显式写，不能靠 .cp-group 自己的 align-items】
+   居中要有两个条件同时成立：容器得**撑满行高**、并且有一条纵向对齐规则。
+   `.cp-group` 只是一个 inline-flex 的盒子：它的高度等于内容高（实测 18.19px），
+   而行是 34px —— `align-items: center` 只在这个 18.19px 的盒子里居中，
+   对整行没有任何作用（实测名字盒的中心比整格中心高 2px），看起来就是文字
+   贴着这一行的下边框。
+
+   【为什么高度用 100%】td 的高度是表格布局算出来的（上下 padding 各 6px 加上
+   内容高 ≈ 34px，实测）。`.cell` 只有自身内容高，flex 容器若跟着它，
+   align-items 等于没做事；撑满之后才真正对着"整格"居中（实测偏移 0px）。
+
+   【为什么只给组头加 cp-group-cell，不改 td 上的 .cell】节点行的居中口径里
+   只有「类型」「传输协议」两列走 flex（见下面的 td.cp-tag-cell），别名列有它
+   自己的 .cp-name；对**所有** .cell 下手会改到节点行。这里只加一个组头专用的类。
+   ------------------------------------------------------------------ */
+.cp-table-wrap .el-table__body tr.cp-group-row td.el-table__cell .cell {
+  height: 100%;
+}
+.cp-group-cell {
+  display: flex;
+  align-items: center;
+  height: 100%;
 }
 .cp-group {
   display: inline-flex;
