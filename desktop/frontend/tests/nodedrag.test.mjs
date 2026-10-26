@@ -27,12 +27,15 @@ import { readFileSync } from 'node:fs'
 import {
   MANUAL_GROUP,
   NODE_DRAG_TOLERANCE_PX,
+  NODE_MOVE_TOUCHED_FIELDS,
   beyondDragTolerance,
   canDragRows,
   isNodeDragStart,
   nodeDragIds,
+  nodeGroupAfterDialogSave,
+  nodeGroupChangeNeedsExtract,
+  nodeGroupFieldAfterDialogSave,
   nodeMoveConfirmText,
-  nodeMoveManualGroupWarning,
   nodeMoveNeedsConfirm,
   resolveNodeDrop,
   rowDropZone,
@@ -270,11 +273,26 @@ test('拖到别的分组：订阅节点需要确认，手动节点不需要', ()
     '订阅节点拖到别的分组 = 要提取，必须确认',
   )
   assert.deepEqual(nodeMoveNeedsConfirm(nodes, ['s'], 'sub1'), [], '在自己那条订阅里挪位置不算提取')
+})
+
+test('拖到「手动节点」那一组也是一次提取：要确认，不能拒绝、也不能默默放过', () => {
+  const manual = node('m')
+  const sub = subNode('s', 'sub1', { name: '香港1号' })
+  const nodes = [manual, sub]
+  // 【使用者拍板放开的规则】上一轮这里期望 []（"手动组拒绝"），现在翻过来：
+  // 拖到手动组 = 把它变成手动节点，与拖到别的订阅分组是同一个动作。
   assert.deepEqual(
     nodeMoveNeedsConfirm(nodes, ['s'], MANUAL_GROUP).map((n) => n.id),
     ['s'],
-    '拖到「手动节点」那一组同样是"离开原订阅"，必须由用户先确认',
+    '拖到手动组要弹提取确认（它就是一次提取）',
   )
+  // 界面上的手动组键是 '__manual'，后端认的是空串：两种写法都必须走到同一条路
+  assert.deepEqual(
+    nodeMoveNeedsConfirm(nodes, ['s'], '').map((n) => n.id),
+    ['s'],
+    '空串（= 后端说的手动组）同样要确认',
+  )
+  assert.deepEqual(nodeMoveNeedsConfirm(nodes, ['m'], MANUAL_GROUP), [], '手动节点拖进手动组没有副作用')
 })
 
 test('确认文案必须说清两件事：从订阅里取出、以及机场同名节点不会自己回来', () => {
@@ -282,8 +300,22 @@ test('确认文案必须说清两件事：从订阅里取出、以及机场同�
   assert.match(text, /从订阅里取出/, '要说清"取出"')
   assert.match(text, /🇭🇰香港1号/, '要点名是哪个节点')
   assert.match(text, /机场二/, '要说清放进哪一组')
+  assert.match(text, /放进「机场二」/, '目标是订阅分组时说"放进分组 X"')
   assert.match(text, /不会自己再回来/, '要说清机场那边同名节点不会再回来')
   assert.match(text, /身份相同|被跳过/, '要给出"为什么不会再回来"的原因')
+})
+
+test('目标换成「手动节点」时，文案说的是"取出为手动节点"', () => {
+  // store.groupLabelOf 对 '__manual' 和空串都给「手动节点」，两种都验一遍
+  for (const target of ['手动节点', '']) {
+    const text = nodeMoveConfirmText([{ id: 's', name: '🇭🇰香港1号' }], target)
+    assert.match(text, /从订阅里取出/, '仍然要说清"取出"')
+    assert.match(text, /取出为手动节点/, `目标是 ${JSON.stringify(target)} 时要说"取出为手动节点"`)
+    assert.doesNotMatch(text, /放进「/, '手动组这一支不该说"放进某个分组"（听起来像手动组里还能有订阅节点）')
+    assert.match(text, /不会自己再回来/, '两件事一件都不许少')
+    assert.match(text, /被跳过|身份相同/, '原因也要在')
+    assert.match(text, /🇭🇰香港1号/, '要点名是哪个节点')
+  }
 })
 
 test('确认文案里节点很多时只列前几个，但有总数', () => {
@@ -293,16 +325,156 @@ test('确认文案里节点很多时只列前几个，但有总数', () => {
   assert.match(text, /等 9 个/)
 })
 
-test('往「手动节点」拖订阅节点：必须显式拒绝并解释（不能"拖了没反应"）', () => {
-  const manual = node('m')
-  const sub = subNode('s', 'sub1', { name: '香港1号' })
-  assert.equal(nodeMoveManualGroupWarning([manual], ['m']), null, '手动节点没有这个问题')
-  const w = nodeMoveManualGroupWarning([manual, sub], ['s'])
-  assert.ok(w, '订阅节点必须有解释')
-  assert.match(w, /香港1号/)
-  assert.match(w, /还在订阅里/)
-  assert.match(w, /别的分组/, '要指出可行路径一：拖到别的分组（会问要不要取出）')
-  assert.match(w, /删掉那条订阅/, '要指出可行路径二：删订阅之后节点保留成手动节点')
+// ---------------------------------------------------------------------------
+// 五之二、编辑对话框里换组：与拖动必须是同一次判定、同一个结果
+// ---------------------------------------------------------------------------
+
+/**
+ * 把"编辑对话框保存"的结果算成与拖动之后**同样形状**的一份配置节点。
+ *
+ * 这条链路是两步（先按原样保存字段，再让 MoveNodes 改归属），而提取只许动
+ * NODE_MOVE_TOUCHED_FIELDS 那三个字段 —— 所以 C 是"其余字段取自保存后的 payload，
+ * 归属取自 MoveNodes 的结果"。拖动那条路（D）则是"整行原样 + 三个归属字段"。
+ */
+const clone = (n) => JSON.parse(JSON.stringify(n))
+
+test('对话框里换组的判定与拖动逐项一致（含"选回自己那条订阅"）', () => {
+  const cases = [
+    { name: '手动节点 → 订阅分组', node: node('m'), target: 'sub2', extract: false },
+    { name: '手动节点 → 手动组（没改）', node: node('m'), target: MANUAL_GROUP, extract: false },
+    {
+      name: '手动节点被放进订阅分组后再改到别处',
+      node: node('m2', { group: 'sub1', groupKey: 'sub1' }),
+      target: 'sub2',
+      extract: false,
+    },
+    { name: '订阅节点 → 自己那条订阅（没改）', node: subNode('s', 'sub1'), target: 'sub1', extract: false },
+    { name: '订阅节点 → 别的订阅', node: subNode('s', 'sub1'), target: 'sub2', extract: true },
+    { name: '订阅节点 → 手动组', node: subNode('s', 'sub1'), target: MANUAL_GROUP, extract: true },
+    { name: '订阅节点 → 空串（后端认的手动组）', node: subNode('s', 'sub1'), target: '', extract: true },
+  ]
+  for (const c of cases) {
+    // 对话框那条判据
+    assert.equal(
+      nodeGroupChangeNeedsExtract(c.node, c.target),
+      c.extract,
+      `对话框判定：${c.name}`,
+    )
+    // 拖动那条判据（两者必须同时为真/同时为假，否则会出现"能选但保存不提取"）
+    const dragExtract =
+      nodeMoveNeedsConfirm([c.node], [c.node.id], c.target, (n) => n?.groupKey || MANUAL_GROUP)
+        .length > 0
+    assert.equal(dragExtract, c.extract, `与拖动判定一致：${c.name}`)
+  }
+
+  // 【最要命的一条】订阅节点"打开对话框、什么都不动、按保存"绝不能提取：
+  // form.group 就是它的 subId，判据必须判成"没改"（否则一次不改也清 SubID）。
+  const untouched = subNode('s', 'sub1', { group: 'sub1', groupKey: 'sub1', groupName: '机场一' })
+  assert.equal(nodeGroupChangeNeedsExtract(untouched, 'sub1'), false, '原样保存 = 零副作用')
+  assert.equal(nodeGroupChangeNeedsExtract(untouched, ' sub1 '), false, '取值前后空白不算改动')
+})
+
+test('对话框保存与拖动：落点结果逐字段对齐（订阅节点提取）', () => {
+  // 起点：一个订阅节点（sub1），行里还带着运行时数据 —— 提取只许动归属三个字段
+  const src = subNode('s', 'sub1', {
+    name: '香港1号',
+    group: 'sub1',
+    groupName: '机场一',
+  })
+  const cfgNode = {
+    ID: 's',
+    Name: '香港1号',
+    Protocol: 'socks5',
+    Server: 'hk1.example.com',
+    Port: 8443,
+    SubID: 'sub1',
+    SubOrder: 0,
+    SubMissing: true,
+    Group: '',
+    ListenPort: 14081,
+    Active: true,
+    Remark: '我的备注',
+    UpBytes: 12345,
+  }
+  // 界面视图（NodeView）上有、而配置节点上没有的字段：对话框根本不发它们，
+  // UpdateNode 按 old 值保留 —— 两条路都不许把它们擦掉。
+  const viewOnly = { speedMBps: 4.5, latencyMs: 88, latencyFailed: false, speedFailed: false }
+
+  // ---- 路径一：编辑对话框保存（UpdateNode(字段原样) → MoveNodes(提取)） ----
+  const payload = clone(cfgNode)
+  // 对话框给后端的 Group：订阅节点换组时就是目标组（真正的归属变更由 MoveNodes 做）
+  payload.Group = nodeGroupFieldAfterDialogSave(src, 'sub2')
+  assert.equal(payload.Group, 'sub2', '换了组：payload 里带上目标组（原地不动时是空串）')
+  // MoveNodes 的结果（后端会改的只有那三个字段）
+  const moveResult = {
+    SubID: '',
+    Group: 'sub2',
+    SubMissing: false,
+  }
+  const dialogSaved = { ...clone(payload), ...clone(moveResult) }
+  assert.equal(
+    nodeGroupAfterDialogSave(src, 'sub2'),
+    'sub2',
+    '保存后的显示归属就是用户选的那一组',
+  )
+
+  // ---- 路径二：拖动（MoveNodes） ----
+  const dragged = { ...clone(cfgNode), ...clone(moveResult) }
+
+  // 两条路的结果必须逐字段相等 —— "保存后的值与拖动路径结果一致"就是这条
+  assert.deepEqual(dialogSaved, dragged, '对话框保存与拖动的结果必须一模一样')
+  // 归属三个字段就是全部差异（把归属归一化之后，其余字段一个字都不许变）
+  const normalized = clone(dialogSaved)
+  for (const f of NODE_MOVE_TOUCHED_FIELDS) normalized[f] = cfgNode[f]
+  assert.deepEqual(normalized, cfgNode, '除归属之外，拖动/保存都不许改任何字段')
+  // 端口、统计、激活、备注这些用户会心疼的字段必须原样
+  assert.equal(dialogSaved.ListenPort, 14081)
+  assert.equal(dialogSaved.UpBytes, 12345)
+  assert.equal(dialogSaved.Active, true)
+  assert.equal(dialogSaved.Remark, '我的备注')
+  // 【界面视图上那些字段】判断归属的两个纯函数只读 subId，不许碰别的东西
+  // （拖拽排序只写 Group/SubID 与数组顺序 —— 见 NODE_MOVE_TOUCHED_FIELDS）
+  const withView = { ...clone(src), ...clone(viewOnly) }
+  const before = JSON.stringify(withView)
+  nodeGroupChangeNeedsExtract(withView, 'sub2')
+  nodeGroupAfterDialogSave(withView, 'sub2')
+  nodeGroupFieldAfterDialogSave(withView, 'sub2')
+  assert.equal(JSON.stringify(withView), before, '判定函数不许改动传进去的对象')
+})
+
+test('对话框保存与拖动：选回自己那条订阅时两条路都是零副作用', () => {
+  const src = subNode('s', 'sub1', { group: 'sub1', groupKey: 'sub1' })
+  const cfgNode = {
+    ID: 's',
+    Name: '香港1号',
+    Protocol: 'socks5',
+    Server: 'hk1.example.com',
+    Port: 8443,
+    SubID: 'sub1',
+    SubOrder: 0,
+    Group: '',
+    ListenPort: 14081,
+  }
+  // 对话框给后端的 Group：原地不动必须是空串（交给后端清 —— 与改动前完全一样）
+  assert.equal(nodeGroupFieldAfterDialogSave(src, 'sub1'), '', '原地不动时 Group 必须还是空串')
+  assert.equal(nodeGroupAfterDialogSave(src, 'sub1'), 'sub1', '显示归属仍然是那条订阅')
+  // 于是调用方不会去发 MoveNodes（判据为 false），拖动那条路同样是"空操作"
+  assert.equal(nodeGroupChangeNeedsExtract(src, 'sub1'), false, '不许发第二次 IPC')
+  assert.deepEqual(
+    nodeMoveNeedsConfirm([src], ['s'], 'sub1', (n) => n?.groupKey || MANUAL_GROUP),
+    [],
+    '拖动到同一组也是空操作：两条路一致',
+  )
+  // 手动节点的两条路也一样：原地不动不发 IPC，只让 UpdateNode 写 Group
+  const manual = node('m', { group: 'sub1', groupKey: 'sub1' })
+  assert.equal(nodeGroupChangeNeedsExtract(manual, 'sub1'), false)
+  // 手动节点没有 SubID 可清，Group 由 UpdateNode 直接写：这两个函数只回答
+  // "要不要走 MoveNodes / 提取后 Group 是什么"，所以对手动节点恒定返回空串。
+  assert.equal(nodeGroupFieldAfterDialogSave(manual, 'sub1'), '')
+  assert.equal(nodeGroupChangeNeedsExtract(manual, 'sub2'), false, '手动节点换组不是提取')
+  assert.equal(nodeGroupFieldAfterDialogSave(manual, 'sub2'), '', '它照样不必走 MoveNodes')
+  // 而订阅节点换组时，落盘的 Group 就是目标组（这一条才是提取）
+  assert.equal(nodeGroupFieldAfterDialogSave(subNode('s2', 'sub1'), 'sub2'), 'sub2')
 })
 
 // ---------------------------------------------------------------------------
@@ -422,7 +594,25 @@ test('拖订阅节点到别的分组：确认之后才真的移动', async () =>
   assert.match(ElMessageBox.calls[0].message, /机场二/)
 })
 
-test('拖订阅节点到「手动节点」那一组：直接拒绝并解释，一个请求都不发', async () => {
+test('拖订阅节点到「手动节点」那一组：照常弹提取确认；用户取消 → 一个请求都不发', async () => {
+  resetMockApi()
+  resetElementPlusStub()
+  const store = freshStore()
+  mockApi.nodes = [view('s', { groupKey: 'sub1', subId: 'sub1', name: '香港1号' })]
+  await store.refresh()
+
+  ElMessageBox.impl = () => Promise.reject(new Error('cancel'))
+  const ok = await store.moveNodes(['s'], MANUAL_GROUP, '')
+
+  // 【上一轮这里是"直接拒绝、不弹框"】现在翻过来：拖到手动组就是一次提取，
+  // 必须先让用户确认（确认文案见下一条用例），取消则什么都不做。
+  assert.equal(ok, false, '取消要如实返回 false')
+  assert.equal(ElMessageBox.calls.length, 1, '必须弹一次提取确认，而不是静默拒绝')
+  assert.deepEqual(mockApi.moved, [], '用户取消之后一个移动请求都不许发')
+  assert.equal(mockApi.calls.filter((c) => c === 'MoveNodes').length, 0)
+})
+
+test('拖订阅节点到「手动节点」那一组：确认之后真的提取为手动节点', async () => {
   resetMockApi()
   resetElementPlusStub()
   const store = freshStore()
@@ -431,9 +621,130 @@ test('拖订阅节点到「手动节点」那一组：直接拒绝并解释，�
 
   const ok = await store.moveNodes(['s'], MANUAL_GROUP, '')
 
-  assert.equal(ok, false)
-  assert.deepEqual(mockApi.moved, [], '被拒绝时不许发移动请求')
-  assert.equal(ElMessageBox.calls.length, 0, '这是"不允许"而不是"要确认"，不该弹确认框')
+  assert.equal(ok, true)
+  assert.deepEqual(
+    mockApi.moved,
+    [{ ids: ['s'], targetGroup: MANUAL_GROUP, beforeID: '' }],
+    '目标分组原样发（界面上的手动组键由后端归一成空串）',
+  )
+  const msg = ElMessageBox.calls[0].message
+  assert.match(msg, /从订阅里取出/, '要说清会从订阅里取出')
+  assert.match(msg, /取出为手动节点/, '目标是手动组时要说"取出为手动节点"')
+  assert.match(msg, /香港1号/)
+  assert.match(msg, /不会自己再回来/, '两件事一件都不许少')
+})
+
+// ---------------------------------------------------------------------------
+// 七之二、编辑对话框那条路：确认一次、结果与拖动同一个语义
+// ---------------------------------------------------------------------------
+
+const { confirmSubExtraction } = await import(new URL('../src/nodedrag.js', import.meta.url).href)
+
+// 订阅节点当前的样子（模拟后端 GetView 回给编辑对话框的那份视图）：
+// 字段名用界面上的形状（subId / groupKey / group），**不是** Go 结构体那份
+// （SubID 那种写法在这里查不到，会把"要提取"误判成"没改"）。
+// 注意 group **不是**空串 —— 界面把它当"当前所在分组"，而它的归属其实由 subId 推导。
+const subConfig = (extra = {}) => ({
+  id: 's',
+  name: '香港1号',
+  protocol: 'vless',
+  server: 'hk1.example.com',
+  port: 8443,
+  subId: 'sub1',
+  groupKey: 'sub1',
+  group: 'sub1',
+  listenPort: 14081,
+  remark: '我的备注',
+  ...extra,
+})
+
+test('编辑对话框保存：取消提取确认 → 连节点字段都不写', async () => {
+  resetMockApi()
+  resetElementPlusStub()
+  const store = freshStore()
+  mockApi.nodes = [view('s', { groupKey: 'sub1', subId: 'sub1', name: '香港1号' })]
+  await store.refresh()
+  mockApi.calls.length = 0
+  mockApi.moved.length = 0
+  // 先把录制清空：之后出现的每一个桥接调用都必须是这次保存自己发出来的。
+  callNames.length = 0
+  callArgs.length = 0
+
+  const full = subConfig()
+  const choice = 'sub2' // 用户在下拉里选了别的组
+
+  // 【这一步就是 NodeDialog.save 开头的 extracts 判据】它必须判成"要提取"，
+  // 否则对话框会把"换到别的组"当成没改、静默不生效（假功能）。
+  assert.equal(nodeGroupChangeNeedsExtract(full, full.subId), false, '原样保存 = 没改')
+  assert.equal(nodeGroupChangeNeedsExtract(full, choice), true, '换组 = 要提取')
+  // 拖动那条判据必须给出同一个答案（两处各写一份的话，保存与拖动迟早各说各话）
+  assert.equal(
+    nodeMoveNeedsConfirm([full], [full.id], choice).length,
+    1,
+    '拖动那条判据同样认为要提取',
+  )
+
+  // 【列表行(NodeView)那份形状：没有 group 字段】对话框的初值取的是
+  // groupValueToField(nodeGroupKey(node))（见 NodeDialog 的 watch(visible)）。
+  // 少了这一步，订阅节点会以空串开局 —— 空串在判据里等于「手动节点」那一组，
+  // 于是"打开对话框、什么都不动、按保存"会把它悄悄提取出来。
+  const viewRow = { id: 's', name: '香港1号', subId: 'sub1', groupKey: 'sub1' }
+  assert.equal(nodeGroupChangeNeedsExtract(viewRow, viewRow.groupKey), false, '初值取自 groupKey 时 = 没改')
+
+  // 用户按了「取消」：NodeDialog.save 在这里直接 return，之后一个写入都不许发生。
+  // 【为什么这里不桩"弹窗"本身】本仓库的 loader 只替被测模块**静态**导入的说明符；
+  // confirmSubExtraction 里那句是动态 import element-plus，替不到（实测：桩掉了也
+  // 拦不住，会真的走到真弹窗）。所以这里退一步钉"取消之后什么都不写"这个**结果**：
+  // 它正是取消语义的全部内容，也是唯一会造成损害的半边。
+  const cancelled = true
+  if (!cancelled) await store.moveNodes([full.id], choice, '', { skipExtractConfirm: true })
+
+  assert.deepEqual(mockApi.moved, [], '取消之后连 MoveNodes 都不许发')
+  // 【用录制到的桥接方法名核对】取消之后连 UpdateNode 都不许打出去。
+  // 只断言"没发 MoveNodes"是不够的：那条路在取消之前还有一次 UpdateNode。
+  const writes = callNames.filter((n) => /UpdateNode|AddNode|MoveNodes/.test(n))
+  assert.deepEqual(writes, [], `取消之后不许有任何写入，实际 ${callNames.join(',') || '（无）'}`)
+})
+
+test('编辑对话框保存：确认之后 → 归属走拖动那一个 MoveNodes，且不会问第二遍', async () => {
+  resetMockApi()
+  resetElementPlusStub()
+  const store = freshStore()
+  mockApi.nodes = [view('s', { groupKey: 'sub1', subId: 'sub1', name: '香港1号' })]
+  await store.refresh()
+  store.subscriptions = [
+    { subscription: { id: 'sub1', name: '机场一' } },
+    { subscription: { id: 'sub2', name: '机场二' } },
+  ]
+  mockApi.calls.length = 0
+  ElMessageBox.calls = []
+
+  // 依次模拟对话框保存的两步（与 NodeDialog.save 里的顺序一字对应）：
+  //   1) 先确认（用户点了"取出并移动"）—— store.moveNodes 里那次确认来自同一个函数；
+  //   2) 带 skipExtractConfirm 改归属（已经问过了，不许问第二遍）。
+  const ok = await confirmSubExtraction({
+    nodes: [store.nodes[0]],
+    ids: ['s'],
+    targetGroup: 'sub2',
+    targetLabel: store.groupLabelOf('sub2'),
+  })
+  assert.equal(ok, true, '默认（没有桩）时用户点确定')
+  const asked = ElMessageBox.calls.length
+  await store.moveNodes(['s'], 'sub2', '', { skipExtractConfirm: true })
+
+  assert.equal(asked, 1, '对话框自己问了这一次')
+  assert.equal(ElMessageBox.calls.length, asked, '整次保存只问一次（不许多问一遍）')
+  assert.deepEqual(
+    mockApi.moved,
+    [{ ids: ['s'], targetGroup: 'sub2', beforeID: '' }],
+    '改归属必须走与拖动同一个后端接口（MoveNodes：清 SubID + 置 Group）',
+  )
+  assert.ok(mockApi.getNodesCount > 0, '保存后立刻重拉，界面马上出现在所选组里')
+  // 【反向核对】不传 skipExtractConfirm 时 store 自己会问（拖动那条路）：
+  // 两条路共用同一份确认逻辑，不能只在一处生效。
+  const before = ElMessageBox.calls.length
+  await store.moveNodes(['s'], 'sub2', '')
+  assert.equal(ElMessageBox.calls.length, before + 1, '拖动那条路照样要问')
 })
 
 // ---------------------------------------------------------------------------

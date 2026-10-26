@@ -13,6 +13,11 @@
  * 所以这里只回答"排到哪个节点前面"（beforeId 为空 = 该组末尾），下标一律由后端
  * 在完整列表上现算。后端 internal/app/nodes.go 的 MoveNodes 注释里说的是同一件事。
  *
+ * 【这个文件现在也管"编辑对话框里换组"】下拉放开成全部分组之后，在对话框里换组与
+ * 把这一行拖到另一组是**同一件事**（后端都是清 SubID 提取）。所以"要不要确认提取"
+ * 与"确认之后落点是什么"这两条判定也收在这里，对话框与 store.moveNodes 共用：
+ * 判据两份的话，两条路的结果迟早不一致（见下面那几个 *AfterDialogSave 纯函数）。
+ *
  * 【没有验到的】这里没有 DOM、没有真实指针：手感、自动滚动的速度、指示线长什么样
  * 都不在这个文件的范围内（见 tests/nodedrag.test.mjs 末尾对组件文本契约的检查）。
  */
@@ -132,12 +137,19 @@ export function resolveNodeDrop(p) {
 }
 
 /**
- * 这次拖动要不要弹"提取确认"。
+ * 这次拖动 / 这次保存要不要弹"提取确认"。
+ *
+ * 【两个调用方】拖动（store.moveNodes）与编辑对话框的「分组」下拉（NodeDialog.vue）。
+ * 两处的判据必须是同一份：否则会出现"拖动会问、保存不问"，而保存那条路同时还写别的
+ * 字段，用户更容易以为只是改了个备注。
  *
  * 【为什么必须是显式确认】把订阅节点拖到别的分组 = 把它**从订阅里取出来**变成手动
  * 节点（后端会清 SubID）。这是不可逆的用户意图变更：取出来之后，机场那边同名节点
  * 不会再自己回来（身份相同，合并时会被当成冲突跳过）。不说清楚就静默改数据，
  * 用户下次会以为"我的节点怎么跑到别的组去了、而且订阅读不到它"。
+ *
+ * 【拖到「手动节点」那一组也算】那是同一个动作的另一半：目标组不同而已，都是提取
+ * （见下面循环里的说明）。
  *
  * 返回需要确认的节点（空数组 = 不用弹）。
  */
@@ -151,6 +163,11 @@ export function nodeMoveNeedsConfirm(nodes, ids, targetGroup, groupIdOf = (n) =>
     const subId = String(n?.subId || '').trim()
     if (!n || !subId) continue
     // 目标与它现在所属的订阅一致 = 只是在订阅内部挪位置，不提取。
+    //
+    // 【拖到「手动节点」那一组同样要确认，所以这里不写特例】使用者拍板放开的规则是
+    // "订阅节点可以拖进手动组，并且真的变成手动节点"——那正是一次提取，与拖到别的
+    // 订阅分组是同一件事。目标为空串（或界面上的 '__manual'）时 subId !== targetGroup
+    // 天然成立，于是走到下面 push。上一轮在这里把手动组拒掉，现在删掉那条路径。
     if (subId === targetGroup) continue
     out.push(n)
   }
@@ -160,7 +177,14 @@ export function nodeMoveNeedsConfirm(nodes, ids, targetGroup, groupIdOf = (n) =>
 /**
  * 提取确认的文案。
  *
- * 必须说清两件事（使用者拍板的原话）：
+ * 【文案要适配两种目标，因为这两种目标说的是两件事】
+ *   - 拖到某个订阅分组：它还是"用户放在这一组里的节点"，只是不再是那条订阅的了
+ *     → 说"放进分组 X（会从订阅取出）"；
+ *   - 拖到「手动节点」那一组：它的归宿就是手动组 → 说"**取出为手动节点**"。
+ *     这两句都不许少：只说"取出"的话，用户不知道它会落到哪个组；
+ *     只说"放进 X"的话，在手动组这一支听起来像"手动组里还能有订阅节点"。
+ *
+ * 无论哪一种，都必须说清使用者拍板的那两件事：
  *   1. 会**从订阅里取出**（不再是那条订阅的节点，订阅刷新不再管它）；
  *   2. 机场那边**同名节点不会自己再回来** —— 身份（协议+服务器+端口+凭据）相同，
  *      合并时会被当成冲突跳过。
@@ -168,8 +192,16 @@ export function nodeMoveNeedsConfirm(nodes, ids, targetGroup, groupIdOf = (n) =>
 export function nodeMoveConfirmText(extracted, targetLabel) {
   const names = extracted.map((n) => n?.name || n?.id || '').filter(Boolean)
   const list = names.length > 6 ? `${names.slice(0, 6).join('、')} 等 ${names.length} 个` : names.join('、')
+  // 【为什么要判空串】手动组在界面上的键是 MANUAL_GROUP（'__manual'），但这里
+  // 不能写死它、也不能写死空串：后端把"手动节点那一组"定义为空串，而调用方
+  // （store.groupLabelOf）对这两种输入都给「手动节点」。所以这里按**标签**判，
+  // 少一处"分组键长什么样"的真相，也就少一处会漂移的地方。
+  const manual = !String(targetLabel || '').trim() || targetLabel === '手动节点'
+  const headline = manual
+    ? `将把 ${extracted.length} 个节点从订阅里取出，取出为手动节点：`
+    : `将把 ${extracted.length} 个节点从订阅里取出，放进「${targetLabel}」：`
   return (
-    `将把 ${extracted.length} 个节点从订阅里取出，放进「${targetLabel}」：\n${list}\n\n` +
+    `${headline}\n${list}\n\n` +
     '取出之后它们就是手动节点了：订阅刷新不会再更新它们，' +
     '而且机场那边同样的节点（协议、服务器、端口、凭据都相同）不会自己再回来 —— ' +
     '合并时身份相同会被跳过。'
@@ -177,34 +209,104 @@ export function nodeMoveConfirmText(extracted, targetLabel) {
 }
 
 /**
- * 用户把订阅节点往「手动节点」那一组拖时，要给出的解释。
+ * 编辑对话框里的「分组」下拉：这次改动要不要确认"会把节点从订阅里取出来"。
  *
- * 【为什么这条要显式拒绝并说清楚，而不是默默什么都不做】手动组的语义就是
- * "SubID 为空的节点"：一个还带着 SubID 的节点被塞进去，界面仍会把它显示在原订阅下
- * （归属由 SubID 推导），而下一次订阅刷新还会拿远端字段刷它、或把它标成"机场已下架"
- * —— 等于后台改写配置。所以后端安全拒绝（见 internal/app 的 MoveNodes）。
- * 但"拖过去没反应"对用户是无法解释的，必须当场说清两条路。
+ * 【为什么对话框必须走同一份判据】下拉现在列的是**全部**组，所以"在对话框里换组"
+ * 与"把这一行拖到另一组"是同一件事：后端都是清 SubID（见 internal/app 的 MoveNodes）。
+ * 判定散成两份的话，迟早出现"拖动会问、保存不问"，而保存那条路更危险 ——
+ * 它同时还写别的字段，用户以为只是改了个备注。
  *
- * 返回 null 表示这次移动不涉及这种节点。
+ * 【为什么"选回它自己所属的那条订阅"要当没改】那个取值与它当前的归属一模一样，
+ * 用户没有表达任何意图；此时若按"订阅节点换组"处理，就会凭空清掉 SubID
+ * （订阅刷新从此不再管它），而界面上一点变化都看不出来。所以这里比的是
+ * **取值 vs 当前 subId**，而不是"它是不是订阅节点"。
+ *
+ * 【'__manual' 与空串都算「手动节点」那一组】后者是后端认的写法，前者是界面上的
+ * 哨兵（见 nodegroup.js）。两者都不等于任何订阅 ID，所以不必特殊处理就会走到"要提取"。
+ *
+ * @returns {boolean} true = 保存前必须先确认（取消则**什么都不保存**）
  */
-export function nodeMoveManualGroupWarning(nodes, ids) {
-  const byId = new Map()
-  for (const n of Array.isArray(nodes) ? nodes : []) byId.set(n.id, n)
-  const blocked = []
-  for (const id of Array.isArray(ids) ? ids : []) {
-    const n = byId.get(id)
-    if (n && String(n.subId || '').trim()) blocked.push(n)
-  }
-  if (!blocked.length) return null
-  const names = blocked.map((n) => n.name || n.id).filter(Boolean)
-  const list = names.length > 3 ? `${names.slice(0, 3).join('、')} 等 ${names.length} 个` : names.join('、')
-  return (
-    `${list} 还在订阅里，不能只靠拖拽就放进「手动节点」：` +
-    '那样它下次订阅刷新会被机场的数据覆盖，或者被标成"已下架"。\n\n' +
-    '要把它变成手动节点，请拖到**别的分组**（会先问你要不要从订阅里取出），' +
-    '或者先在右键菜单里删掉那条订阅（节点会保留成手动节点）。'
-  )
+export function nodeGroupChangeNeedsExtract(node, targetGroup) {
+  const subId = String(node?.subId || '').trim()
+  // 手动节点换组没有副作用：它本来就是手动节点，改的只是 Group 字段。
+  if (!subId) return false
+  return subId !== String(targetGroup ?? '').trim()
 }
+
+/**
+ * 弹一次"从订阅里取出节点"的确认；返回 true = 用户确认，false = 取消（什么都别做）。
+ *
+ * 【为什么这一个函数要同时被对话框与 store.moveNodes 调用】确认的**判据**（哪些节点
+ * 会被取出）与**文案**（取出之后不再跟订阅、机场同名节点不会自己再回来）都只许有一份。
+ * 两处各写一遍的话，对话框里的提示与拖动时的提示会各说各话，而它们说的是同一件事。
+ *
+ * 【为什么动态 import element-plus】真的 element-plus 在导入时就要碰 DOM，
+ * 而本仓库的前端测试设施（node:test）没有 DOM；静态导入会让 nodegroup/nodedrag 这类
+ * 纯函数单测连模块都加载不起来（loader.mjs 只替得掉被测模块自己的导入）。
+ *
+ * @param {object} p
+ *   - nodes        当前节点列表（判据要用它们的 subId）
+ *   - ids          这次要改分组的节点 id
+ *   - targetGroup  目标分组键（'__manual' / 空串 = 手动节点那一组）
+ *   - targetLabel  目标分组的可读名（文案用，来自 store.groupLabelOf）
+ *   - groupIdOf    节点 → 当前分组键（默认读 groupKey，与列表归堆同一份判据）
+ */
+export async function confirmSubExtraction(p) {
+  const groupIdOf = typeof p?.groupIdOf === 'function' ? p.groupIdOf : (n) => n?.groupKey || ''
+  const extracted = nodeMoveNeedsConfirm(p?.nodes, p?.ids, p?.targetGroup, groupIdOf)
+  // 【业务上没有要取出的就一个框都不弹】下面的 import 也要留在这条判断之后：
+  // 纯手动节点的换组不该为了弹不出来的框去多加载一次模块。
+  if (!extracted.length) return true
+  const { ElMessageBox } = await import('element-plus')
+  try {
+    await ElMessageBox.confirm(
+      nodeMoveConfirmText(extracted, p?.targetLabel),
+      '从订阅里取出节点',
+      { type: 'warning', confirmButtonText: '取出并移动', cancelButtonText: '取消' },
+    )
+  } catch {
+    return false // 用户取消：什么都不改
+  }
+  return true
+}
+
+/**
+ * 编辑对话框保存之后，这个节点的分组归属**最终**该落在哪一组。
+ *
+ * 【为什么按 subId 分两支】后端两条写入路径的分工是不一样的：
+ *   - 订阅节点：UpdateNode 里的 normalizeGroupLocked 会**清空**它带回来的 Group
+ *     （订阅节点的归属只能由 SubID 推导，见 internal/config 的 Node.Group），
+ *     所以换组必须走 MoveNodes（提取：清 SubID + 置 Group）；
+ *   - 手动节点：没有 SubID 可清，直接由 UpdateNode 写 Group 即可，不必多一次 IPC。
+ * 这里把这条分工写成纯函数，是为了能直接断言"对话框保存"与"拖动"的落点一致
+ * （见 tests/nodedrag.test.mjs 的对齐用例）。
+ */
+export function nodeGroupAfterDialogSave(node, targetGroup) {
+  const subId = String(node?.subId || '').trim()
+  const target = targetGroup ?? ''
+  if (!subId) return target
+  return nodeGroupChangeNeedsExtract(node, target) ? target : subId
+}
+
+/**
+ * 编辑对话框保存之后，这个节点的分组字段（Go 的 config.Node.Group）该是什么。
+ *
+ * 【为什么单独一条】它与"显示归属"不是一回事：订阅节点留在原订阅时 Group 必须仍是
+ * 空串（GroupKey 只认 SubID），而提取出来之后 Group 才指向目标分组。
+ * 这两条合起来才等价于拖动路径的结果。
+ */
+export function nodeGroupFieldAfterDialogSave(node, targetGroup) {
+  return nodeGroupChangeNeedsExtract(node, targetGroup) ? (targetGroup ?? '') : ''
+}
+
+/**
+ * 一次移动**只允许**动这三个字段（Go 侧 config.Node 的 SubID/Group/SubMissing）。
+ *
+ * 【为什么把清单也写在这里】"移动不能碰别的东西"这条不变量前后端各验一次：
+ * 前端用它把两条路的结果归一化之后逐字段比对，后端用 reflect.DeepEqual 逐字段比对
+ * （见 internal/app/movenodes_test.go）。清单写在纯函数里，两边引用的是同一份名字。
+ */
+export const NODE_MOVE_TOUCHED_FIELDS = ['SubID', 'Group', 'SubMissing']
 
 /**
  * 选中的多行里要不要整批移动。
@@ -219,13 +321,7 @@ export function nodeDragIds(draggedId, _selectedIds) {
   return draggedId ? [draggedId] : []
 }
 
-/**
- * 编辑对话框回传后要保住的分组字段。
- *
- * 【为什么需要它】确认编辑对话框回传的是**整行**还是表单子集，只能看后端：
- * App.UpdateNode 会整体替换一个节点，但**刻意保留**运行时字段（统计、测试结论、
- * CreatedAt…）。分组字段（Group / SubID）必须由对话框带回来（编辑时 GetNode 会把
- * 当前归属一并带回界面 —— 见 nodegroup.js）。这里是给测试与组件共用的一条契约：
- * 拖拽排序只写 Group/SubID 与数组顺序，**从不**写 speedMBps 这类字段。
- */
-export const NODE_MOVE_TOUCHED_FIELDS = ['Group', 'SubID', 'SubMissing']
+// 【这条契约的来历】编辑对话框回传的是**整行**，而 App.UpdateNode 只刻意保留运行时
+// 字段（统计、测试结论、CreatedAt…）。所以分组归属（Group/SubID）必须由对话框带回来
+// （编辑时 GetNode 会把当前归属一并带回界面 —— 见 nodegroup.js）；反过来，任何"移动"
+// 都只许动上面那三个字段，**从不**写 speedMBps 这类字段。

@@ -17,8 +17,12 @@ import {
   groupOptions as buildGroupOptions,
   groupValueToField,
   isSubNode,
+  nodeGroupKey,
   validateGroupChoice,
 } from '../../nodegroup'
+// 换组要不要"从订阅里取出"的确认、以及保存后的落点判定，与拖动共用同一份实现
+// （见 nodedrag.js）。两处各写一份的话，保存与拖动会给出不同的结果。
+import { confirmSubExtraction, nodeGroupChangeNeedsExtract } from '../../nodedrag'
 
 const store = useStore()
 const ui = useUi()
@@ -26,6 +30,7 @@ const actions = useActions()
 
 const dlg = computed(() => ui.nodeDialog)
 const isEdit = computed(() => dlg.value.mode === 'edit')
+const isAdd = computed(() => !isEdit.value)
 const meta = computed(() => store.meta || {})
 
 const visible = computed({
@@ -146,13 +151,12 @@ const frontChoice = computed({
 // ---------------------------------------------------------------------------
 
 /**
- * 这个节点能不能选分组。
+ * 这个节点是不是订阅带进来的。
  *
- * 只有**手动添加的节点**可以：订阅带进来的节点归属由订阅决定，改了也会在下次
- * 订阅刷新时被覆盖回去（见 nodegroup.js 的说明）。判据放在 nodegroup.js 里，
- * 列表归堆、右键菜单与本对话框共用同一份。
+ * 【它现在只影响提示文案，不再影响能不能选】下拉对两种节点都列出全部组：选一个别的组
+ * 就是把它从订阅里取出来（与拖动同一条路径），选回自己那条订阅则等于没改。
  */
-const canPickGroup = computed(() => !isSubNode(form))
+const isSub = computed(() => isSubNode(form))
 
 /** 可选的分组：手动节点那一组 + 各条订阅（顺序与列表一致）。 */
 const groupOptions = computed(() => buildGroupOptions(store.subscriptions, form))
@@ -165,9 +169,25 @@ const groupChoice = computed({
   },
 })
 
-/** 当前所在分组的说明文字，放在选择框旁边（不用长文案占地方）。 */
+/**
+ * 这次保存会不会把节点**从订阅里取出来**。
+ *
+ * 判据放在 nodedrag.js（与拖动同一份）：拿"下拉的取值"与"它当前的 subId"比 ——
+ * 相等就是**没改**（用户只是没动这一项），不等才是要提取。这里绝不能写成
+ * "它是订阅节点就是要提取"：那会让"打开对话框、什么都不动、按保存"把一个订阅节点
+ * 静默变成手动节点。
+ */
+const willExtract = computed(() => nodeGroupChangeNeedsExtract(form, form.group))
+
+/**
+ * 当前所在分组的说明文字，放在选择框旁边（不用长文案占地方）。
+ *
+ * 【为什么订阅节点仍然要有这一句】它的归属不是"用户设过的分组"而是由订阅推导的
+ * （见 internal/config 的 Node.GroupKey），下拉里显示的取值就是它那条订阅 ——
+ * 说清楚"这是跟着订阅来的"，用户才知道改它意味着什么。
+ */
 const groupHint = computed(() => {
-  if (canPickGroup.value) return ''
+  if (!isSub.value) return ''
   const name = String(form.subName || '').trim()
   return name ? `跟随订阅「${name}」` : '跟随订阅'
 })
@@ -208,6 +228,14 @@ watch(visible, async (v) => {
     form.tls = Object.assign(blankForm().tls, copy.tls || {})
     form.tls.alpn = copy.tls?.alpn || []
     form.wireguard = Object.assign(blankForm().wireguard, copy.wireguard || {})
+    // 【下拉的初值必须取"显示归属"】nodegroup 的 groupKey 就是后端算好的显示归属
+    // （订阅节点是它的订阅 ID，手动节点是用户设的组或空串）。为什么不直接用 copy.group：
+    //   1. 列表行是 NodeView，它**没有** group 这个字段（见 internal/app 的 NodeView），
+    //      于是订阅节点会以空串开局 —— 而"空串"在判据里等于「手动节点」那一组，
+    //      用户打开对话框什么都不动、一按保存就会把它**悄悄提取**成手动节点；
+    //   2. 老配置里订阅节点的 Group 字段可能是空的，同一个坑。
+    // 放在最后赋值：上面那句 Object.assign 可能又把空串写回来。
+    form.group = groupValueToField(nodeGroupKey(copy))
   }
   if (!form.transport.network) form.transport.network = 'tcp'
 
@@ -336,19 +364,42 @@ async function save() {
     return
   }
 
+  // 分组在界面上用哨兵值表示"手动组"，下拉里没选时也算手动组（与 groupChoice 的取值一致）。
+  // 校验用**目标取值**：拿 form.group 直接校验的话，"没选任何一项"的空串会被判成非法值。
+  const targetGroup = form.group || MANUAL_GROUP_ID
+  // 【第一步就先问清楚，而且只问一次】选一个别的组 = 把订阅节点从订阅里取出来；
+  // 取消的话**什么都不保存**（连别名、端口这些字段都不写）—— 用户取消一次不可逆的
+  // 意图变更之后，配置必须与他打开对话框之前一模一样。
+  //
+  // 用 form.group 而不是 targetGroup：这个判据必须问"这次要不要提取"，
+  // 手动组在两种写法（'__manual' / 空串）下都不是任何订阅 ID，结论一样。
+  const extracts = !isAdd.value && !!form.subId && nodeGroupChangeNeedsExtract(form, form.group)
+  if (extracts) {
+    const ok = await confirmSubExtraction({
+      nodes: [form],
+      ids: [form.id],
+      targetGroup,
+      targetLabel: store.groupLabelOf(targetGroup),
+    })
+    if (!ok) return // 用户取消：什么都不保存，也不关对话框
+  }
+
   const payload = JSON.parse(JSON.stringify(form))
-  // 分组在界面上用哨兵值表示"手动组"，落盘要写回空串（见 nodegroup.js）。
-  payload.group = groupValueToField(form.group)
-  // 校验放在真正要落盘的取值上：`|| MANUAL_GROUP_ID` 会让"订阅节点 + 空分组"
-  // 被误判成非法值。订阅节点的分组由订阅决定，这里直接不校验也不提交它。
-  if (canPickGroup.value) {
+  // 【分组字段怎么落盘】订阅节点的 Group 由**订阅归属**决定（internal/app 的
+  // normalizeGroupLocked 会把它带回来的值清空），所以：
+  //   - 订阅节点原地不动：交给后端清（保持与改动前完全一样）；
+  //   - 订阅节点换组：这里写目标值，真正的归属变更在下面走 MoveNodes（清 SubID）。
+  // 手动节点直接把 Group 写进去，不需要多一次 IPC。
+  payload.group = isSub.value && !extracts ? '' : groupValueToField(form.group)
+  // 校验放在真正要落盘的取值上。
+  if (isSub.value && !extracts) {
+    // 订阅节点原地不动：分组不受这次保存影响，没什么可校验的
+  } else {
     const err = validateGroupChoice(payload.group || MANUAL_GROUP_ID, groupOptions.value)
     if (err) {
       notify('warning', '分组不可用', err)
       return
     }
-  } else {
-    payload.group = ''
   }
   payload.listenPort = Number(payload.listenPort)
   payload.port = Number(payload.port)
@@ -361,8 +412,18 @@ async function save() {
 
   saving.value = true
   try {
-    if (isEdit.value) await api.updateNode(payload)
-    else await api.addNode(payload)
+    // 【分组归属为什么不在 UpdateNode 里改】internal/app 的 normalizeGroupLocked 会把
+    // 订阅节点带回来的 Group 清成空（它的归属只能由 SubID 推导）—— 如果只靠 UpdateNode，
+    // 订阅节点换组就是"能选、保存后没反应"的假功能。所以先按原样保存所有字段，
+    // 再让**与拖动同一个** MoveNodes 去改归属（提取：清 SubID、置 Group、复位 SubMissing）。
+    const saved = isEdit.value ? await api.updateNode(payload) : await api.addNode(payload)
+    const id = String(saved?.id || form.id || '')
+    // 只有真的换到别的组才多走这一步：原地不动（选了自己那条订阅）必须是零副作用。
+    if (id && nodeGroupChangeNeedsExtract(form, form.group)) {
+      // skipExtractConfirm：上面已经问过了。这里不能问第二遍（用户会以为要操作两次），
+      // 也不能不问 —— 问的那一次必须发生在**任何写入之前**，否则取消就晚了。
+      await store.moveNodes([id], targetGroup, '', { skipExtractConfirm: true })
+    }
     // 把结果一并交出去：浮动窗口模式下要靠它告诉 Go"用户确认了"
     ui.closeNodeDialog({ submitted: true, edit: isEdit.value, name: payload.name })
   } catch (e) {
@@ -419,22 +480,27 @@ const flowOptions = [
         </el-col>
       </el-row>
 
-      <!-- 分组：手动添加的节点可以自己选放在哪一组；订阅带进来的节点归属由订阅决定。
+      <!-- 分组：手动节点与订阅节点都列出**全部**组。订阅节点选一个别的组 = 把它从订阅里
+           取出来（与拖动同一条路径，保存前会弹一次确认）；选回它自己那条订阅则等于没改。
            与「前置节点」同一套写法：哨兵值 + 一个 ? 悬浮说明，不占正文篇幅。 -->
       <el-form-item label="分组">
         <div class="cp-group-row">
-          <el-select v-model="groupChoice" style="width: 240px" :disabled="!canPickGroup">
+          <el-select v-model="groupChoice" style="width: 240px">
             <el-option v-for="o in groupOptions" :key="o.value" :label="o.label" :value="o.value" />
           </el-select>
           <el-tooltip
-            v-if="canPickGroup"
-            content="只列出「手动节点」这一组：手动节点一旦被算进某条订阅，下次订阅刷新就会拿机场的数据刷它、或者把它标成「已下架」。想让手工添加的节点显示在订阅那一栏，请用列表里的右键菜单「移到分组」—— 那样只是换个位置显示，它仍然是手动节点，订阅刷新不会动它"
+            content="手动节点：选哪一组就显示在哪一组（仍是手动节点，订阅刷新不会动它）。订阅节点：选回它自己那条订阅 = 什么都没改；选别的组（含「手动节点」）= 把它从订阅里取出来变成手动节点，保存前会先问一次 —— 取出之后订阅刷新不再更新它，而且机场那边同样的节点不会自己再回来"
             placement="top"
             :show-after="400"
           >
             <span class="cp-tip-icon">?</span>
           </el-tooltip>
-          <span v-else class="cp-dim" style="font-size: 11.5px; white-space: nowrap">{{ groupHint }}</span>
+          <!-- 订阅节点：选回自己那条订阅 = 没改，说清"这一项为什么是它那条订阅"；
+               选了别的组就换成一条警告，让用户在按保存之前就看见这次会取出（保存前还会再问一次） -->
+          <span v-if="willExtract" class="cp-dim" style="font-size: 11.5px; color: var(--cp-warning)">
+            保存后会从订阅里取出
+          </span>
+          <span v-else-if="isSub" class="cp-dim" style="font-size: 11.5px; white-space: nowrap">{{ groupHint }}</span>
         </div>
       </el-form-item>
 

@@ -239,11 +239,15 @@ func (a *App) CloneNode(id string) (config.Node, error) {
 //     订阅节点的显示归属完全由 SubID 推导（见 config.Node.GroupKey），
 //     留着 SubID 它下一帧就跳回原组，而且 mergeSubNodes 会继续把它当订阅节点
 //     去刷远端字段 / 标成"机场已下架"（等于后台改写用户刚做的决定）。
+//  4. 【使用者拍板】`targetGroup == ""`（「手动节点」那一组）与"拖到别的订阅分组"
+//     走**同一条提取路径**，一个字都不特殊：拖过去就等于把它变成手动节点。
+//     所以这里没有"手动组拒绝"这一支 —— 订阅节点进手动组时会被提取，
+//     于是不变量"手动组里没有还带着 SubID 的节点"照样成立（它已经不带了）。
+//     这也是唯一合理的解释：提取出来的节点本来就是手动节点，落到手动组正是它的
+//     归宿（旧实现把这条路安全拒绝掉，逼用户先拖到别的分组再拖回来，纯属绕路）。
 //
 // 非法输入一律**安全拒绝**，不 panic、不半途改一半：
 //   - ids 里出现配置里没有的 id → 整体报错（前端列表与配置不一致时应重拉，而不是猜）；
-//   - ids 全是订阅节点、而目标组是"手动节点"组 → 取不出任何东西，直接返回 nil
-//     （手动组不允许凭空多出一个还带着 SubID 的节点，否则下一次订阅刷新就会把它标记下架）；
 //   - targetGroup 不存在（订阅刚被删、界面拿的是过期列表）→ 按"手动节点那一组"处理
 //     并记一条日志（与 normalizeGroupLocked 同一条判据、同一种处置）。
 func (a *App) MoveNodes(ids []string, targetGroup string, beforeID string) error {
@@ -282,21 +286,11 @@ func (a *App) MoveNodes(ids []string, targetGroup string, beforeID string) error
 		target = ""
 	}
 
-	// 订阅节点移出手动组这条路不存在：手动组里的节点 SubID 必须为空，否则
-	// mergeSubNodes 下次就会拿远端字段刷它、或把它标成"机场已下架"。
-	want := make([]string, 0, len(ordered))
-	for _, id := range ordered {
-		n := a.cfg.Nodes[a.cfg.Index(id)]
-		if target == "" && n.IsSubNode() {
-			a.Logf("「%s」还在订阅里，不能只靠排序就放进「手动节点」：要么拖到别的分组（会从订阅里取出），要么先删掉那条订阅", n.Name)
-			continue
-		}
-		want = append(want, id)
-	}
-	if len(want) == 0 {
-		a.mu.Unlock()
-		return nil
-	}
+	// 【曾经在这里跳过"要移进手动组的订阅节点"，现在不再跳过】那条路走的就是
+	// 下面循环里的提取分支（target == "" 时清 SubID / 清 Group），与拖到别的
+	// 订阅分组完全同一条代码路径 —— 见函数注释第 4 条。这里保持"不筛选"，
+	// 是为了让"提到手动组"与"提取进别的组"不可能再被两套判据分别处理而漂移。
+	want := ordered
 
 	// 【为什么要留一份搬之前的快照】下面要靠它判断"这次到底动了没有"：
 	// 无效/无位移的拖动必须是一个**什么都不写**的空操作（否则每次手抖都会
@@ -397,6 +391,13 @@ func (a *App) MoveNodes(ids []string, targetGroup string, beforeID string) error
 			// 两份顺序真相迟早会打架。
 		default:
 			// 从订阅里取出来（显式动作，界面已确认过）。
+			//
+			// 【为什么"清 SubID 而不是留着"】见函数注释第 3 条：归属由 SubID 推导，
+			// 留着它下一帧就跳回原组，而且 mergeSubNodes 会继续当订阅节点处理。
+			//
+			// 【target == "" 也走这一支，不是特例】提取出来的节点**本来就是手动节点**，
+			// 落到手动组正是它的归宿；这里把 Group 一并清空（而不是只清 SubID），
+			// 才是"干净的手动节点"（Group 非空只对留在某个订阅分组里的手动节点有意义）。
 			a.cfg.Nodes[idx].SubID = ""
 			a.cfg.Nodes[idx].Group = target
 			a.cfg.Nodes[idx].SubMissing = false

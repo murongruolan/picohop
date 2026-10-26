@@ -5,13 +5,17 @@
  * 编辑/新增对话框的「分组」下拉（NodeDialog.vue）、右键菜单的「移到分组」。写在
  * 组件里就只能靠手点验证，而这里恰恰有一处**很容易写反**的规则：
  *
- *   订阅带进来的节点（subId 非空）归属由订阅决定，用户改不了它
- *   （改了会在下次订阅刷新时被覆盖回去，界面分组跟着跳回原处）；
- *   手动添加的节点（subId 为空）才可以由用户选一个分组，并且**只能选手动组**
- *   —— 订阅分组不是不能选，而是选了也留不住：那行一旦被算成某条订阅的节点，
- *   下次刷新就会拿机场的数据去刷它、或者把它标成"已下架"。这条规则在后端
- *   （internal/config 的 SetGroup / GroupKey）有一条一模一样的实现，两边以
- *   测试钉住同一个契约。
+ *   订阅带进来的节点（subId 非空）的归属只由订阅推导；手动添加的节点（subId 为空）
+ *   才可以自己选一个分组。
+ *
+ * 【为什么现在两种节点都能选全部组，以及"选了自己那条订阅"为什么要当没改】
+ * 让订阅节点选一个别的组 = **把它从订阅里取出来**变成手动节点（清 SubID）。
+ * 这件事本身是对的（拖动那条路已经这么做、并且逐条测过了），所以下拉不再禁用、
+ * 也不再把选项砍成一个。但"选回它自己所属的那条订阅"绝不能当成一次改动：
+ * 那个取值与它现在的归属完全一致，用户没表达任何意图，此时若顺手清掉 SubID，
+ * 就是凭空把一个订阅节点变成手动节点 —— 界面上完全看不出来。所以判据是
+ * 拿**取值与当前 subId 比**（见 nodedrag.js 的 nodeGroupChangeNeedsExtract），
+ * 不是"它是不是订阅节点"。
  *
  * 【没有验到的】这里没有 DOM、没有 Element Plus：下拉长什么样、点保存之后
  * 网络请求有没有真的发出去，都不在这个文件的范围内（见 tests/nodegroup.test.mjs
@@ -79,10 +83,6 @@ export function nodeGroupValue(node) {
  */
 export function groupOptions(subscriptions, node) {
   const out = []
-  // 订阅节点没有可选的分组：它的归属由订阅决定。返回空列表让界面直接禁用下拉，
-  // 而不是列出一堆"选了也没用"的选项。
-  if (isSubNode(node)) return out
-
   out.push({ value: MANUAL_GROUP_ID, label: MANUAL_GROUP_LABEL, disabled: false })
 
   const subs = Array.isArray(subscriptions) ? subscriptions.slice() : []
@@ -95,7 +95,12 @@ export function groupOptions(subscriptions, node) {
   }
   norm.sort((a, b) => (a.sort - b.sort) || a.name.localeCompare(b.name))
 
-  const current = nodeGroupValue(node)
+  // 【这里为什么要用 nodeGroupKey 而不是 nodeGroupValue】兜底问的是"下拉里显示的
+  // 那个取值在不在列表里"，而对话框显示的是 nodeGroupKey：订阅节点是它的 subId
+  // （nodeGroupValue 对它恒为空串）。用错了的话，订阅表还没加载完（store 的订阅是
+  // 异步来的，而节点列表可能先到）时兜底项不会补，下拉显示成"没选"，用户一按保存
+  // 就把归属改掉了 —— 正是这一支要防的事。
+  const current = nodeGroupKey(node)
   for (const g of norm) {
     out.push({ value: g.id, label: g.name, disabled: false })
   }

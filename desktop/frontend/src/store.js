@@ -24,8 +24,8 @@ import { fitColumnWidths } from './columnfit'
 // 而纯函数单测全绿）。所以本地一律用这个名字，再导出那行原样留着给别的模块用。
 import { nodeGroupKey, MANUAL_GROUP_ID as GROUP_MANUAL } from './nodegroup'
 // 拖拽排序 / 拖到别的分组的判定（含"这次要不要弹提取确认"）收在 nodedrag.js 里，
-// 与 NodeTable 共用同一份实现（判据写在组件里就只能靠真机点出来）。
-import { nodeMoveNeedsConfirm, nodeMoveConfirmText, nodeMoveManualGroupWarning } from './nodedrag'
+// 与 NodeTable、编辑对话框共用同一份实现（判据写在组件里就只能靠真机点出来）。
+import { confirmSubExtraction } from './nodedrag'
 
 const LS_COLUMNS = 'cp.visibleColumns'
 const LS_COL_ORDER = 'cp.columnOrder'
@@ -760,39 +760,42 @@ export const useStore = defineStore('cp', {
      * 这里**不**做转换：判据只留一处（nodegroup.js 的 groupValueToField 是给
      * 编辑对话框用的，两处各转一次反而容易只改一处）。
      *
+     * 【编辑对话框的「分组」也走这里】它换组时"写别的字段"与"改归属"要分两步
+     * （UpdateNode 那边会把订阅节点的 Group 清掉，见 internal/app 的 normalizeGroupLocked），
+     * 而改归属这一步必须与拖动**同一个语义**：清 SubID、置 Group、复位 SubMissing。
+     * 所以它调的就是这个函数，只把 opts.skipExtractConfirm 置上 —— 确认它在写任何
+     * 东西之前已经问过了（取消则连节点字段都不保存）。
+     *
+     * @param {object} [opts]
+     *   - skipExtractConfirm  调用方**已经问过**提取确认时置 true（编辑对话框那条路：
+     *     它在写任何东西之前就先问了一次，见 NodeDialog.vue 的 save）。不传就得在这里问。
      * @returns {Promise<boolean>} 是否真的发起了移动（false = 用户取消了确认）
      */
-    async moveNodes(ids, targetGroup, beforeId = '') {
+    async moveNodes(ids, targetGroup, beforeId = '', opts = {}) {
       const list = (ids || []).filter(Boolean)
       if (!list.length) return false
-
-      // 【拖到「手动节点」那一组的订阅节点：明确拒绝并解释】手动组的语义是
-      // "SubID 为空的节点"，后端会安全拒绝（理由见 internal/app 的 MoveNodes）。
-      // 但"拖过去没反应"对用户是无法解释的，所以在这里当场说清两条可行路径。
-      if (!targetGroup || targetGroup === GROUP_MANUAL) {
-        const warning = nodeMoveManualGroupWarning(this.nodes, list)
-        if (warning) {
-          notify('warning', '不能这样放进「手动节点」', warning)
-          return false
-        }
-      }
 
       // 【提取确认】目标分组与订阅节点当前所属的订阅不一致时，后端会清空它的 SubID
       // （= 从订阅里取出来变成手动节点）。这是一次不可逆的意图变更，必须先说清楚：
       // 取出来之后订阅刷新不再管它，而且机场那边同样的节点不会自己再回来。
-      const extracted = nodeMoveNeedsConfirm(this.nodes, list, targetGroup, nodeGroupKey)
-      if (extracted.length) {
-        const { ElMessageBox } = await import('element-plus')
-        const targetLabel = this.groupLabelOf(targetGroup)
-        try {
-          await ElMessageBox.confirm(nodeMoveConfirmText(extracted, targetLabel), '从订阅里取出节点', {
-            type: 'warning',
-            confirmButtonText: '取出并移动',
-            cancelButtonText: '取消',
-          })
-        } catch {
-          return false // 用户取消：什么都不改
-        }
+      //
+      // 【拖到「手动节点」那一组同样走这里，不再有"拒绝"分支】使用者拍板放开了
+      // 那条规则：订阅节点拖进手动组就是**一次提取**（后端与拖到别的分组走同一条
+      // 路径，清 SubID / 清 Group）。上一轮在 store 里把这条路拒掉并弹一条警告，
+      // 那是"拖过去没反应"，现在删掉。文案由 nodeMoveConfirmText 按目标自动适配：
+      // 拖到订阅分组说"放进分组 X"，拖到手动组说"取出为手动节点"。
+      //
+      // 【为什么要收成一个共享函数】编辑对话框那条路问的是**同一件事**（同一个判据、
+      // 同一套文案）。两处各写一遍的话，拖动与保存的说法会各说各话。
+      if (!opts.skipExtractConfirm) {
+        const ok = await confirmSubExtraction({
+          nodes: this.nodes,
+          ids: list,
+          targetGroup,
+          targetLabel: this.groupLabelOf(targetGroup),
+          groupIdOf: nodeGroupKey,
+        })
+        if (!ok) return false // 用户取消：什么都不改
       }
 
       await api.moveNodes(list, targetGroup, beforeId)

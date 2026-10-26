@@ -4,13 +4,15 @@
  * 【为什么这些用例值得写】这一块只有一条规则，但它极易写反，而写反之后的
  * 表现是"保存看起来成功了、过一会儿自己变回去"：
  *
- *   订阅带进来的节点（subId 非空）归属由订阅决定，用户改不了；
- *   手动添加的节点（subId 为空）才可以选分组，而后端只接受**真实存在的订阅 ID**
- *   或空串（= 手动节点那一组）。
+ *   手动添加的节点（subId 为空）自己选一个分组，后端只接受**真实存在的订阅 ID**
+ *   或空串（= 手动节点那一组）；
+ *   订阅带进来的节点（subId 非空）的归属只由订阅推导 —— 但**下拉对它也列出全部组**：
+ *   选别的组 = 从订阅里取出来变成手动节点（与拖动同一条路径），选回自己那条订阅 = 没改。
  *
  * 所以用例把三件事分别钉住：
  *   1. 归堆的键：手动节点用它自己的 group（后端给的是 groupKey），没有就是手动组；
- *   2. 可选项：只列出手动组（+ 当前那个可能已删除的分组兜底），订阅节点一个都不列；
+ *   2. 可选项：**两种节点都列出全部组**（手动组 + 各条订阅）—— 上一轮订阅节点一个都不列
+ *      （界面据此禁用下拉），那条规则已经作废，判据搬到 nodedrag.js；
  *   3. 取值转换：界面上的哨兵 __manual 落盘时必须写成空串 —— 存进去就变成一个
  *      永远查不到的订阅 ID，配置校验还会报错。
  *
@@ -93,11 +95,43 @@ test('isSubNode 只看 subId：被放进订阅分组的手动节点仍是手动�
   assert.equal(nodeGroupValue(fromSub('n3', 'sub-a', { group: 'sub-b' })), '')
 })
 
-test('可选项：订阅节点一个都不列，手动节点列出各条订阅', () => {
+test('可选项：两种节点都列出全部组（手动组 + 各条订阅）', () => {
   const subs = [sub('sub-b', '机场B'), sub('sub-a', '机场A')]
 
-  // 订阅节点：空列表（界面据此禁用下拉）
-  assert.deepEqual(groupOptions(subs, fromSub('n1', 'sub-a')), [])
+  // 【订阅节点也列出全部组】下拉放开之后，选一个别的组 = 把它从订阅里取出来；
+  // 选回它自己那条订阅 = 什么都没改（判定见 nodedrag.js 的 nodeGroupChangeNeedsExtract）。
+  // 上一轮这里期望的是空列表（界面据此禁用下拉），现在翻过来。
+  // 顺序按 Sort、再按名字：sub-a 在前（传进来的数组顺序不许影响结果）。
+  const forSub = groupOptions(subs, fromSub('n1', 'sub-a'))
+  assert.deepEqual(
+    forSub.map((o) => [o.value, o.label]),
+    [
+      [MANUAL_GROUP_ID, MANUAL_GROUP_LABEL],
+      ['sub-a', '机场A'],
+      ['sub-b', '机场B'],
+    ],
+    '订阅节点同样列出全部组，且顺序与列表一致',
+  )
+  // 它当前那一项必须在列表里，否则 el-select 会显示成"没选"（用户一保存就把归属改了）
+  assert.ok(
+    forSub.some((o) => o.value === 'sub-a'),
+    '当前所属订阅必须在可选项里，且就是它的显示取值',
+  )
+
+  // 【列表行(NodeView)那份形状：没有 group 字段】后端给列表用的是 NodeView，
+  // 它只有 subId / groupKey / groupName（见 internal/app 的 NodeView）。
+  // 下拉的初值必须取 groupValueToField(nodeGroupKey(node))（NodeDialog 的初始化就是
+  // 这么写的），否则订阅节点会以空串开局 —— 空串等于「手动节点」，用户打开对话框
+  // 什么都不动也会被判成"换了组"，保存时把它悄悄提取出来。
+  const viewRow = fromSub('n9', 'sub-a')
+  delete viewRow.group
+  assert.equal(nodeGroupKey(viewRow), 'sub-a', 'NodeView 的显示归属仍要靠 subId 推出来')
+  assert.equal(groupValueToField(nodeGroupKey(viewRow)), 'sub-a', '它开局的取值就是那条订阅')
+  const viewOpts = groupOptions(subs, viewRow)
+  assert.ok(
+    viewOpts.some((o) => o.value === groupValueToField(nodeGroupKey(viewRow))),
+    '缺 group 字段的列表行也必须有对得上的选项（否则显示成没选）',
+  )
 
   // 手动节点：手动组在最前，其余按 Sort
   const opts = groupOptions([sub('sub-b', '机场B', 2), sub('sub-a', '机场A', 1)], manual('n2'))
@@ -140,7 +174,10 @@ test('可选项：当前分组已不存在时要兜住（否则会显示成没�
   assert.match(last.label, /旧机场/)
   assert.match(last.label, /不存在/)
   // 没有分组名可用时也不能崩
-  const opts2 = groupOptions([], manual('n2', { group: 'gone' }))
+  // 【注意 groupKey 必须给对】兜底问的是"下拉里**显示的**取值"（= nodeGroupKey），
+  // 而不是 nodeGroupValue：订阅节点显示的是它的 subId，而 nodeGroupValue 对它恒为空串。
+  // 少给 groupKey 的话这里会兜到 '手动节点'，用例就没在验它该验的那件事了。
+  const opts2 = groupOptions([], manual('n2', { group: 'gone', groupKey: 'gone' }))
   assert.equal(opts2[1].value, 'gone')
 })
 
@@ -167,6 +204,17 @@ test('保存前校验：能明确说出为什么不行', () => {
     validateGroupChoice('s1', [{ value: 's1', label: 'x', disabled: true }]),
     '这个分组不能作为目标',
   )
+  // 【订阅节点这一支】它当前所属的那条订阅必须在可选项里，于是"打开对话框原样保存"
+  // 不会被判成非法值（那会让用户连改个备注都保存不了）。
+  const subOpts = groupOptions([sub('s1', '机场')], fromSub('n2', 's1'))
+  assert.equal(validateGroupChoice('s1', subOpts), '', '它自己那条订阅始终是合法取值')
+  assert.equal(validateGroupChoice(MANUAL_GROUP_ID, subOpts), '', '手动组也是合法取值（= 提取）')
+  // 后端给的 subId 却查不到订阅记录（脏配置 / 订阅刚被删）：选项里仍要有与当前取值
+  // 对得上的一项，否则下拉会显示成"没选"，用户一按保存就把归属悄悄改掉了。
+  // 【下标是 1 而不是"最后一项"】订阅表为空时列表只有两项（手动组 + 这条兜底）。
+  const goneOpts = groupOptions([], fromSub('n3', 'gone'))
+  assert.equal(goneOpts[1].value, 'gone')
+  assert.equal(validateGroupChoice('gone', goneOpts), '', '兜底项必须能被选中，否则用户卡死在保存不了')
 })
 
 test('契约：对话框与右键菜单确实用上了这套判据', () => {
@@ -177,8 +225,19 @@ test('契约：对话框与右键菜单确实用上了这套判据', () => {
   assert.match(dlg, /import\s*\{[^}]*groupOptions as buildGroupOptions[^}]*\}\s*from\s*'\.\.\/\.\.\/nodegroup'/)
   assert.match(dlg, /isSubNode/)
   assert.match(dlg, /label="分组"/)
-  assert.match(dlg, /:disabled="!canPickGroup"/)
-  assert.match(dlg, /payload\.group = groupValueToField\(form\.group\)/)
+  // 【下拉必须放开成全部组】上一轮这里钉的是 :disabled="!canPickGroup"（订阅节点禁用）。
+  // 现在两种节点都能选，禁用这条路必须彻底删掉 —— 只放开选项而留着 disabled 的话，
+  // 界面看上去还是"订阅节点不能改分组"。
+  assert.doesNotMatch(dlg, /canPickGroup/, '订阅节点禁选这条路必须删干净，不许留下半截')
+  assert.doesNotMatch(dlg, /:disabled="!canPickGroup"/)
+  assert.match(dlg, /groupValueToField\(form\.group\)/)
+  // 【保存与拖动必须同一套判据】对话框不能自己再写一份"是不是订阅节点"的判定，
+  // 那正是最容易分叉的地方（换组的落点见 nodedrag.js 的 nodeGroup*AfterDialogSave）。
+  assert.match(dlg, /nodeGroupChangeNeedsExtract/)
+  assert.match(dlg, /confirmSubExtraction/)
+  // 【保存路径必须复用拖动那一条】提取真的发生，靠的是 store.moveNodes（= 后端 MoveNodes），
+  // 而不是把 Group 塞进 UpdateNode（那条路会被 normalizeGroupLocked 清掉）。
+  assert.match(dlg, /store\.moveNodes\(\[id\], targetGroup, '', \{ skipExtractConfirm: true \}\)/)
 
   const menu = src('../src/components/ContextMenu.vue')
   assert.match(menu, /移到分组/)

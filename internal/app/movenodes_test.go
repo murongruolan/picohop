@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -200,11 +201,10 @@ func TestMoveNodesAppendsWhenBeforeIDMissingOrNotInTargetGroup(t *testing.T) {
 // TestMoveNodesCrossGroupChangesGroup 锁死"拖到别的分组 = 改归属、必要时提取"。
 //
 // 两条不同的规则要一起钉住：
-//   - 手动节点：拖到哪一组就改 Group；
-//   - 订阅节点：拖到**另一条订阅**那一组 = 从原订阅里取出来（清 SubID）；
-//     而拖到「手动节点」那一组是被安全拒绝的（见
-//     TestMoveNodesDropsSubNodeHeadedForManualGroup：手动组里不允许有还带着
-//     SubID 的节点，否则下次订阅刷新会拿远端字段刷它 / 把它标成已下架）。
+//   - 手动节点：拖到哪一组就改 Group（SubID 始终为空）；
+//   - 订阅节点：拖到**另一条订阅**那一组 = 从原订阅里取出来（清 SubID）。
+//     拖到「手动节点」那一组是同一个动作（见
+//     TestMoveNodesExtractsSubNodeIntoManualGroup）。
 func TestMoveNodesCrossGroupChangesGroup(t *testing.T) {
 	subs := []config.Subscription{{ID: "sub1", Name: "机场一"}, {ID: "sub2", Name: "机场二"}}
 	a := moveTestApp(t, subs, []config.Node{
@@ -256,8 +256,9 @@ func TestMoveNodesCrossGroupChangesGroup(t *testing.T) {
 // 于是它会被当成**新增节点**再进来一份，用户刚做的手工节点旁边凭空多出一个双胞胎。
 // 所以刷新之后既要"手工节点还在、还是手动的"，也要"没有多出一个重复行"。
 //
-// 注意移动目标是**另一条订阅那一组**，不是「手动节点」组：手动组里不允许出现
-// 还带着 SubID 的节点，那条路是安全拒绝的（见 TestMoveNodesDropsSubNode…）。
+// 注意移动目标是**另一条订阅那一组**：这是"跨订阅提取"那一条分支。
+// 「手动节点」组走的是同一条提取路径（见 TestMoveNodesExtractsSubNodeIntoManualGroup），
+// 两条分支都必须验。
 func TestMoveNodesExtractSurvivesSubRefresh(t *testing.T) {
 	srv := subServer(t, groupTestSubYAML) // 两个节点：hk1 / jp1
 	a := newSubTestApp(t, nil)
@@ -290,8 +291,8 @@ func TestMoveNodesExtractSurvivesSubRefresh(t *testing.T) {
 		t.Fatal("订阅里没有节点")
 	}
 
-	// 提取：把它放进另一条订阅那一组。没有第二条订阅时，退而用"它自己那条订阅以外的
-	// 手动组"这条路是被拒绝的 —— 所以这里先补一条订阅记录。
+	// 提取：把它放进**另一条订阅**那一组（跨订阅提取这条分支；拖到手动组见另一条用例）。
+	// 直接给它一个不存在的订阅 ID 会被清成手动组，所以这里补一条真实的订阅记录当目标。
 	a.mu.Lock()
 	a.cfg.Subscriptions = append(a.cfg.Subscriptions, config.Subscription{ID: "sub2", Name: "另一条"})
 	a.mu.Unlock()
@@ -506,35 +507,168 @@ func TestMoveNodesUnknownGroupFallsBackToManual(t *testing.T) {
 	mustEq(t, "落到手动组", orderInGroup(a, ""), []string{"b", "a"})
 }
 
-// TestMoveNodesDropsSubNodeHeadedForManualGroup 锁死"手动组里不允许有订阅节点"这条不变量。
+// TestMoveNodesExtractsSubNodeIntoManualGroup 锁死使用者拍板放开的那条规则：
+// **订阅节点可以拖进「手动节点」那一组，并且真的变成手动节点**。
 //
-// 手动组的语义就是"SubID 为空的节点"。一个还带着 SubID 的节点被塞进手动组，
-// 不但界面仍会把它显示在原订阅下（归属由 SubID 推导），下一次订阅刷新还会
-// 拿远端字段刷它、或者把它标成"机场已下架" —— 等于后台改写配置。
-// 正确路径是"拖到别的分组"（会走提取），所以这里安全拒绝。
-func TestMoveNodesDropsSubNodeHeadedForManualGroup(t *testing.T) {
-	subs := []config.Subscription{{ID: "sub1", Name: "机场一"}}
-	a := moveTestApp(t, subs, []config.Node{
-		moveTestNode("a", ""),
-		moveTestSubNode("s1", "sub1", 0), moveTestSubNode("s2", "sub1", 1),
-	})
-	before := configIDs(a)
-	if err := a.MoveNodes([]string{"s1"}, "", ""); err != nil {
-		t.Fatalf("不该报错（这是「取不出来」而不是失败）：%v", err)
+// 上一轮的实现是"安全拒绝"（理由：手动组的定义就是 SubID 为空，带 SubID 的节点进去
+// 下一次订阅刷新就会拿远端字段刷它 / 把它标成已下架）。那条不变量本身没错，错的是
+// 处置方式 —— 拖到手动组本来就是**最自然的一次提取**：提取出来的节点就是手动节点，
+// 落到手动组正是它的归宿。所以现在的行为是：与拖到别的订阅分组走**同一条提取路径**，
+// 不搞特例。
+//
+// 【为什么字段清单要逐个断言，而不是只看 SubID】提取只允许动归属三个字段
+// （SubID / Group / SubMissing）。端口、统计、激活状态、备注、测速结论这些
+// 一旦被顺手清掉，用户看到的就是"拖了一下，我的流量统计和端口都没了"。
+// 这正是 TestMoveNodes 那条注释反复强调的"别把整行发回来改"的同一件事。
+//
+// 【为什么"之后订阅刷新不再碰它"也要在这里验一次】提取的全部风险都集中在刷新那一步：
+// 只清 SubID 的话，机场下次照样提供这个远端入口，合并时可能被当成新增节点再进来一份。
+// 所以这里真的起一个假机场、真的刷新一次，并钉住冲突计数：撞的是同一个 IdentityKey，
+// 合并会跳过它 —— 既不改写这份手工决定，也不会多出一行。
+func TestMoveNodesExtractsSubNodeIntoManualGroup(t *testing.T) {
+	srv := subServer(t, groupTestSubYAML) // 两个节点：香港1号 / 日本1号
+	a := newSubTestApp(t, nil)
+	if _, err := a.ImportSubscription(context.Background(), ImportSubscriptionRequest{URL: srv.URL}); err != nil {
+		t.Fatalf("导入订阅失败：%v", err)
 	}
-	if n := mustNode(t, a, "s1"); n.SubID != "sub1" {
-		t.Fatalf("订阅节点不该被塞进手动组：SubID=%q", n.SubID)
+	subID := a.Subscriptions()[0].Subscription.ID
+	// 【必须先把 id 都记下来】提取之后节点在数组里的位置会变（它被搬到手动组的槽位上），
+	// 再去 a.NodeConfigs()[0] 取"另一个订阅节点"就会取到它自己。
+	var ids []string
+	for _, n := range a.NodeConfigs() {
+		ids = append(ids, n.ID)
 	}
-	mustEq(t, "什么都没动", configIDs(a), before)
+	if len(ids) != 2 {
+		t.Fatalf("假机场应当导入 2 个节点，实际 %d", len(ids))
+	}
+	victim, other := ids[0], ids[1]
 
-	// 手动节点与订阅节点混在一起拖：手动节点照旧生效，订阅节点被跳过
-	if err := a.MoveNodes([]string{"s1", "a"}, "", ""); err != nil {
-		t.Fatalf("移动失败：%v", err)
+	// 【先把它做旧成"有历史"的节点】提取必须只动归属，其它字段一个都不能变。
+	// 这里把"用户会心疼的那些"都填上非零值，下面按整份结构比对。
+	before := mustNode(t, a, victim)
+	before.ListenPort = 14081
+	before.Active = true
+	before.Remark = "我的备注"
+	before.StatsDay, before.UpBytes, before.DownBytes = "2024-01-02", 12345, 67890
+	before.LatencyKind, before.LatencyMs, before.RealMs, before.SpeedMBps = "real", 88, 123, 4.5
+	before.LatencyFailed, before.SpeedFailed = true, true
+	before.TestedAt, before.TestedAddr = before.CreatedAt, "hk1.example.com:8443"
+	a.mu.Lock()
+	a.cfg.Nodes[a.cfg.Index(victim)] = before
+	a.mu.Unlock()
+	before = mustNode(t, a, victim) // 以写回后的实际值为准
+
+	// 拖到「手动节点」那一组（界面上 targetGroup 传的是空串）
+	if err := a.MoveNodes([]string{victim}, "", ""); err != nil {
+		t.Fatalf("拖到手动组不该报错：%v", err)
 	}
-	if n := mustNode(t, a, "s1"); n.SubID != "sub1" {
-		t.Fatalf("订阅节点仍不该被塞进手动组：SubID=%q", n.SubID)
+
+	after := mustNode(t, a, victim)
+	// 归属三个字段：这就是"变成手动节点"的全部内容
+	if after.SubID != "" {
+		t.Fatalf("提取后 SubID 必须为空，实际 %q", after.SubID)
 	}
-	mustEq(t, "只剩手动节点被搬", orderInGroup(a, ""), []string{"a"})
+	if after.Group != "" {
+		t.Fatalf("提取到手动组后 Group 必须为空（干净的手动节点），实际 %q", after.Group)
+	}
+	if after.SubMissing {
+		t.Fatal("提取后不该还带着「机场已下架」标记")
+	}
+	if after.IsSubNode() {
+		t.Fatal("提取之后不该还算订阅节点")
+	}
+	// 界面上归属「手动节点」那一组
+	if after.GroupKey() != "" {
+		t.Fatalf("显示归属应当是手动组（GroupKey 为空串），实际 %q", after.GroupKey())
+	}
+	mustEq(t, "手动组里有它", orderInGroup(a, ""), []string{victim})
+	mustEq(t, "原订阅组里只剩另一个", orderInGroup(a, subID), []string{other})
+
+	// 【除归属之外一个字段都没变】把三个归属字段归一化掉，剩下必须**逐字段相等**。
+	// 用 reflect.DeepEqual 而不是逐个 if：以后 config.Node 新增字段时，
+	// 这条用例会自动把它一起钉住（逐个 if 会静默漏掉新字段）。
+	got := after
+	got.SubID, got.Group, got.SubMissing = before.SubID, before.Group, before.SubMissing
+	if !reflect.DeepEqual(got, before) {
+		t.Fatalf("提取只许改归属三个字段，其余字段一个都不许动：\n之前 %+v\n之后 %+v", before, got)
+	}
+	if after.ListenPort != 14081 || after.UpBytes != 12345 || !after.Active {
+		t.Fatalf("端口/统计/激活状态都被改掉了：%+v", after)
+	}
+
+	// 落盘之后重新 Load：提取是持久化的（重启不会把它塞回订阅）
+	cfg, err := config.Load(a.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := cfg.Index(victim); i < 0 || cfg.Nodes[i].SubID != "" || cfg.Nodes[i].Group != "" {
+		t.Fatalf("落盘的配置里它应当是手动节点：%+v", cfg.Nodes[i])
+	}
+
+	// 【订阅刷新不能再碰它】机场给的还是同一批节点：它撞的是同一个 IdentityKey，
+	// 合并时会被当成冲突跳过 —— 既不改写这份手工决定，也不凭空多出一行。
+	total := len(a.NodeConfigs())
+	rep, err := a.RefreshSubscription(context.Background(), subID)
+	if err != nil {
+		t.Fatalf("刷新订阅失败：%v", err)
+	}
+	refreshed := mustNode(t, a, victim)
+	if refreshed.SubID != "" || refreshed.Group != "" || refreshed.GroupKey() != "" {
+		t.Fatalf("订阅刷新把它又变成了订阅节点：%+v", refreshed)
+	}
+	if !reflect.DeepEqual(refreshed, after) {
+		t.Fatalf("订阅刷新碰了它：\n刷新前 %+v\n刷新后 %+v", after, refreshed)
+	}
+	if rep.Conflicts != 1 {
+		t.Fatalf("提取出来的那个远端入口应当被算作冲突（跳过），实际 conflicts=%d", rep.Conflicts)
+	}
+	if n := len(a.NodeConfigs()); n != total {
+		t.Fatalf("刷新之后节点总数应保持（不该凭空多出一行）：%d，期望 %d", n, total)
+	}
+
+	// 【顺带核对：普通手动节点来回一趟仍然是手动节点】一个 SubID 为空、Group 也为空的
+	// 手动节点，拖到某个订阅分组、再拖回手动组，来回各一次之后不许"被订阅收编"
+	// （它的 SubID 必须始终为空，否则下次订阅刷新就会拿远端字段刷它）。
+	n2 := moveTestNode("manual-1", "")
+	n2.ListenPort = 14999 // 别和上面那个临时填的端口撞（配置校验会查重复端口）
+	a.mu.Lock()
+	a.cfg.Nodes = append(a.cfg.Nodes, n2)
+	a.mu.Unlock()
+	was := mustNode(t, a, n2.ID)
+
+	// 拖进订阅分组：它变成"留在订阅分组里的手动节点"（Group 指向该组、SubID 仍为空）
+	if err := a.MoveNodes([]string{n2.ID}, subID, ""); err != nil {
+		t.Fatalf("拖进订阅分组失败：%v", err)
+	}
+	in := mustNode(t, a, n2.ID)
+	if in.SubID != "" {
+		t.Fatalf("手动节点被拖进订阅分组不该获得 SubID：%q", in.SubID)
+	}
+	if in.Group != subID || in.GroupKey() != subID {
+		t.Fatalf("它应当落在订阅分组里（仍是手动节点）：Group=%q GroupKey=%q", in.Group, in.GroupKey())
+	}
+	// 再拖回手动组
+	if err := a.MoveNodes([]string{n2.ID}, "", ""); err != nil {
+		t.Fatalf("拖回手动组失败：%v", err)
+	}
+	back := mustNode(t, a, n2.ID)
+	if back.SubID != "" {
+		t.Fatalf("来回一趟之后它变成了订阅节点（SubID=%q）—— 这正是要防的那件事", back.SubID)
+	}
+	if back.Group != "" || back.GroupKey() != "" {
+		t.Fatalf("来回一趟之后它应当回到手动组：Group=%q GroupKey=%q", back.Group, back.GroupKey())
+	}
+	if back.IsSubNode() {
+		t.Fatal("来回一趟之后它不该变成订阅节点")
+	}
+	// 除归属之外，其它字段同样一个都不许变
+	went := back
+	went.Group = was.Group
+	if !reflect.DeepEqual(went, was) {
+		t.Fatalf("来回拖动只许改归属：\n之前 %+v\n之后 %+v", was, went)
+	}
+	mustEq(t, "手动组", orderInGroup(a, ""), []string{victim, n2.ID})
+	mustEq(t, "订阅组", orderInGroup(a, subID), []string{other})
 }
 
 // TestMoveNodesNoopWhenNothingMoves 锁死"无效拖动是空操作"。
@@ -567,9 +701,18 @@ func TestMoveNodesNoopWhenNothingMoves(t *testing.T) {
 	if err := a.MoveNodes([]string{"s1"}, "sub1", "s2"); err != nil {
 		t.Fatalf("移动失败：%v", err)
 	}
+	// 订阅节点拖回它自己已经在的那一组（拖到自己前面 = 原位）：同样必须是空操作。
+	// 【为什么这条在"手动组允许提取"之后更要紧】现在拖到手动组会真的提取，
+	// 空操作判据一旦被新规则带偏，用户手一抖就会在**什么都没看见**的情况下丢订阅归属。
+	if err := a.MoveNodes([]string{"s2"}, "sub1", "s2"); err != nil {
+		t.Fatalf("移动失败：%v", err)
+	}
 	mustEq(t, "顺序不变", configIDs(a), []string{"a", "b", "s1", "s2"})
 	if n := mustNode(t, a, "s1"); n.SubID != "sub1" {
 		t.Fatalf("空操作不该提取订阅节点：SubID=%q", n.SubID)
+	}
+	if n := mustNode(t, a, "s2"); n.SubID != "sub1" || n.GroupKey() != "sub1" {
+		t.Fatalf("拖回自己已在的那一组是空操作，不该动它：%+v", n)
 	}
 	if events != 0 {
 		t.Fatalf("空操作不该广播 EventNodes（界面会白重画一次），实际 %d 次", events)
