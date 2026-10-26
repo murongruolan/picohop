@@ -12,6 +12,13 @@ import { useStore } from '../../store'
 import { useUi } from '../../ui'
 import { useActions } from '../../actions'
 import api, { notify } from '../../api'
+import {
+  MANUAL_GROUP_ID,
+  groupOptions as buildGroupOptions,
+  groupValueToField,
+  isSubNode,
+  validateGroupChoice,
+} from '../../nodegroup'
 
 const store = useStore()
 const ui = useUi()
@@ -35,6 +42,11 @@ function blankForm() {
     name: '',
     protocol: 'socks5',
     remark: '',
+    // 分组：存的是 config.Node.Group（订阅 ID，空 = 手动节点那一组）。
+    // 界面上"手动组"用 MANUAL_GROUP_ID 这个哨兵表示 —— 与「前置节点」用
+    // 'direct' 表示直连同一个理由：el-select 会把空字符串当成"没选"，
+    // 于是永远显示占位符，用户看不出当前到底在哪一组。
+    group: '',
     listenHost: '127.0.0.1',
     listenPort: 0,
     listenUsername: '',
@@ -127,6 +139,37 @@ const frontChoice = computed({
   set: (v) => {
     form.front = v === DIRECT ? '' : v
   },
+})
+
+// ---------------------------------------------------------------------------
+// 分组
+// ---------------------------------------------------------------------------
+
+/**
+ * 这个节点能不能选分组。
+ *
+ * 只有**手动添加的节点**可以：订阅带进来的节点归属由订阅决定，改了也会在下次
+ * 订阅刷新时被覆盖回去（见 nodegroup.js 的说明）。判据放在 nodegroup.js 里，
+ * 列表归堆、右键菜单与本对话框共用同一份。
+ */
+const canPickGroup = computed(() => !isSubNode(form))
+
+/** 可选的分组：手动节点那一组 + 各条订阅（顺序与列表一致）。 */
+const groupOptions = computed(() => buildGroupOptions(store.subscriptions, form))
+
+/** 界面上用哨兵值，配置里存空字符串（与 frontChoice 同一套写法）。 */
+const groupChoice = computed({
+  get: () => form.group || MANUAL_GROUP_ID,
+  set: (v) => {
+    form.group = groupValueToField(v)
+  },
+})
+
+/** 当前所在分组的说明文字，放在选择框旁边（不用长文案占地方）。 */
+const groupHint = computed(() => {
+  if (canPickGroup.value) return ''
+  const name = String(form.subName || '').trim()
+  return name ? `跟随订阅「${name}」` : '跟随订阅'
 })
 
 /** 把 candidate 当前置，是否会绕回正在编辑的这个节点。 */
@@ -294,6 +337,19 @@ async function save() {
   }
 
   const payload = JSON.parse(JSON.stringify(form))
+  // 分组在界面上用哨兵值表示"手动组"，落盘要写回空串（见 nodegroup.js）。
+  payload.group = groupValueToField(form.group)
+  // 校验放在真正要落盘的取值上：`|| MANUAL_GROUP_ID` 会让"订阅节点 + 空分组"
+  // 被误判成非法值。订阅节点的分组由订阅决定，这里直接不校验也不提交它。
+  if (canPickGroup.value) {
+    const err = validateGroupChoice(payload.group || MANUAL_GROUP_ID, groupOptions.value)
+    if (err) {
+      notify('warning', '分组不可用', err)
+      return
+    }
+  } else {
+    payload.group = ''
+  }
   payload.listenPort = Number(payload.listenPort)
   payload.port = Number(payload.port)
   payload.alterId = Number(payload.alterId) || 0
@@ -362,6 +418,25 @@ const flowOptions = [
           </el-form-item>
         </el-col>
       </el-row>
+
+      <!-- 分组：手动添加的节点可以自己选放在哪一组；订阅带进来的节点归属由订阅决定。
+           与「前置节点」同一套写法：哨兵值 + 一个 ? 悬浮说明，不占正文篇幅。 -->
+      <el-form-item label="分组">
+        <div class="cp-group-row">
+          <el-select v-model="groupChoice" style="width: 240px" :disabled="!canPickGroup">
+            <el-option v-for="o in groupOptions" :key="o.value" :label="o.label" :value="o.value" />
+          </el-select>
+          <el-tooltip
+            v-if="canPickGroup"
+            content="只列出「手动节点」这一组：手动节点一旦被算进某条订阅，下次订阅刷新就会拿机场的数据刷它、或者把它标成「已下架」。想让手工添加的节点显示在订阅那一栏，请用列表里的右键菜单「移到分组」—— 那样只是换个位置显示，它仍然是手动节点，订阅刷新不会动它"
+            placement="top"
+            :show-after="400"
+          >
+            <span class="cp-tip-icon">?</span>
+          </el-tooltip>
+          <span v-else class="cp-dim" style="font-size: 11.5px; white-space: nowrap">{{ groupHint }}</span>
+        </div>
+      </el-form-item>
 
       <!-- 端口：刻意排在协议参数之前 -->
       <el-form-item label="本地代理端口" required>

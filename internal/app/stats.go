@@ -99,6 +99,17 @@ type NodeView struct {
 	SubName    string `json:"subName"`
 	SubOrder   int    `json:"subOrder"`
 	SubMissing bool   `json:"subMissing"`
+	// GroupKey 是这个节点**显示时**归到哪个分组：订阅 ID，或空串（手动节点那一组）。
+	//
+	// 【为什么后端算好再给界面】分组判据有两处（订阅节点看 SubID、手动节点看
+	// 用户设的 Group），把它放在 config.Node.GroupKey 里算一次，界面就不必自己
+	// 判断"这行是哪种节点"。GroupName 是查好的分组名，省得前端再 join 一次订阅表
+	// —— 与 SubName 同一个理由。
+	//
+	// 【注意它是**显示归属**，不是"这行是不是订阅节点"】手动节点被用户放进某个
+	// 订阅分组时，GroupKey 非空而 SubID 仍为空（它依旧是手动节点，订阅刷新不动它）。
+	GroupKey  string `json:"groupKey"`
+	GroupName string `json:"groupName"`
 	// PortPending 为真表示这个订阅节点"还没分配本地端口"（点启用/激活才分配）。
 	// 界面靠它在端口列显示「未分配」，而不是显示一个会误导人的 0。
 	PortPending bool `json:"portPending"`
@@ -201,6 +212,11 @@ func (a *App) Nodes() []NodeView {
 			v.SubOrder = n.SubOrder
 			v.SubMissing = n.SubMissing
 		}
+		// 显示分组：订阅节点跟着订阅走，手动节点看用户设过的归属（可为空 = 手动组）。
+		// 订阅名查不到时留空，界面会退回"按 n.subName/分组名"的兜底显示，
+		// 而不是凭空造一个名字 —— 这里只报事实。
+		v.GroupKey = n.GroupKey()
+		v.GroupName = subNames[v.GroupKey]
 		v.PortPending = n.PortPending()
 		out = append(out, v)
 	}

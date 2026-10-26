@@ -15,6 +15,9 @@ import {
   normalizeColumnOrder,
 } from './columns'
 import { fitColumnWidths } from './columnfit'
+// 分组判据（手动节点可以让用户自己选分组；订阅节点跟着订阅走）收在 nodegroup.js 里，
+// 列表归堆、对话框的下拉、右键菜单的「移到分组」三处共用同一份实现。
+import { nodeGroupKey } from './nodegroup'
 
 const LS_COLUMNS = 'cp.visibleColumns'
 const LS_COL_ORDER = 'cp.columnOrder'
@@ -29,10 +32,10 @@ const LS_LIST_SCROLL = 'cp.listScrollTop'
 /**
  * "手动节点"那一组的固定 ID。
  *
- * 订阅节点的 subId 是订阅 ID，手动节点没有 subId —— 用这个常量把它们归到一组，
- * 避免和真实订阅 ID 撞名（订阅 ID 是后端生成的随机串，不可能等于这个带下划线的名字）。
+ * 判据与它的取值都搬到了 nodegroup.js（列表归堆、对话框下拉、右键菜单三处共用），
+ * 这里保留这个名字再导出一次，别的模块照旧从 store 引用即可。
  */
-export const GROUP_MANUAL = '__manual'
+export { MANUAL_GROUP_ID as GROUP_MANUAL } from './nodegroup'
 
 /**
  * 展开的组里**默认只渲染**这么多个节点。
@@ -262,19 +265,19 @@ export const useStore = defineStore('cp', {
       }
 
       for (const n of state.nodes) {
-        const key = n.subId || GROUP_MANUAL
+        const key = nodeGroupKey(n)
         let g = byId.get(key)
         if (!g) {
           // 订阅记录还没拉到（或已被删）：按节点自带的分组名临时建一组，
           // 别让这些节点在界面上凭空消失。
-          g = { id: key, name: n.subName || '订阅', isManual: false, sub: null, total: 0, nodes: [] }
+          g = { id: key, name: n.groupName || n.subName || '订阅', isManual: false, sub: null, total: 0, nodes: [] }
           groups.push(g)
           byId.set(key, g)
         }
         g.total++
       }
       for (const n of state.visibleNodes) {
-        const g = byId.get(n.subId || GROUP_MANUAL)
+        const g = byId.get(nodeGroupKey(n))
         if (g) g.nodes.push(n)
       }
       return groups

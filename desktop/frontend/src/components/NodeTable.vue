@@ -676,9 +676,15 @@ function onRowContextMenu(row, column, ev) {
     return
   }
   store.selectForContext(row)
-  // 菜单贴着鼠标位置，但要防止贴边溢出
+  // 菜单贴着鼠标位置，但要防止贴边溢出。
+  //
+  // 【这两个常数是"估高"而不是实测】菜单高度随内容变化（单/多选、测试中、
+  // 全局节点、现在的「移到分组」各会多出或少掉几项）。刻意**往大了估**：
+  // 估小了会让贴底的菜单伸到窗口外面、最后几项点不到；估大了只是鼠标在低处
+  // 右键时菜单被抬得比必要的高一点，代价小得多。菜单项高 30px、分隔线 11px，
+  // 全展开约 15 项 —— 440 是给它留了余量。
   const menuW = 216
-  const menuH = 396
+  const menuH = 440
   const x = Math.min(ev.clientX, window.innerWidth - menuW - 8)
   const y = Math.min(ev.clientY, window.innerHeight - menuH - 8)
   ui.openContextMenu(Math.max(8, x), Math.max(8, y), row)

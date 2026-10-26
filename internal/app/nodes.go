@@ -30,6 +30,10 @@ func (a *App) AddNode(n config.Node) (config.Node, error) {
 	if n.StatsDay == "" {
 		n.StatsDay = config.Today()
 	}
+	// 分组归属也要在写入路径上校验并归一化（理由同上面那句：Validate 是只读的
+	// 读路径，不会替我们把非法值挡在配置之外）。新增的节点必然是手动节点
+	// （SubID 为空，订阅节点只由 mergeSubNodes 产生），所以这里一定能设。
+	n.Group = a.normalizeGroupLocked(n)
 	// 【审查 #28】名字必须在锁内定：uniqueNameLocked 要读整份节点表。
 	// 而下面自动分配端口时**必须放锁**去探测，所以这里要先把"名字是不是
 	// 自动生成的"记下来 —— 放锁期间别的节点可能抢走同一个默认名字，
@@ -131,6 +135,9 @@ func (a *App) UpdateNode(n config.Node) (config.Node, error) {
 	// 编辑对话框可能把监听地址清空、或送来一个空协议；补默认值是**写路径**的活
 	// （Validate 已改成只读，不会再替我们补，见 config.NormalizeNode）。
 	a.cfg.NormalizeNode(&n)
+	// 分组归属也走一次写入路径的校验：对话框给的就是权威值（编辑时 GetNode 会把
+	// 当前归属一并带回界面），不存在的分组在这里被清成"手动节点"。
+	n.Group = a.normalizeGroupLocked(n)
 	// 保留运行时才知道的字段，避免编辑一次就把统计和最近使用时间清空
 	n.CreatedAt = old.CreatedAt
 	n.StatsDay = old.StatsDay
@@ -295,6 +302,37 @@ func (a *App) CountNodes() int {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return len(a.cfg.Nodes)
+}
+
+// normalizeGroupLocked 校验并归一化一个节点的分组归属，返回可以落盘的取值。
+//
+// 必须在**已持写锁**的前提下调用：它要查订阅表（a.cfg.Subscriptions）。
+//
+// 【为什么非法值清成"手动节点"而不是报错】两条写入路径都在改一个**已经存在**的
+// 节点：分组刚被删掉时（界面拿的是过期列表），为此把整次编辑/保存拒掉，用户会
+// 卡在"改个备注都保存不了"，而报错内容与他想做的事毫无关系。清成手动节点之后
+// 这一行换了组，他立刻能在界面上看见，比一个错误弹窗更清楚。
+//
+// 【为什么"订阅已停用（Disabled）"仍然算合法目标】停用只是不自动更新，那条分组
+// 和它的节点都还在列表里；把它排除掉等于"用户想把节点收进某个分组，却因为那个
+// 分组不自动更新而做不到"。
+func (a *App) normalizeGroupLocked(n config.Node) string {
+	// 【订阅带进来的节点一律不接受手动分组】它的归属由 SubID 推导（见
+	// config.Node.GroupKey），允许设置的话下次订阅刷新会把它覆盖回推导值，
+	// 界面上的分组就会自己跳回原处 —— "看起来保存成功、过一会儿又变回来"
+	// 是最难解释的一种。所以这里直接把字段清成空：它永远只跟着订阅走。
+	if !n.HasGroup() {
+		return ""
+	}
+	g := strings.TrimSpace(n.Group)
+	// 【判据只在这里写一次】"分组存不存在"在前端也有一份同样的实现
+	// （desktop/frontend/src/nodegroup.js），两边以测试钉住同一个契约；
+	// 后端这一份才是权威：界面传什么都不能绕过它。
+	if a.cfg.FindSubscription(g) == nil {
+		a.Logf("节点「%s」要放入的分组不存在（%s），已放回「手动节点」那一组", n.Name, g)
+		return ""
+	}
+	return g
 }
 
 // ------------------------------------------------------------------

@@ -591,6 +591,15 @@ func (c *Config) Validate() []Issue {
 		// 已挪到写入路径的 NormalizeNode。校验本身不需要它：
 		// 下游真正决定监听地址的是 ListenHostEffective，它对空值有 fail-closed 兜底。
 
+		// 分组归属
+		//
+		// 只查"用户显式设过的那个分组还在不在"：空了会让人以为节点丢了。
+		// 判据用 Node.HasGroup —— 订阅节点上的 Group 是脏数据（它的归属由 SubID
+		// 推导），在这里报出来只会是噪音。
+		if n.HasGroup() && c.FindSubscription(n.Group) == nil {
+			add(scope, "group", "所属分组已不存在（可能这条订阅已被删除）")
+		}
+
 		// 前置引用
 		kind := n.FrontKind()
 		if kind != FrontDirect && kind != FrontGlobal {

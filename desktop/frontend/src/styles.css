@@ -419,6 +419,42 @@ html.dark .cp-tag {
   background: var(--cp-border);
 }
 
+/*
+ * 「移到分组」的子菜单：贴在父项**左侧**展开（父项要 position: relative，
+ * 子菜单是绝对定位的；这里的 right 是相对父项，所以它出现在父项左边）。
+ *
+ * 【为什么朝左】父菜单的坐标是按"右边缘离窗口不超过 8px"钳住的
+ * （见 NodeTable.onRowContextMenu），也就是它多半待在屏幕右半边 —— 子菜单朝右
+ * 展开必然被窗口切掉大半。朝左则是用父菜单自己占掉的那块地方，位置一定够。
+ *
+ * 【为什么不用 Element Plus 的 el-sub-menu】这一份菜单本来就是手写的
+ * （见 ContextMenu.vue 开头：需要"在鼠标位置弹出、贴边不溢出、点任意处即关"），
+ * 混进一个组件库的子菜单会让关闭行为出现两套。
+ */
+.cp-menu-item.has-sub {
+  position: relative;
+}
+.cp-menu.is-sub {
+  right: calc(100% - 4px);
+  top: -6px;
+  min-width: 190px;
+  max-width: 320px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+/* 子菜单里的说明行：只解释"为什么有些节点不跟着移动"，不是可点的菜单项 */
+.cp-menu-note {
+  padding: 4px 9px 6px;
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+  white-space: normal;
+}
+/* 当前所在分组用 ✓ 标出，其它项留出等宽占位，让文字左边对齐 */
+.cp-menu-icon-gap {
+  display: inline-block;
+  width: 1em;
+}
+
 /* --------------------------------------------------------------------------
  * 通知的样式在 components/Notifications.vue 里（自己实现的，没用
  * element-plus 的 ElNotification —— 同一 tick 连发多条时它会重叠）。
@@ -1070,6 +1106,18 @@ body.cp-float-window .el-overlay-dialog {
 
 /* 端口输入：数字 + 随机按钮 贴在一起 */
 .cp-port-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+/*
+ * 分组选择：下拉 + 一个「?」说明（或"跟随订阅"提示）并排。
+ * 与上面的端口行同一种布局：说明贴着控件，而不是被 100% 宽的下拉推到行尾 ——
+ * 推到行尾之后它离控件很远，看不出是在解释哪一个字段。
+ */
+.cp-group-row {
   display: flex;
   align-items: center;
   gap: 8px;

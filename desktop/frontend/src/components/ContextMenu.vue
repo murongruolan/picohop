@@ -8,13 +8,15 @@
  * 两种菜单共用同一份坐标与开关状态（ui.contextMenu）：
  * 节点菜单（node）与订阅组头菜单（group）—— 同时只可能有一个开着。
  */
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   Aim,
   Bottom,
+  Check,
   CopyDocument,
   Delete,
   Edit,
+  FolderOpened,
   Link,
   Odometer,
   Refresh,
@@ -31,6 +33,7 @@ import { useStore } from '../store'
 import { useUi } from '../ui'
 import { useActions } from '../actions'
 import api, { notify } from '../api'
+import { groupOptions as buildGroupOptions, groupValueToField, isSubNode } from '../nodegroup'
 
 const store = useStore()
 const ui = useUi()
@@ -116,6 +119,122 @@ const doResetStats = run(async () => {
     notify('error', '清零失败', String(e?.message || e))
   }
 })
+
+// ------------------------------------------------------------------
+// 移到分组
+// ------------------------------------------------------------------
+
+/**
+ * 右键的都是哪些节点（右键时 store.selectForContext 已经把选区/右键行定好了）。
+ */
+const menuNodes = computed(() => {
+  const sel = store.selectedNodes
+  if (sel.length) return sel
+  return node.value ? [node.value] : []
+})
+
+/**
+ * 选中的节点里，有哪些是"分组可以由用户决定"的（手动添加、未被订阅接管）。
+ *
+ * 【为什么只对这类节点开口】订阅节点的归属由它自己的订阅决定：把它移到别处，
+ * 后端在下次订阅刷新时会把归属覆盖回推导值，界面上的分组于是自己跳回原处。
+ * 与其提供一个"看起来能用、过一会儿自己变回去"的入口，不如说清楚为什么不能。
+ */
+const movableNodes = computed(() => menuNodes.value.filter((n) => !isSubNode(n)))
+const hasSubNode = computed(() => menuNodes.value.some((n) => isSubNode(n)))
+
+const moving = ref(false)
+/** 子菜单（移到分组）是不是展开着。 */
+const moveOpen = ref(false)
+
+// 菜单一关就把子菜单收掉：它是个"就地展开"的面板，留着展开态会在下次右键
+// 时先闪一下展开的样子。
+watch(
+  () => menu.value.open,
+  (open) => {
+    if (!open) moveOpen.value = false
+  },
+)
+
+/**
+ * 这些节点当前共同处在哪一组（不一致时返回空串 = "多种"）。
+ *
+ * 【为什么按 groupKey 比，而不是按 Group 字段】界面上的当前分组有两个来源
+ * （后端算好的 groupKey；手动节点上那个 Group 字段），两处分别比对容易得出
+ * "看起来在两个组"的错结论。groupKey 是后端给的权威显示归属，这里只认它。
+ */
+const commonGroupName = computed(() => {
+  const vals = new Set(movableNodes.value.map((n) => String(n.groupKey || '').trim()))
+  if (vals.size !== 1) return ''
+  const key = [...vals][0]
+  if (!key) return '手动节点'
+  return String(node.value?.groupName || movableNodes.value[0]?.groupName || '').trim()
+})
+
+/**
+ * 能移进的目标分组。
+ *
+ * 【为什么把"当前这一组"也列出来】它能让用户看清"现在在哪一组" —— 一个只有
+ * 其它分组的菜单，反而看不出当前位置；这一项标成不可点并带一个 ✓。
+ */
+const moveTargets = computed(() => {
+  const cur = commonGroupName.value
+  return buildGroupOptions(store.subscriptions, node.value).map((o) => {
+    // 以"名字"为判据而不是取值：groupOptions 里手动组的取值是前端哨兵
+    // （__manual），而后端给的 groupKey 是空串，两者永远比不相等。
+    const isCurrent = !!cur && o.label === cur
+    return { ...o, disabled: isCurrent, current: isCurrent }
+  })
+})
+
+/**
+ * 把所选节点移到一个分组。
+ *
+ * 【为什么逐个 UpdateNode 而不是新造一个后端接口】写入路径只有一条（App.UpdateNode）：
+ * 新开一个"批量改分组"的口子，就意味着端口校验、运行中重启、落盘、emit 这些
+ * 必须再实现一遍，迟早与主路径分叉。这里代价只是 N 次 IPC，而 N 是用户手选的几个。
+ *
+ * 【为什么每次都用 api.getNode 取最新配置】store.nodes 是**视图**（NodeView），
+ * 拿它去 UpdateNode 会把没带上的字段清掉；配置只能整份写回，所以先取整份。
+ */
+async function moveNodesToGroup(target) {
+  if (moving.value || !target) return
+  const list = movableNodes.value
+  if (!list.length) {
+    notify('warning', '这些节点不能改分组', '它们的归属由各自的订阅决定，请改订阅本身')
+    return
+  }
+  moving.value = true
+  let done = 0
+  const failures = []
+  for (const n of list) {
+    try {
+      const full = await api.getNode(n.id)
+      // 界面上的"手动节点"那一组用哨兵值表示，落盘要写回空串（见 nodegroup.js）。
+      full.group = groupValueToField(target)
+      await api.updateNode(full)
+      done++
+    } catch (e) {
+      failures.push(`「${n.name}」：${String(e?.message || e)}`)
+    }
+  }
+  moving.value = false
+  // 【为什么失败要逐条报出来】分组不存在（例如那条订阅刚被删掉）是这条链路上
+  // 最可能的失败原因，而后端会明确说明。全量成功才提示"已移动"，否则用户会
+  // 以为都成功了。
+  if (failures.length) {
+    notify('error', '部分节点没能移动', failures.join('\n'))
+  } else if (done > 0) {
+    notify('success', '已移到分组', done > 1 ? `${done} 个节点` : node.value?.name || '')
+  }
+  if (done > 0) await store.refresh()
+}
+
+const doMoveToGroup = (target) =>
+  run(async () => {
+    if (target?.disabled) return
+    await moveNodesToGroup(target?.value)
+  })
 
 // ------------------------------------------------------------------
 // 组头（订阅）菜单
@@ -281,6 +400,37 @@ const doGroupDelete = (alsoNodes) =>
     <div class="cp-menu-item" @click="doUnassignPorts">
       <el-icon><Remove /></el-icon>
       <span>端口置于未分配</span>
+    </div>
+
+    <!-- 移到分组：只有"手动添加的节点"能进来 —— 订阅节点的归属由订阅决定，
+         移了也会在下次订阅刷新时被覆盖回去。用一个就地展开的子菜单，而不是
+         再弹一个对话框：这里的动作就是"挑一个目标"，多一层确认只会更慢。
+         订阅节点那一侧不加悬浮说明：.is-disabled 会把指针事件整个关掉
+         （见 styles.css），挂在它里面的 tooltip 永远弹不出来。 -->
+    <div
+      class="cp-menu-item has-sub"
+      :class="{ 'is-disabled': !movableNodes.length }"
+      @mouseenter="moveOpen = !!(movableNodes.length && moveTargets.length)"
+      @mouseleave="moveOpen = false"
+    >
+      <el-icon><FolderOpened /></el-icon>
+      <span>移到分组</span>
+      <span class="cp-menu-key">›</span>
+
+      <div v-if="moveOpen" class="cp-menu is-sub" @click.stop>
+        <div v-if="hasSubNode" class="cp-menu-note">订阅带进来的节点不跟着移动</div>
+        <div
+          v-for="o in moveTargets"
+          :key="o.value"
+          class="cp-menu-item"
+          :class="{ 'is-disabled': o.disabled }"
+          @click="o.disabled ? null : doMoveToGroup(o)"
+        >
+          <el-icon v-if="o.current"><Check /></el-icon>
+          <span v-else class="cp-menu-icon-gap" />
+          <span class="cp-ellipsis">{{ o.label }}</span>
+        </div>
+      </div>
     </div>
 
     <div class="cp-menu-sep" />

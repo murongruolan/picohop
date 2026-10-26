@@ -277,6 +277,19 @@ func (a *App) DeleteSubscription(id string, alsoNodes bool) error {
 				a.cfg.Nodes[k].SubMissing = false
 			}
 		}
+		// 手动节点里"被用户放进这条订阅分组"的那些也要放回手动组：那条分组
+		// 马上就不存在了，留着这个 ID 会让它们挂在一条死路径上（界面只能怀疑
+		// 自己的分组表）。这些节点本身不动 —— 用户手工建的节点只是换个组。
+		//
+		// 【为什么不需要再判 alsoNodes】这一段就在 !alsoNodes 分支里；为真时订阅节点
+		// 已经连同订阅一起被删掉，没有旧归属可清。上面那段刚把订阅节点的 SubID 清空，
+		// 不存在"同一次清理要跑两遍"的问题：那种节点的 Group 本来就该是空的
+		// （SetGroup 不接受订阅节点），真有残留也一并清掉才是对的。
+		for k := range a.cfg.Nodes {
+			if a.cfg.Nodes[k].Group == id {
+				a.cfg.Nodes[k].Group = ""
+			}
+		}
 	}
 	a.mu.Unlock()
 
