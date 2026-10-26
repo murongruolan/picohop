@@ -65,7 +65,9 @@ if (-not $NoBuild -or -not (Test-Path $Exe)) {
     Push-Location $Root
     & npm --prefix (Join-Path $Root 'desktop\frontend') run build
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "前端构建失败" }
-    # Vite 会清空 dist，占位文件要补回来，否则 //go:embed all:frontend/dist 找不到文件
+    # Vite 会清空 dist，占位文件要补回来，否则 //go:embed all:frontend/dist 找不到文件。
+    # 正常路径由 vite.config.js 的 keepDistPlaceholder 插件负责（构建收尾自己写回），
+    # 这里与 build.ps1 / check.ps1 一样是零成本兜底。
     New-Item -ItemType File -Force (Join-Path $Root 'desktop\frontend\dist\.keep') | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path $Exe -Parent) | Out-Null
     & go build -tags "production" -trimpath -buildvcs=false `

@@ -93,6 +93,9 @@ if ($buildGui) {
         if ($LASTEXITCODE -ne 0) { Pop-Location; throw "前端构建失败" }
         # Vite 每次构建都会清空 dist，占位文件要补回来，
         # 否则下次 go build ./... / go test ./... 会因为 //go:embed 找不到文件而失败。
+        # 正常路径其实由 vite.config.js 的 keepDistPlaceholder 插件负责（构建收尾自己写回，
+        # 见 desktop/frontend/tests/keepdist.test.mjs）；这里是零成本的兜底，
+        # 防的是"插件被改坏/被删掉"时整片 go vet / go test 编译不过。
         New-Item -ItemType File -Force (Join-Path $desktop 'frontend\dist\.keep') | Out-Null
         Pop-Location
     }

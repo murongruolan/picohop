@@ -23,8 +23,29 @@ if ($LASTEXITCODE -ne 0) { $failed += 'go vet 失败' }
 Write-Host '[check] 前端构建（vite）…'
 Push-Location 'desktop/frontend'
 & npm run build 2>&1 | Select-Object -Last 3 | Out-Host
-    New-Item -ItemType File -Force (Join-Path $PSScriptRoot '..\desktop\frontend\dist\.keep') | Out-Null
 $feCode = $LASTEXITCODE
+# ---------------------------------------------------------------------------
+# 兜底补回 embed 占位文件（dist/.keep）。
+#
+# 【为什么这层兜底要保留】主力机制已经是 vite.config.js 里的 keepDistPlaceholder
+# 插件（构建收尾自己写回 .keep，见 desktop/frontend/tests/keepdist.test.mjs）。
+# 但 //go:embed all:frontend/dist 要求"至少一个文件"是**硬约束**：
+# 万一插件哪天被改坏/删掉（或将来别的构建工具接手前端），这里少补一次，
+# 代价就是接下来 go vet / go test 整片编译不过 —— 而补一次的成本是零。
+# 相反方向的误伤也没有：dist 在构建前刚被清空过，不存在"删掉真产物"的风险。
+# 所以这里保留了"插件负责正常路径、脚本负责兜住最坏情况"的双保险。
+#
+# 【不让兜底掩盖插件失效】下面这条检查在插件没写出 .keep 时**会显式警告**：
+# 兜底照旧补上（本次检查不会因此变红），但"插件坏了"这件事在输出里可见，
+# 不会被静默吞掉。真正的回归拦截交给 tests/keepdist.test.mjs。
+# ---------------------------------------------------------------------------
+# 【正确的路径是 dist/.keep，不是 .keep】这段代码此刻的工作目录是 desktop/frontend
+# （上面 Push-Location 过），占位文件在 dist\ 里。写成 '.keep' 会永远判为"不存在"——
+# 于是这条检查天天误报插件失效，反而把插件真正的健康状态掩盖掉（本文件曾一度这么写）。
+if (-not (Test-Path 'dist/.keep' -PathType Leaf)) {
+    Write-Warning 'vite 构建收尾没有留下 dist/.keep（keepDistPlaceholder 插件没生效？）；本次由 check.ps1 兜底补回，插件应当自己完成这件事'
+}
+New-Item -ItemType File -Force (Join-Path $PSScriptRoot '..\desktop\frontend\dist\.keep') | Out-Null
 Pop-Location
 if ($feCode -ne 0) { $failed += '前端构建失败' }
 
