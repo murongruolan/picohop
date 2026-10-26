@@ -140,6 +140,61 @@ func startSSE(peer net.Conn, chunkSize, chunks int, interval time.Duration) *sse
 	}
 }
 
+// waitActiveConnCount 等到进程级活动连接数精确等于 want。
+//
+// 【为什么不能直接断言 ActiveConnCount() == 1】活动连接表是**进程级**的
+// （connlog.go 的 activeConns），登记与摘除分别发生在 handler 的 ServeClient
+// 协程里。上一个用例即使已经等到 ServeClient 返回，它的摘除动作与下面这句断言
+// 之间仍然隔着一次调度：乱序跑（-shuffle=on）时偶发地会把上一个用例还没摘掉的
+// 登记项算进来，表现成"应当有 1 条，实际 3 条"、"结束时应当为空，实际 2 条"。
+//
+// 【为什么不改成 >= 1】>= 那种改法是**削弱断言**：它同时放过了"幽灵记录"
+// （该摘的没摘）。这里改成"等到期望值"，调用方给出的是**基线 + 本用例应有的条数**，
+// 断言强度不变（多一条、少一条都会红），而且不再依赖别的用例跑完了没有。
+func waitActiveConnCount(t *testing.T, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if got := ActiveConnCount(); got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("活动连接数没到期望值：期望 %d，实际 %d", want, ActiveConnCount())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// activeConnBaseline 记下"本用例开始时进程级活动连接表里已有的条数"。
+//
+// 不能只读一次：如果上一个用例的登记项还差一次调度才摘掉，读到的就是虚高的基线，
+// 后面的"基线 + 1"会永远等不到。所以先等计数在一段静默期内不再变化再定基线，
+// 这样它要么已经把别人的残留算进去（后面也按同一基线比），要么等到它摘干净。
+func activeConnBaseline(t *testing.T) int {
+	t.Helper()
+	const (
+		quiet    = 50 * time.Millisecond
+		maxWait  = 2 * time.Second
+		pollEach = 5 * time.Millisecond
+	)
+	var last = ActiveConnCount()
+	stableSince := time.Now()
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		time.Sleep(pollEach)
+		now := ActiveConnCount()
+		if now != last {
+			last = now
+			stableSince = time.Now()
+			continue
+		}
+		if time.Since(stableSince) >= quiet {
+			return last
+		}
+	}
+	return ActiveConnCount()
+}
+
 // TestRelayCountsBytesWhileStreaming 是关键回归用例：
 // 模拟 SSE（一条连接持续 3 秒、每 100ms 吐一小块），断言
 //
@@ -152,6 +207,10 @@ func startSSE(peer net.Conn, chunkSize, chunks int, interval time.Duration) *sse
 // 【为什么第 2 条的等号能成立】中继只在一处累加下行：`remote.Read` 成功之后。
 // 每一次 Read 恰好消耗对端 Write 的那一块，所以累计值 == 对端写入总量。
 func TestRelayCountsBytesWhileStreaming(t *testing.T) {
+	// 【为什么记基线】活动连接表是进程级的；这条用例跑了整整 3 秒，中间任何
+	// "上一个用例还没摘干净"的残留都会让下面的精确计数断言偶发变红（乱序跑时
+	// 就抓到过）。断言写成"基线 + 本用例那 1 条"，强度与原来的 == 1 / == 0 相同。
+	baseActive := activeConnBaseline(t)
 	client, srv := clientConnPair(t)
 	pipeRemote, peer := net.Pipe()
 	t.Cleanup(func() { _ = pipeRemote.Close(); _ = peer.Close() })
@@ -214,16 +273,22 @@ func TestRelayCountsBytesWhileStreaming(t *testing.T) {
 	}
 
 	// 连接面板：这条连接在传输期间就应当在活动表里，且已有字节。
-	if n := ActiveConnCount(); n != 1 {
-		t.Fatalf("传输期间活动连接表里应当有 1 条，实际 %d", n)
+	if n := ActiveConnCount(); n != baseActive+1 {
+		t.Fatalf("传输期间活动连接表里应当有 %d 条（基线 %d + 本用例 1 条），实际 %d",
+			baseActive+1, baseActive, n)
 	}
 	live := LiveConnStats()
-	if len(live) != 1 {
-		t.Fatalf("实时计数应当只有 1 条连接，实际 %d", len(live))
+	if len(live) != baseActive+1 {
+		t.Fatalf("实时计数应当只有 %d 条连接（基线 %d + 本用例 1 条），实际 %d",
+			baseActive+1, baseActive, len(live))
 	}
 	var liveUp, liveDown int64
+	// 取下行字节最大的那一条 = 本用例这条正在吐数据的连接；基线上可能残留的
+	// 空闲连接下行为 0，不会被误选。
 	for _, v := range live {
-		liveUp, liveDown = v[0], v[1]
+		if v[1] >= liveDown {
+			liveUp, liveDown = v[0], v[1]
+		}
 	}
 	if liveUp != 0 {
 		t.Fatalf("这是下行流，上行不应当有字节：%d", liveUp)
@@ -261,9 +326,9 @@ func TestRelayCountsBytesWhileStreaming(t *testing.T) {
 	if min := int64(chunkSize * chunks / 3); sent < min {
 		t.Fatalf("用例本身没跑够（只发了 %d 字节，至少应有 %d）：断言没有意义", sent, min)
 	}
-	if n := ActiveConnCount(); n != 0 {
-		t.Fatalf("连接结束后活动表应当为空，实际 %d 条（幽灵记录）", n)
-	}
+	// 【为什么用"增量回到 0"而不是直接 == 0】活动连接表是进程级的，这条断言
+	// 原来的绝对写法在乱序跑时会把别的用例尚未摘掉的登记项算成自己的幽灵记录。
+	waitActiveConnCount(t, baseActive, 2*time.Second)
 }
 
 // TestRelayCountsWholeBlockWhenWriteFails 锁死"连接中途出错时已传字节仍要计入"。
@@ -374,6 +439,10 @@ func TestRelayCountsUpstreamToClient(t *testing.T) {
 // 断言：传输期间这条连接已经登记在活动表里、且连接分账在涨；收尾后
 // 下行总量 == 上游实际写出的响应体字节数。
 func TestHTTPForwardRegistersConnectionAndCountsWhileStreaming(t *testing.T) {
+	// 与 TestRelayCountsBytesWhileStreaming 同理：活动表是进程级的，记下基线
+	// 再要求"基线 + 本用例那 1 条"的精确相等，既不受别的用例残留影响，
+	// 也不放过自己的幽灵记录。
+	baseActive := activeConnBaseline(t)
 	// 假上游：handler 侧的连接交给我们，另一头当"响应慢慢吐的服务器"。
 	upConn, srvConn := clientConnPair(t)
 	st := &Stats{}
@@ -425,9 +494,9 @@ func TestHTTPForwardRegistersConnectionAndCountsWhileStreaming(t *testing.T) {
 	}
 
 	// 连接必须**在传输期间**就已经登记（trackConn 在进函数时就登记）。
-	if n := ActiveConnCount(); n != 1 {
-		t.Fatalf("HTTP 转发路径在传输期间应当登记 1 条活动连接，实际 %d "+
-			"（这条路径以前从不调 trackConn，连接面板里完全没有它）", n)
+	if n := ActiveConnCount(); n != baseActive+1 {
+		t.Fatalf("HTTP 转发路径在传输期间应当登记 %d 条活动连接（基线 %d + 本用例 1 条），实际 %d "+
+			"（这条路径以前从不调 trackConn，连接面板里完全没有它）", baseActive+1, baseActive, n)
 	}
 
 	// 等到分账真的涨起来
@@ -464,9 +533,8 @@ func TestHTTPForwardRegistersConnectionAndCountsWhileStreaming(t *testing.T) {
 	if got := st.Down.Load(); got != writer.sent() {
 		t.Fatalf("HTTP 转发下行总量与上游写出的字节不一致：统计 %d，上游写出 %d", got, writer.sent())
 	}
-	if n := ActiveConnCount(); n != 0 {
-		t.Fatalf("连接结束后活动表应当为空，实际 %d 条（幽灵记录 —— finish 没在所有分支上跑）", n)
-	}
+	// 同理：只要求"本用例这一条摘干净了"，而不是要求整张进程级表恰好为空。
+	waitActiveConnCount(t, baseActive, 2*time.Second)
 }
 
 // TestRelayConcurrentConnectionsKeepSeparateCounters 锁死并发多连接不串味：
@@ -474,6 +542,10 @@ func TestHTTPForwardRegistersConnectionAndCountsWhileStreaming(t *testing.T) {
 // 同时也不会互相污染链路总账。
 func TestRelayConcurrentConnectionsKeepSeparateCounters(t *testing.T) {
 	const conns = 4
+	// 【为什么记基线】活动连接表是进程级的：断言"全部结束后恰好为 0"在乱序跑时
+	// 会把**别的用例**尚未摘掉的登记项算成自己的，表现成"应当为空，实际 2 条"。
+	// 基线 + 增量仍然是精确相等，只是把"别人欠的账"排除在外。
+	baseActive := activeConnBaseline(t)
 	st := &Stats{}
 
 	results := make([]int64, conns)
@@ -548,7 +620,7 @@ func TestRelayConcurrentConnectionsKeepSeparateCounters(t *testing.T) {
 	if got := st.Down.Load(); got != want {
 		t.Fatalf("并发连接的总账对不上：统计 %d，各连接写出合计 %d", got, want)
 	}
-	if n := ActiveConnCount(); n != 0 {
-		t.Fatalf("全部结束后活动表应当为空，实际 %d 条", n)
+	if n := ActiveConnCount(); n != baseActive {
+		t.Fatalf("全部结束后应当回到基线 %d 条（幽灵记录会留在这里），实际 %d 条", baseActive, n)
 	}
 }

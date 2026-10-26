@@ -560,8 +560,18 @@ func TestRouteErrorIsReportedOverHTTP(t *testing.T) {
 //
 // 【为什么必须去掉端口】规则值写的是域名，不带端口；连端口一起送去匹配的话，
 // "example.com" 这条规则永远命不中 "example.com:443"。
+//
+// 【为什么这条用例必须自带一个**本机**假上游（原来是真去拨 www.example.com）】
+// 原来的写法让这条用例真的去连公网上的 www.example.com:443，而它的等待上限还是
+// 假出口 recordingUpstream 给的 1 秒：冷启动时 DNS + TCP 握手只要凑不满这 1 秒，
+// 直连出口就在 socksConnect 里超时，客户端拿到 rep=0x04 —— 报出来的却是
+// router_test.go:573 的"SOCKS5 请求被拒"，看起来像路由没被调用（其实路由已经
+// 被调用过了，只是第一步拨号失败）。整包跑时恰好快一点，于是"整包绿、单独红"。
+// 换句话说它依赖的是**外网可达 + 手速**这种不存在于仓库里的共享状态。
+// 现在路由把出口指定成本机的 gate 假上游：不碰网络、每次都在毫秒级返回，
+// 单独跑、乱序跑、没网也一样绿；断言一条都没放松（主机仍必须**不带端口**）。
 func TestRouteSeesTargetHostWithoutPort(t *testing.T) {
-	rec := &targetRecordingRouter{targets: make(chan string, 8)}
+	rec := &targetRecordingRouter{targets: make(chan string, 8), dialed: make(chan struct{}, 8)}
 	h := &Handler{
 		Name:     "规则口",
 		Front:    NewFront(config.Front{Type: config.FrontTypeDirect}),
@@ -580,6 +590,14 @@ func TestRouteSeesTargetHostWithoutPort(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("路由没有被调用")
+	}
+	// 第二道保险：路由把出口指定成了本机假上游，那么"这次拨号真的走到了假上游"
+	// 就说明链路在本地闭环了（顺带证明路由的决定真的被用上了）。收在这条用例里，
+	// 是因为前面的 socksDialThrough 已经等过应答，这里的值必然就绪。
+	select {
+	case <-rec.dialed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("路由指定的假上游没有被拨号")
 	}
 	// HTTP CONNECT 那条路同样
 	c2 := dialHTTPConnect(t, addr, "www.example.com:8443")
@@ -600,28 +618,65 @@ func dialHTTPConnect(t *testing.T, proxyAddr, target string) net.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 目标故意是一个连不上的地址：这条用例只关心"路由收到了什么"，
+	// 目标同样交给 gate 假上游：这条用例只关心"路由收到了什么"，
 	// 所以只要请求发出去了就行（成败由 Router 的返回值决定）。
 	_, _ = c.Write([]byte("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"))
 	return c
 }
 
-// targetRecordingRouter 把每次被问到的目标记下来。
+// targetRecordingRouter 把每次被问到的目标记下来，并把出口指定成**本机**的 gate 假上游。
 //
 // 【为什么 targets 必须在构造时就建好、而且方法必须用指针接收者】
 // Handler.Router 是一个接口字段：把**值**赋进去会复制一份结构体，于是
 // "写进通道"与"从 rec.targets 读"看的是两个不同的字段（一个是 nil）——
 // 表现就是这条用例莫名地被拒（Route 里往 nil 通道丢弃式写入是安全的，
 // 但测试永远等不到值）。指针 + 预先建好的通道才是"同一份通道"。
-type targetRecordingRouter struct{ targets chan string }
+//
+// 【为什么 Route 要显式给出出口】路由一旦被真的问过（这条用例要证明的就是
+// 这件事），接下来就必须有一条能立刻连上的链路 —— 否则第一步拨号会去碰真网络，
+// 那正是这条用例原来"单独跑必红"的原因。dialGateUpstream 是纯本机的。
+type targetRecordingRouter struct {
+	targets chan string
+	dialed  chan struct{}
+}
 
 func (r *targetRecordingRouter) Route(_ context.Context, target string) (RouteDecision, error) {
 	select {
 	case r.targets <- targetHost(target):
 	default:
 	}
-	return RouteDecision{Direct: true, Label: "直连"}, nil
+	return RouteDecision{
+		Upstream: &dialGateUpstream{dialed: r.dialed},
+		Front:    NewFront(config.Front{Type: config.FrontTypeDirect}),
+		Label:    "本机假上游",
+	}, nil
 }
+
+// dialGateUpstream 是"记账 + 本机闭环"的假出口：它记一笔"自己被拨过"，再回一条
+// net.Pipe 连接，因此连它的调用方**毫秒级**就能拿到成功应答。
+type dialGateUpstream struct{ dialed chan struct{} }
+
+func (g *dialGateUpstream) Start(context.Context, Front) error { return nil }
+func (g *dialGateUpstream) Stop() error                        { return nil }
+func (g *dialGateUpstream) Dial(context.Context, Front, string) (net.Conn, error) {
+	select {
+	case g.dialed <- struct{}{}:
+	default:
+	}
+	client, server := net.Pipe()
+	// 假上游必须把另一端也读掉：中继会往这里写数据，没人读就会把写方堵住。
+	go func() {
+		_, _ = io.Copy(io.Discard, server)
+		_ = server.Close()
+	}()
+	return client, nil
+}
+func (g *dialGateUpstream) DialUDP(context.Context, Front) (UDPChannel, error) {
+	return nil, ErrUDPUnsupported
+}
+func (g *dialGateUpstream) SupportsUDP() bool          { return false }
+func (g *dialGateUpstream) Describe() string           { return "本机假上游" }
+func (g *dialGateUpstream) DialTimeout() time.Duration { return 3 * time.Second }
 
 // ---------------------------------------------------------------------------
 // 路由器替身
