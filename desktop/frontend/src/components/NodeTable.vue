@@ -39,6 +39,14 @@ import {
 } from '../columns'
 import { isColumnDragStart } from '../columndrag'
 import { SORTABLE_KEYS, activeSort, nextSortState, sortRows } from '../nodesort'
+import {
+  canDragRows,
+  isNodeDragStart,
+  resolveNodeDrop,
+  rowDropZone,
+} from '../nodedrag'
+import { nodeGroupKey } from '../nodegroup'
+import { notify } from '../api'
 import { Refresh, Top } from '@element-plus/icons-vue'
 import NodeCell from './NodeCell.vue'
 
@@ -546,6 +554,402 @@ function onHeaderDragCancel() {
 }
 
 // ------------------------------------------------------------------
+// 节点行拖拽（换顺序 / 拖到别的分组）
+// ------------------------------------------------------------------
+/**
+ * 【抓手为什么是"悬停才出现的 ⠿"，而不是长按、也不是新增一列】
+ *   - 长按被投诉过（列头那个"长按 260ms"已经删掉）：按下之后分不清有没有捏住，
+ *     而且捏住了还要等。所以抓手是**看得见的东西**，按住它就等于开始拖，
+ *     门槛只有位移（见 nodedrag.js 的 isNodeDragStart）。
+ *   - 新增一列会牵动列目录、列宽自适应、列顺序归一化与一堆契约测试，
+ *     所以把手放在「别名」单元格里（见 NodeCell.vue 的 cp-grip）。
+ *
+ * 【为什么抓手本身的 pointerdown 要 preventDefault】不拦的话浏览器会顺手开始
+ * 文本选择：按住抓手往右拖，别名会被选成一片蓝。preventDefault 在 pointerdown 上
+ * 是允许的（它不会取消后续的 click 派发，只是阻止默认的"开始选择/原生拖放"）。
+ */
+const dragState = {
+  id: '',
+  pointerId: -1,
+  startX: 0,
+  startY: 0,
+  x: 0,
+  y: 0,
+  active: false,
+  // 【照搬列拖拽那套守卫】这次手势已经被"拖动"消费掉了，随后浏览器补出来的那次
+  // click 必须被吞掉（行上单击是选中、双击是编辑、组头点击是展开）。它是一个
+  // 布尔位、只在**下一次 pointerdown** 时清掉，而不是用定时器去猜 click 何时到达
+  // （理由见列拖拽那段注释）。
+  settledDrag: false,
+}
+
+/**
+ * 拖动中的视觉状态。用 ref 是因为它要驱动**整张表**的重渲染（行类名、抓手状态）——
+ * 与列拖拽不同（那个只改 DOM 类名）。表体每秒都会被 stats 刷新重建，
+ * 靠 DOM 引用记状态一定会丢（见 R12）。
+ */
+const nodeDrag = ref({ id: '' })
+
+/**
+ * 表头排序生效时**一律不许拖**（使用者的第 4 条）。
+ *
+ * 【为什么】表头排序是纯视图（nodesort.js 每次从基准顺序重排、不落盘），
+ * 而拖拽改的是基准顺序。两者同时生效时，用户看着一份排过序的列表去拖，
+ * 改的却是另一份顺序 —— "我明明把它放在第一个，怎么还在第八个"。
+ * 所以排序生效时抓手根本不渲染（连"拖了没反应"都不会发生）。
+ */
+const canDrag = computed(() => canDragRows(active.value))
+
+/** 某一行的节点对象（从**完整**节点表取，不是只有当前可见的那几行）。 */
+const nodeById = computed(() => {
+  const m = new Map()
+  for (const n of store.nodes) m.set(n.id, n)
+  return m
+})
+
+/** 拖拽的插入指示线（横线）。与列拖拽的竖线同一个做法：挂 body、用视口坐标。 */
+let dropRowLine = null
+/** 当前被高亮的组头行（"放进这个组"）。 */
+let dropGroupTr = null
+
+function showRowLine(x, y, width) {
+  if (!dropRowLine) {
+    dropRowLine = document.createElement('div')
+    dropRowLine.className = 'cp-node-dropline'
+    document.body.appendChild(dropRowLine)
+  }
+  dropRowLine.style.left = `${x}px`
+  dropRowLine.style.top = `${y}px`
+  dropRowLine.style.width = `${width}px`
+  dropRowLine.style.display = 'block'
+}
+
+function hideDropMarkers() {
+  if (dropRowLine) dropRowLine.style.display = 'none'
+  if (dropGroupTr) {
+    dropGroupTr.classList.remove('cp-drop-group')
+    dropGroupTr = null
+  }
+}
+
+function highlightGroupRow(groupId) {
+  const el = groupTrOf(groupId)
+  if (dropGroupTr === el) return
+  if (dropGroupTr) dropGroupTr.classList.remove('cp-drop-group')
+  dropGroupTr = el
+  if (dropGroupTr) dropGroupTr.classList.add('cp-drop-group')
+}
+
+/**
+ * 取某个节点行的 tr。
+ *
+ * 【为什么要按 id 现查，而不是在 pointerdown 时把 tr 存下来】表体每秒都会被
+ * stats 事件替换重建（store.refresh），存下来的 DOM 引用会变成一张已经不在文档里的
+ * 旧表 —— 对它加类名什么都不会发生，看起来就是"拖到一半高亮没了"。
+ * 每次现查一定跟得上（行数不多，querySelector 足够快）。
+ *
+ * 【为什么不靠 data-* 属性】tr 是 Element Plus 渲染的，我们插不进自定义属性；
+ * 好在这张表是行数有限的分组树（默认全折叠时只有十来个组行），逐行读它的 row 对象
+ * 完全够快。
+ */
+function rowTrOf(id) {
+  const root = scroller()
+  if (!root || !id) return null
+  for (const tr of root.querySelectorAll('tr.el-table__row')) {
+    if (rowOf(tr)?.id === id) return tr
+  }
+  return null
+}
+
+function groupTrOf(groupId) {
+  const root = scroller()
+  if (!root) return null
+  for (const tr of root.querySelectorAll('tr.cp-group-row')) {
+    if (rowOf(tr)?.group?.id === groupId) return tr
+  }
+  return null
+}
+
+/**
+ * 指针命中了哪一行。
+ *
+ * 表体是 .el-scrollbar__wrap，行是里面的 tr.el-table__row / tr.cp-group-row；
+ * 组行整行横跨所有列（span-method），所以点它任何位置都算命中组头。
+ */
+function hitRowAt(clientY) {
+  const root = scroller()
+  if (!root) return null
+  const rows = root.querySelectorAll('tr.el-table__row, tr.cp-group-row')
+  for (const tr of rows) {
+    const rect = tr.getBoundingClientRect()
+    if (rect.height <= 0) continue
+    if (clientY >= rect.top && clientY <= rect.bottom) return { row: rowOf(tr), rect }
+  }
+  return null
+}
+
+/** 表体内容区顶边（区分"落在最后一行之后"与"落在表头/表外"）。 */
+function bodyContentTop() {
+  const root = scroller()
+  if (!root) return 0
+  return root.getBoundingClientRect().top
+}
+
+// ------------------------------------------------------------------
+// 贴边自动滚动（R7）
+// ------------------------------------------------------------------
+// 【为什么必须有】列表是固定高度、没有虚拟滚动：拖到窗口底边就再也过不去了，
+// 想搬到很远的组里得先松手、滚过去、再抓一次 —— 那几乎等于搬不动。
+// 与表格已有的 onScroll 共用节流：滚动本身还是走 onScroll 的 rAF 重画指示线。
+const EDGE_PX = 48
+const EDGE_SPEED_PX_PER_SEC = 640
+let autoScrollRaf = 0
+let autoScrollLast = 0
+
+function autoScrollTick(now) {
+  const el = scroller()
+  if (!el || !dragState.active) {
+    autoScrollRaf = 0
+    return
+  }
+  const dt = Math.min(64, now - (autoScrollLast || now))
+  autoScrollLast = now
+  const rect = el.getBoundingClientRect()
+  let vel = 0
+  if (dragState.y < rect.top + EDGE_PX) vel = -EDGE_SPEED_PX_PER_SEC
+  else if (dragState.y > rect.bottom - EDGE_PX) vel = EDGE_SPEED_PX_PER_SEC
+  if (vel) {
+    const before = el.scrollTop
+    el.scrollTop = before + (vel * dt) / 1000
+    // 位置真的变了才重画落点（不然会在一帧里反复算 DOM 位置）
+    if (el.scrollTop !== before) updateDropMarker()
+  }
+  autoScrollRaf = requestAnimationFrame(autoScrollTick)
+}
+
+function startAutoScroll() {
+  if (autoScrollRaf) return
+  autoScrollLast = 0
+  autoScrollRaf = requestAnimationFrame(autoScrollTick)
+}
+
+function stopAutoScroll() {
+  if (autoScrollRaf) cancelAnimationFrame(autoScrollRaf)
+  autoScrollRaf = 0
+}
+
+/**
+ * 折叠组悬停自动展开（R5）。
+ *
+ * 【为什么不做成"悬停就立刻展开"】指针扫过一个折叠组时它会自己张开，把那几行
+ * 往下推 —— 用户还没决定要不要放进去，落点位置就已经变了。留一点停顿
+ * （400~600ms，取 500）表示"你在这里停留了"，才是有意的。
+ * 【为什么复用 store.toggleGroup】展开状态是界面状态（localStorage），
+ * 只有 store 那一处知道怎么切它；自己改 children 会让 Element Plus 认为这组已展开，
+ * 而 store 里那份 openGroups 没变 —— 下次任何一次重渲染又会把它收回去。
+ */
+let autoExpandTimer = 0
+function scheduleAutoExpand(groupId) {
+  if (!groupId || store.isGroupOpen(groupId)) return
+  if (autoExpandTimer) return
+  autoExpandTimer = setTimeout(() => {
+    autoExpandTimer = 0
+    store.toggleGroup(groupId)
+  }, 500)
+}
+
+function cancelAutoExpand() {
+  if (autoExpandTimer) clearTimeout(autoExpandTimer)
+  autoExpandTimer = 0
+}
+
+/** 当前落点（每次指针移动现算，绝不缓存）。 */
+function currentDrop() {
+  const hit = hitRowAt(dragState.y)
+  return resolveNodeDrop({
+    pointerY: dragState.y,
+    rows: rows.value,
+    draggedId: dragState.id,
+    byId: Object.fromEntries(nodeById.value),
+    groupIdOf: nodeGroupKey,
+    isOpen: (g) => store.isGroupOpen(g),
+    hit,
+    // 落点落在命中行的上半 → 插到它前面；下半 → 插到它后面。
+    // 【为什么"后面"用 beforeId 为空表达不了】后端只认"插到某个 id 之前"，
+    // 所以"插到这一行之后"统一表达成"插到**下一行**之前"（见下面的 lineAnchor）。
+    // 由后端按完整列表去找那个下一行，前端永远不把屏幕下标当成配置下标。
+    zone: hit ? rowDropZone(dragState.y, hit.rect) : 'after',
+    elementTop: bodyContentTop(),
+  })
+}
+
+/**
+ * "插到这一行之后"要画在哪一行之上。
+ *
+ * 后端只收 beforeId（插到它之前）。所以"某一行之后"要落到**下一行之前**；
+ * 下一行是分组头或不存在时，就不画线、改成高亮组头（那是"放进这一组"的语义）。
+ * 这里只看当前渲染出来的行（它是 store.tableRows 的视图），不去猜完整列表。
+ */
+function nextVisibleRowId(id) {
+  const list = rows.value
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].id === id) {
+      return list[i + 1] && !list[i + 1].__group ? list[i + 1].id : ''
+    }
+    // 组行里的节点：children 是已展开组里的可见节点
+    const kids = list[i].children
+    if (Array.isArray(kids)) {
+      for (let k = 0; k < kids.length; k++) {
+        if (kids[k].id === id) return kids[k + 1]?.id || ''
+      }
+    }
+  }
+  return ''
+}
+
+/** 把落点画出来：行间 → 横线；组头（含折叠组） → 整条组头高亮。 */
+function updateDropMarker() {
+  const drop = currentDrop()
+  if (!drop) {
+    hideDropMarkers()
+    cancelAutoExpand()
+    return
+  }
+  hideDropMarkers()
+  // 插到某个邻居之前 → 在那一行**上边缘**画横线；画在下边缘会落在两行之间，
+  // 看起来像"插到下一行之后"（差一格）。
+  if (drop.beforeId) {
+    const tr = rowTrOf(drop.beforeId)
+    if (tr) {
+      drawRowLine(tr, 'top')
+      return
+    }
+  }
+  if (drop.zone === 'after' && dragState.id) {
+    // "插到这一行之后"：落到下一行之前；没有下一行（本组最后一个）时改成高亮组头。
+    const hit = hitRowAt(dragState.y)
+    const nextId = hit?.row && !hit.row.__group ? nextVisibleRowId(hit.row.id) : ''
+    if (nextId) {
+      const tr = rowTrOf(nextId)
+      if (tr) {
+        drawRowLine(tr, 'top')
+        return
+      }
+    }
+    highlightGroupRow(drop.group)
+    return
+  }
+  // 放进某个组（组头高亮）：折叠组、组头落点、空白区都走这里。
+  highlightGroupRow(drop.group)
+}
+
+/** 在一行的上边缘（或下边缘）画一条横贯表格的插入线。 */
+function drawRowLine(tr, edge) {
+  const rect = tr.getBoundingClientRect()
+  const wrap = wrapRef.value?.getBoundingClientRect()
+  const x = wrap ? wrap.left : rect.left
+  const width = wrap ? wrap.width : rect.width
+  showRowLine(x, edge === 'bottom' ? rect.bottom : rect.top, width)
+}
+
+function startNodeDrag(id, ev) {
+  if (!canDrag.value || !id) return
+  dragState.id = id
+  dragState.pointerId = ev.pointerId
+  dragState.startX = ev.clientX
+  dragState.startY = ev.clientY
+  dragState.x = ev.clientX
+  dragState.y = ev.clientY
+  dragState.active = false
+  dragState.settledDrag = false
+  window.addEventListener('pointermove', onNodePointerMove, true)
+  window.addEventListener('pointerup', onNodePointerUp, true)
+  window.addEventListener('pointercancel', onNodePointerUp, true)
+  window.addEventListener('blur', onNodeDragCancel)
+}
+
+function onNodePointerMove(ev) {
+  if (ev.pointerId !== dragState.pointerId) return
+  dragState.x = ev.clientX
+  dragState.y = ev.clientY
+
+  if (!dragState.active) {
+    if (!isNodeDragStart({ x: dragState.startX, y: dragState.startY }, { x: ev.clientX, y: ev.clientY })) {
+      return
+    }
+    dragState.active = true
+    // 【为什么在这里换光标 / 挂 body 类】位移一过门槛就算"正在拖"，与列头是同一套
+    // 三态（grab → grabbing）。拖动期间整窗都是攥住的手，指针跑到表格外也看得出来。
+    document.body.classList.add('cp-row-reordering')
+    document.body.style.cursor = 'grabbing'
+    nodeDrag.value = { id: dragState.id }
+    startAutoScroll()
+  }
+  // 拖动途中禁掉浏览器默认行为（否则按住抓手拖动会把整行文字选成一片蓝）
+  ev.preventDefault()
+  updateDropMarker()
+
+  // 折叠组悬停自动展开：只在指针停在组头那一行上时计时
+  const hit = hitRowAt(dragState.y)
+  if (hit?.row?.__group) scheduleAutoExpand(hit.row.group?.id)
+  else cancelAutoExpand()
+}
+
+async function onNodePointerUp(ev) {
+  if (dragState.pointerId !== -1 && ev.pointerId !== dragState.pointerId) return
+  const wasActive = dragState.active
+  const id = dragState.id
+  // 【落点必须在收痕迹之前算】收痕迹会清掉 dragState 里的坐标，之后再问就晚了。
+  const drop = wasActive ? currentDrop() : null
+  endNodeDrag()
+  if (!wasActive || !drop) return
+
+  // 组内重排到"它自己原来的位置"、或者拖回同一组末尾这类空操作，交给后端判
+  // （后端会比对组内先后，没变就什么都不写）。这里只把落点原样发出去。
+  try {
+    await store.moveNodes([id], drop.group, drop.beforeId || '')
+  } catch (e) {
+    notify('error', '移动节点失败', String(e?.message || e))
+  }
+}
+
+function onNodeDragCancel() {
+  endNodeDrag()
+}
+
+/** 收掉拖动的全部痕迹与监听（pointerup / pointercancel / blur / 卸载都到这里）。 */
+function endNodeDrag() {
+  // 【守卫必须在清零之前置位】下面几行会把 active 复位，之后再判就永远是 false。
+  // 为真时说明这一下已经被"拖动"消费掉，紧随其后由 click 触发的选中/编辑/展开
+  // 必须吞掉（见 onRowClick / handleSortChange）。它留到**下一次 pointerdown**
+  // 才清（见 onTablePressGame），而不是靠定时器猜 click 何时到达。
+  dragState.settledDrag = dragState.active
+  window.removeEventListener('pointermove', onNodePointerMove, true)
+  window.removeEventListener('pointerup', onNodePointerUp, true)
+  window.removeEventListener('pointercancel', onNodePointerUp, true)
+  window.removeEventListener('blur', onNodeDragCancel)
+  document.body.classList.remove('cp-row-reordering')
+  document.body.style.cursor = ''
+  hideDropMarkers()
+  cancelAutoExpand()
+  stopAutoScroll()
+  dragState.id = ''
+  dragState.pointerId = -1
+  dragState.active = false
+  nodeDrag.value = { id: '' }
+}
+
+/**
+ * 任何一次"按在表格容器上"：把上一次拖动留下的守卫清掉。
+ *
+ * 与列头那边同一个理由：清守卫这件事不能带任何条件（塞进别的分支里就会漏清，
+ * 表现是"拖完一次之后，点哪儿都没反应"）。它只是清一个布尔位，不拦事件。
+ */
+function onTableAnyPointerDown() {
+  dragState.settledDrag = false
+}
+
+// ------------------------------------------------------------------
 // 列名点击排序（别名 / 本地端口 / 延迟 / 速度）
 // ------------------------------------------------------------------
 /**
@@ -626,7 +1030,13 @@ function handleSortChange({ prop, order }) {
 
 function rowClass({ row }) {
   if (row.__group) return 'cp-group-row'
-  return store.selectedIds.includes(row.id) ? 'cp-row-selected' : ''
+  const cls = []
+  if (store.selectedIds.includes(row.id)) cls.push('cp-row-selected')
+  // 正在被拖动的那一行：给个明确的视觉态（背景 + 左侧描边，不做花哨效果）。
+  // 【为什么要用**行类名**而不是直接改 DOM】表体每秒都会被 stats 事件重建，
+  // 直接改 DOM 的话下一秒就没了；行类名跟着渲染走，重建之后照样在。
+  if (nodeDrag.value.id === row.id) cls.push('cp-row-dragging')
+  return cls.join(' ')
 }
 
 /**
@@ -660,6 +1070,11 @@ function spanMethod({ row, columnIndex }) {
 }
 
 function onRowClick(row, column, ev) {
+  // 【吞掉拖动之后补出来的那一下 click（R6）】浏览器一次 press-move-release 之后
+  // 照样会补一个 click；拖动改顺序/改归属是那个手势的**结果**，这一下不该再顺带
+  // 把选中集合改掉（否则每次拖完选中都变）。守卫在收拖动时置位、在下一次
+  // pointerdown 时清除（与列头排序那套完全同一个做法）。
+  if (dragState.settledDrag) return
   if (row.__group) {
     store.toggleGroup(row.group.id)
     return
@@ -669,6 +1084,8 @@ function onRowClick(row, column, ev) {
 }
 
 function onRowContextMenu(row, column, ev) {
+  // 右键也走同一个守卫：拖完立刻右键不该把菜单弹在一个意料之外的行上
+  if (dragState.settledDrag) return
   ev.preventDefault()
   if (row.__group) {
     // 组头的订阅菜单由 ContextMenu 处理（见 ui.openGroupContextMenu）。
@@ -691,6 +1108,8 @@ function onRowContextMenu(row, column, ev) {
 }
 
 function onRowDblClick(row) {
+  // 双击也吞掉：拖完那一下不该顺手打开编辑对话框
+  if (dragState.settledDrag) return
   if (row.__group) return
   actions.editNode(row)
 }
@@ -755,6 +1174,8 @@ function onScroll() {
     updateSticky(el)
     // 拖动重排期间表格横向滚了：插入竖线是按视口坐标画的，得跟着重画
     if (colDrag.active) placeDropLine(colDrag.x)
+    // 节点行拖动同理：插入横线/组头高亮都是按视口坐标画的
+    if (dragState.active) updateDropMarker()
   })
 }
 
@@ -802,6 +1223,9 @@ onMounted(async () => {
   // 所以它先注册（同一个元素上按注册顺序触发）。
   wrapRef.value?.addEventListener('pointerdown', onHeaderPress)
   wrapRef.value?.addEventListener('pointerdown', onHeaderPointerDown)
+  // 节点行拖拽的清守卫监听：与 onHeaderPress 同一个理由 —— 清守卫这件事
+  // **不能带任何条件**，塞进别的分支里迟早会漏清（表现是"拖完一次之后点哪儿都没反应"）。
+  wrapRef.value?.addEventListener('pointerdown', onTableAnyPointerDown)
 
   // 量表格容器：首帧的宽度决定了"首次打开"的列宽（见 applyFit）。
   // 一挂上就先量一次 —— 只在 observer 回调里赋值的话，挂载与第一次回调之间
@@ -840,12 +1264,18 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   wrapRef.value?.removeEventListener('pointerdown', onHeaderPress)
   wrapRef.value?.removeEventListener('pointerdown', onHeaderPointerDown)
+  wrapRef.value?.removeEventListener('pointerdown', onTableAnyPointerDown)
   resizeObserver?.disconnect()
   resizeObserver = null
   if (layoutRAF) cancelAnimationFrame(layoutRAF)
   endColumnDrag()
   dropLine?.remove()
   dropLine = null
+  // 节点行拖拽：收掉监听、定时器与指示线（组件被销毁时还留着拖动状态的话，
+  // 下一次挂载会看到一根挂在 body 上的横线）。
+  endNodeDrag()
+  dropRowLine?.remove()
+  dropRowLine = null
   const el = scroller()
   if (el) el.removeEventListener('scroll', onScroll)
   if (scrollRaf) cancelAnimationFrame(scrollRaf)
@@ -939,14 +1369,25 @@ onBeforeUnmount(() => {
           </div>
 
           <!--
-            节点行：还是原来的单元格渲染。
+            节点行：**别名那一列**走带具名插槽，好把"拖拽抓手"塞进去（见 NodeCell.vue）。
+            其它列照旧不具名。这样一行代码都不用动就能让抓手只出现在别名列里。
 
-            订阅节点在「别名」列上缩进一点，让"组 → 组里的节点"看得出层次。
-            缩进走 `cell-class-name`（给单元格加类），**不套包装元素** ——
-            套一层 inline span 会多出一个行盒，`.cp-tag` 这种 inline-block 的标签
-            比行盒高，就会坠到基线下方（实测：类型列的标签贴着行下边框）。
+            【为什么不新增一列】新增列会牵动列目录、列宽自适应、列顺序归一化与
+            一堆契约测试（使用者明确要求不要这么做）。
           -->
-          <NodeCell v-else :row="row" :col="c.key" />
+          <!--
+            节点行：还是原来的单元格渲染。拖拽抓手由 NodeCell 在「别名」列里画
+            （使用者要求：抓手放在行首/别名单元格内，**不新增一列** ——
+            新增列会牵动列目录、列宽自适应、列顺序归一化与一堆契约测试）。
+          -->
+          <NodeCell
+            v-else
+            :row="row"
+            :col="c.key"
+            :can-drag="c.key === 'name' && canDrag"
+            :dragging="nodeDrag.id === row.id"
+            @drag-start="(p) => startNodeDrag(p.id, p.event)"
+          />
         </template>
       </el-table-column>
 
@@ -1294,6 +1735,53 @@ onBeforeUnmount(() => {
  * 三态光标才读得全）；!important 的原因也写在那边。
  */
 body.cp-col-reordering {
+  user-select: none;
+}
+
+/* ------------------------------------------------------------------
+   节点行拖拽的视觉反馈
+   ------------------------------------------------------------------ */
+/*
+ * 被拖动的那一行。
+ *
+ * 【为什么只改颜色/描边、不改尺寸】行高一变，插入横线的坐标、命中判定的行矩形
+ * 全都要跟着重算，而且表体每秒还会被重建一次 —— 尺寸一动就一定会看到错位。
+ * 背景 + 左侧描边足够表达"搬的是它"，也不花哨。
+ */
+.cp-table-wrap .el-table__body tr.cp-row-dragging > td.el-table__cell {
+  background: var(--cp-brand-soft) !important;
+  opacity: 0.72;
+}
+.cp-table-wrap .el-table__body tr.cp-row-dragging > td.el-table__cell:first-child {
+  box-shadow: inset 2px 0 0 var(--cp-brand);
+}
+/*
+ * 拖到某个组头上：整条组头高亮，表示"放进这个组"。
+ * 用 outline 而不是 border/背景：组头行本来就有自己的底色与边框，
+ * outline 不参与布局（不会让整行变高、把下面的行推走）。
+ */
+.cp-table-wrap .el-table__body tr.cp-group-row.cp-drop-group > td.el-table__cell {
+  background: var(--cp-brand-soft) !important;
+  box-shadow: inset 0 0 0 2px var(--cp-brand);
+}
+/*
+ * 插入位置的横线（行间 = 插到该行前/后）。
+ *
+ * 【为什么是 fixed + 视口坐标】与列拖拽那根竖线同一个理由：它是 body 的直接子元素，
+ * 用 fixed 才不会被 .cp-table-wrap 的 overflow: hidden 裁掉，也不会因为滚动而错位
+ * （滚动时 onScroll 会重画）。
+ */
+.cp-node-dropline {
+  position: fixed;
+  display: none;
+  height: 2px;
+  background: var(--cp-brand);
+  box-shadow: 0 0 6px var(--cp-brand-soft);
+  pointer-events: none; /* 别抢拖动中的指针事件 */
+  z-index: 3000;
+}
+/* 拖动节点期间禁掉文本选择（与列拖拽同一套处理：按住抓手横着拖不该选中文字）。 */
+body.cp-row-reordering {
   user-select: none;
 }
 </style>

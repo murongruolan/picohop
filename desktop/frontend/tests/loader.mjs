@@ -37,6 +37,15 @@ export async function resolve(specifier, context, nextResolve) {
     return nextResolve(new URL(wailsStubName, fixturesUrl).href, context)
   }
 
+  // 1b) element-plus → 最小替身。
+  //     store.js 的「提取确认」用**动态 import** 引 ElMessageBox，而真的 element-plus
+  //     在导入时就要碰 DOM（本仓库的测试设施没有 DOM）。不换掉的话，"用户取消 → 什么都
+  //     不改"这条路根本没法测。替身只提供 ElMessageBox.confirm，并且把"弹了什么、
+  //     返回什么"交给测试控制（见 fixtures/element-plus.mjs）。
+  if (specifier === 'element-plus') {
+    return nextResolve(new URL('element-plus.mjs', fixturesUrl).href, context)
+  }
+
   // 2) 相对导入补扩展名（与 Vite 的行为一致），拿到等价说明符后继续走第 3 步
   let spec = specifier
   if (spec.startsWith('.') && !/\.[cm]?js$/.test(spec)) spec = `${spec}.js`

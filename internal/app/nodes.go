@@ -213,6 +213,419 @@ func (a *App) CloneNode(id string) (config.Node, error) {
 	return dup, a.Save()
 }
 
+// MoveNodes 把若干节点搬到 targetGroup 里的 beforeID 之前（beforeID 为空 = 该组末尾）。
+//
+// 【为什么只收 id 序列，绝不收"整批节点对象"】界面上的每一行都是 NodeView
+// （统计、测试结果、运行状态都在里面），而配置里的是 Node。让界面把"整行"发回来
+// 改一改再存，等于把两边字段口径的差异变成静默的数据丢失：NodeView 里没有
+// LatencyError / ExitIP / PortPending，却有 LatencyFailed / SpeedFailed 这类只读结论，
+// 一次往返就能把 speedMBps、测试时间戳、今日统计擦掉。只传 id 序列，"改什么"就
+// 只有本函数一处，别的字段一个字都不动。
+//
+// 【为什么落点要表达成"某个邻居 id 之前"，而不是屏幕上的下标】
+// 组内默认只渲染前 GROUP_LIMIT（200）个（见前端 store.js 的 tableRows），而排序
+// 走的是完整列表。前端算出来的可见下标直接当作配置下标的话，"把第 3 行拖到第 2 行"
+// 会把节点插到第 200 位之后 —— 看着换了个位置，一刷新就不见了。所以前端只报
+// "我要排在哪个节点前面"，下标一律在这里按**完整** cfg.Nodes 现算。
+// 这条不变量由 internal/app/movenodes_test.go 的截断场景单测钉住。
+//
+// 语义（前端 desktop/frontend/src/nodedrag.js 的纯函数与这里一一对应）：
+//  1. 物理重排 cfg.Nodes：目标组内一批节点的相对先后 = 它们在数组里的先后，
+//     **这是顺序的全局唯一真相**（不是另存一份顺序表，所以换机器/重装跟着配置走）；
+//  2. 跨分组时置 Node.Group = targetGroup（空串 = 手动节点那一组）；
+//  3. 订阅节点（SubID 非空）只有落在"它自己那条订阅"里才成立：目标分组与
+//     SubID 不一致时**清空 SubID**，即"从订阅里取出来，变成手动节点"。
+//     提取必须显式（界面会先弹一次确认），而且必须清 SubID 而不是只改 Group：
+//     订阅节点的显示归属完全由 SubID 推导（见 config.Node.GroupKey），
+//     留着 SubID 它下一帧就跳回原组，而且 mergeSubNodes 会继续把它当订阅节点
+//     去刷远端字段 / 标成"机场已下架"（等于后台改写用户刚做的决定）。
+//
+// 非法输入一律**安全拒绝**，不 panic、不半途改一半：
+//   - ids 里出现配置里没有的 id → 整体报错（前端列表与配置不一致时应重拉，而不是猜）；
+//   - ids 全是订阅节点、而目标组是"手动节点"组 → 取不出任何东西，直接返回 nil
+//     （手动组不允许凭空多出一个还带着 SubID 的节点，否则下一次订阅刷新就会把它标记下架）；
+//   - targetGroup 不存在（订阅刚被删、界面拿的是过期列表）→ 按"手动节点那一组"处理
+//     并记一条日志（与 normalizeGroupLocked 同一条判据、同一种处置）。
+func (a *App) MoveNodes(ids []string, targetGroup string, beforeID string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	// 去重但**保持先后的先后**：ids 的顺序就是它们落在目标位置的先后，
+	// 用 map 去重会把顺序丢掉。
+	seen := make(map[string]bool, len(ids))
+	ordered := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ordered = append(ordered, id)
+	}
+	if len(ordered) == 0 {
+		return nil
+	}
+
+	a.mu.Lock()
+	// 先全部校验存在性：找到一部分就动手的话，剩下的报错会留下"搬了一半"的配置。
+	for _, id := range ordered {
+		if a.cfg.Index(id) < 0 {
+			a.mu.Unlock()
+			return fmt.Errorf("未找到要移动的节点（id=%s）；列表可能已过期，请刷新后重试", id)
+		}
+	}
+
+	// 目标分组的归一化只在这里做一次（前端传的是界面上的分组键，空串/手动组键都归一成空串）。
+	target := strings.TrimSpace(targetGroup)
+	if target != "" && a.cfg.FindSubscription(target) == nil {
+		a.Logf("要移入的分组不存在（%s），这些节点改放到「手动节点」那一组", target)
+		target = ""
+	}
+
+	// 订阅节点移出手动组这条路不存在：手动组里的节点 SubID 必须为空，否则
+	// mergeSubNodes 下次就会拿远端字段刷它、或把它标成"机场已下架"。
+	want := make([]string, 0, len(ordered))
+	for _, id := range ordered {
+		n := a.cfg.Nodes[a.cfg.Index(id)]
+		if target == "" && n.IsSubNode() {
+			a.Logf("「%s」还在订阅里，不能只靠排序就放进「手动节点」：要么拖到别的分组（会从订阅里取出），要么先删掉那条订阅", n.Name)
+			continue
+		}
+		want = append(want, id)
+	}
+	if len(want) == 0 {
+		a.mu.Unlock()
+		return nil
+	}
+
+	// 【为什么要留一份搬之前的快照】下面要靠它判断"这次到底动了没有"：
+	// 无效/无位移的拖动必须是一个**什么都不写**的空操作（否则每次手抖都会
+	// 把订阅节点提取出来，而用户什么都没看见）。快照有两份，对应两种变化：
+	//   - beforePos：被移动的这几个节点在**目标分组的先后**里各占第几位；
+	//   - beforeGroup：它们各自的显示归属（跨分组 / 提取的结果）。
+	beforePos := positionsInGroup(a.cfg.Nodes, want, target)
+	beforeGroup := make(map[string]string, len(want))
+	for _, id := range want {
+		if i := a.cfg.Index(id); i >= 0 {
+			beforeGroup[id] = a.cfg.Nodes[i].GroupKey()
+		}
+	}
+
+	// 【槽位、锚点、归属变化都必须在改归属之前算】它们回答的都是"**移动之前**哪些
+	// 节点属于目标分组"：一旦先改了 Group/SubID，被搬走的那个节点就会被算成目标组的
+	// 一员（它的新归属就是目标组），于是"空出来的格子"与"新占的格子"重复计算 ——
+	// 重建时同一个节点会填两格（节点翻倍），落点下标也会偏。这几件事都收在这一段里。
+	// movingSet 记"这次要搬哪些节点"。它在后面还有两处用途：算槽位形状、
+	// 以及找回被移动节点的内容（见 moveNodesInConfig 的 ids 参数）。
+	movingSet := make(map[string]bool, len(want))
+	for _, id := range want {
+		movingSet[id] = true
+	}
+	// 谁的显示归属会变（GroupKey 是显示归属的唯一判据：订阅节点看 SubID、手动节点看 Group）。
+	changed := make(map[string]bool, len(want))
+	for _, n := range a.cfg.Nodes {
+		if !movingSet[n.ID] {
+			continue
+		}
+		changed[n.ID] = n.GroupKey() != target
+	}
+	// 落点锚点：**搬之前**就属于目标分组、且不是被移动的那些（落点下标在这上面算）。
+	anchor := make([]config.Node, 0, len(a.cfg.Nodes))
+	for _, n := range a.cfg.Nodes {
+		if !movingSet[n.ID] && nodeBelongsInGroup(n, target) {
+			anchor = append(anchor, n)
+		}
+	}
+	// 槽位 = "目标分组的最终成员各占哪一格"（moveNodesInConfig 也复核这个等式，
+	// 对不上就原样返回 —— 宁可这次不排序，也绝不复制/丢失节点）。
+	//
+	// 【怎么数出来的】
+	//   - 目标组在**搬之前**占着的格子（含被移动者的起始格）全算：组内重排时
+	//     那一格由别的成员顶上；
+	//   - 留在目标组、这次不动的手动节点：它那一格就是它的；
+	//   - 每个"跨组搬进来"的节点要**多占一格**（目标组成员数 +1）：优先借"搬走
+	//     让出来的空位"，没有空位就借它自己原来那一格（组是空的时只有这一种）。
+	slots := make([]bool, len(a.cfg.Nodes))
+	free := make([]int, 0, len(a.cfg.Nodes)) // 可以借用的格子（搬走者让出来的）
+	for i, n := range a.cfg.Nodes {
+		switch {
+		case !movingSet[n.ID]:
+			if nodeBelongsInGroup(n, target) {
+				slots[i] = true
+				continue
+			}
+			if changed[n.ID] {
+				// 它要搬到别的组去：这一格空出来
+				free = append(free, i)
+			}
+		case !changed[n.ID]:
+			// 组内重排：它那一格照样由别的成员顶上
+			slots[i] = true
+		default:
+			// 跨组搬走：让出来
+			free = append(free, i)
+		}
+	}
+	// 跨组搬进来的那些各领一格。
+	for _, id := range want {
+		if !changed[id] {
+			continue
+		}
+		if len(free) > 0 {
+			slots[free[0]] = true
+			free = free[1:]
+		}
+	}
+
+	var extracted []string
+	for _, id := range want {
+		// 【按 id 现查下标，不要用"搬之前记下的下标"】循环里前一次可能已经改过
+		// 某个节点的字段（合并时数组本身不动，但用现查更稳），而下面重建数组时
+		// 它自己那一格的坐标也会变。
+		idx := a.cfg.Index(id)
+		if idx < 0 {
+			continue
+		}
+		n := a.cfg.Nodes[idx]
+		switch {
+		case !n.IsSubNode():
+			// 手动节点：只改归属。它原来在哪个分组、现在到哪个分组，由 Group 表达。
+			a.cfg.Nodes[idx].Group = target
+		case n.SubID == target:
+			// 在自己那条订阅里挪位置：归属不变，SubID 一个字都不动。
+			// 注意不动 SubOrder：组内先后**只**认数组顺序（见函数注释第 1 条），
+			// 两份顺序真相迟早会打架。
+		default:
+			// 从订阅里取出来（显式动作，界面已确认过）。
+			a.cfg.Nodes[idx].SubID = ""
+			a.cfg.Nodes[idx].Group = target
+			a.cfg.Nodes[idx].SubMissing = false
+			extracted = append(extracted, n.Name)
+			a.Logf("「%s」已从订阅里取出，变成手动节点（分组：%s）", n.Name, groupLabel(a.cfg, target))
+		}
+	}
+
+	// 归属改完了：按上面算好的槽位重建顺序。
+	a.cfg.Nodes = moveNodesInConfig(a.cfg.Nodes, slots, want, anchor, beforeID)
+
+	// 【"什么都没变"的判据为什么要写成这两条】空操作必须是**零副作用**的：不落盘、
+	// 不广播（界面一收到 EventNodes 就会重拉整张表，边拖边闪）。而"变了没有"不能看
+	// 数组：节点被抽出来又插回去，数组顺序多多少少会动，看数组等于永远"变了"。
+	// 真正要问的是两件事：
+	//   1. 组内先后变了吗？——  看这几个节点在**目标分组的先后**里各占第几位。
+	//      一开始我比的是"它们之间的相对先后"（一个字符串），那是错的：**只有一个节点**
+	//      时那个字符串恒等于它自己，于是单节点分组里的真实重排被一律判成空操作、
+	//      顺序根本没落盘（单测第一个用例抓到的就是这个）。比位置就没这个问题，
+	//      而"拖回原位"照样判得出没动（位置一模一样）。
+	//   2. 归属变了吗？——  跨分组、以及"从订阅里取出来"都只体现在归属上，
+	//      必须落盘，否则用户看到的是"拖过去了，重启又回去了"。
+	reallyMoved := !samePositions(positionsInGroup(a.cfg.Nodes, want, target), beforePos)
+	if !reallyMoved {
+		for _, id := range want {
+			if i := a.cfg.Index(id); i >= 0 {
+				if n := a.cfg.Nodes[i]; n.GroupKey() != beforeGroup[id] {
+					reallyMoved = true
+					break
+				}
+			}
+		}
+	}
+	if !reallyMoved {
+		a.mu.Unlock()
+		return nil
+	}
+	names := make([]string, 0, len(want))
+	for _, id := range want {
+		if i := a.cfg.Index(id); i >= 0 {
+			names = append(names, a.cfg.Nodes[i].Name)
+		}
+	}
+	a.mu.Unlock()
+
+	if len(extracted) > 0 {
+		a.Logf("已把 %d 个节点移出订阅（共移动 %d 个）：%s",
+			len(extracted), len(want), strings.Join(extracted, "、"))
+	}
+	a.Logf("已调整 %d 个节点的顺序（目标分组：%s）：%s",
+		len(want), groupLabel(a.cfg, target), strings.Join(names, "、"))
+	// 与 UpdateNode 同一套：先广播再落盘，界面立刻重画；落盘失败也照样能刷新出真相。
+	a.emit(EventNodes, "")
+	return a.Save()
+}
+
+// groupLabel 返回分组 ID 的可读名字（空串 = 手动节点那一组）。
+//
+// 只用于日志/通知：查不到订阅记录时把 ID 原样带出来，比编一个名字诚实。
+func groupLabel(cfg *config.Config, id string) string {
+	if id == "" {
+		return "手动节点"
+	}
+	if s := cfg.FindSubscription(id); s != nil && strings.TrimSpace(s.Name) != "" {
+		return s.Name
+	}
+	return id
+}
+
+// positionsInGroup 取"这些节点在目标分组的先后里各占第几位"（下标 → 位置）。
+//
+// 【为什么是"位置"而不是"它们之间的相对先后"这样的字符串】判据要回答的是
+// "这一次操作有没有真的改变组内顺序"。相对先后在同一时刻只有一个节点时恒为
+// 它自己，压根没法表达变化（单节点分组里"把它放到末尾"会被误判成空操作，
+// 真实的重排反而落不了盘）。位置就精确了：变了就是变了，没变就是没变 ——
+// "拖回原位""把最后一个放到末尾"这类空操作仍然判得出没动。
+//
+// 只统计**属于目标分组**的节点：不在这一组的（比如刚被搬走的）在这份先后里
+// 没有位置，不该参与比较。
+func positionsInGroup(nodes []config.Node, ids []string, group string) map[string]int {
+	pos := make(map[string]int, len(ids))
+	for _, id := range ids {
+		pos[id] = -1
+	}
+	n := 0
+	for _, node := range nodes {
+		if !nodeBelongsInGroup(node, group) {
+			continue
+		}
+		if _, ok := pos[node.ID]; ok {
+			pos[node.ID] = n
+		}
+		n++
+	}
+	return pos
+}
+
+// samePositions 比较两份"位置"表是否完全一致（含"都不在组里"的 -1）。
+func samePositions(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+// nodeBelongsInGroup 说明一个节点"落在目标分组的槽位上"要不要算数。
+//
+// 判据与 config.Node.GroupKey 必须一致（那是显示归属的唯一实现）：
+//   - 手动组（空串）：只有手动节点算。订阅节点除非先提取，否则它永远显示在自己那条
+//     订阅下 —— 这里要是把它算进来，"原地重排"的判据就会与界面看到的完全不是一回事；
+//   - 订阅分组：SubID 等于它的节点算（含刚被提取出来的那些，它们的 SubID 已经清空、
+//     Group 已指向这里）。
+func nodeBelongsInGroup(n config.Node, group string) bool {
+	if group == "" {
+		return !n.IsSubNode() && strings.TrimSpace(n.Group) == ""
+	}
+	if n.IsSubNode() {
+		return n.SubID == group
+	}
+	return strings.TrimSpace(n.Group) == group
+}
+
+// moveNodesInConfig 在**完整**节点数组上按"槽位"重建顺序，返回新数组。
+//
+// 参数（调用方必须按下面的约定取好，本函数只做算术，不再自己判归属）：
+//   - nodes    移动**之后**的完整节点数组（Group / SubID 已经由调用方改好）
+//   - slots    目标分组的最终成员分别落在数组的哪几格。约定：
+//     `slots` 里 true 的个数**必须**等于目标分组最终成员数（len(seq)）；
+//     被移动节点的起始格由调用方决定算不算（组内重排时它照样是目标组的格子）。
+//   - ids      被移动的节点，顺序即它们在新位置的先后
+//   - anchor   "移动之前就属于目标分组"的成员，**不含被移动的**（落点下标在这上面算）
+//   - beforeID 落点：插在它前面；为空、或它不在 anchor 里 = 放在该组末尾
+//
+// 【为什么按槽位重建，而不是"从数组里删掉再按下标插入"】
+// 数组顺序同时承担两件事：全局的分组出现顺序（界面按节点在数组里的先后建组，
+// 见前端 store.js 的 nodeGroups）与组内先后。按下标插入的话，把一个节点搬到
+// 另一个分组时，目标组的成员会在数组里散开 —— 界面看起来就是"这一组被拆到别处"。
+// 按槽位重建天然满足：
+//   - 别的分组占着的位置一个字都不变（于是它们的先后绝不可能被打乱）；
+//   - 目标分组占着的位置一格不挪，只是格子里的内容按新的组内先后重排。
+//
+// 【为什么参数里要带 anchor，而且必须由调用方按"移动之前"取】本函数拿到的是
+// **改完归属**的数组，光看它分不清"哪些是本来就属于目标组的、哪些是刚搬进来的"
+// （两者现在看起来一模一样）。把这两类混在一起算过一次，代价是节点翻倍：
+// 刚搬进来的那个被同时算成"原组空出的格子"与"新组的成员"，重建时多出一格没内容，
+// 兜底把原节点补回去 —— 同一个节点在配置里出现两次。
+//
+// 形状对不上（配置被并发改坏等）时**原样返回**：宁可这次不排序，
+// 也绝不能复制或丢掉节点。调用方本该在改归属前就取好这两个快照。
+func moveNodesInConfig(nodes []config.Node, slots []bool, ids []string, anchor []config.Node, beforeID string) []config.Node {
+	// 最终成员按"新位置"排好：锚点前半 + 被移动的（按 ids 顺序）+ 锚点后半。
+	//
+	// 【为什么 anchor 直接拼就够】anchor 装的是"移动前属于目标组、且不是被移动的那些"，
+	// 被搬走的那些本来就不在里面；而刚搬进来的（moved）插在落点上。三段的先后
+	// 就是目标组新的组内先后。其中"被搬走的"节点只体现在**别的**分组那边，
+	// 它们在本组的位置由后面的重建自然让出。
+	at := len(anchor)
+	if beforeID != "" && beforeID != ids[len(ids)-1] {
+		for i, n := range anchor {
+			if n.ID == beforeID {
+				at = i
+				break
+			}
+		}
+	}
+	index := make(map[string]int, len(nodes))
+	for i, n := range nodes {
+		index[n.ID] = i
+	}
+	moved := make([]config.Node, 0, len(ids))
+	for _, id := range ids {
+		i, ok := index[id]
+		if !ok {
+			return nodes // 有 id 不在数组里：形状对不上，原样返回
+		}
+		moved = append(moved, nodes[i])
+	}
+	seq := make([]config.Node, 0, len(slots))
+	seq = append(seq, anchor[:at]...)
+	seq = append(seq, moved...)
+	seq = append(seq, anchor[at:]...)
+
+	used := 0
+	for _, ok := range slots {
+		if ok {
+			used++
+		}
+	}
+	if used != len(seq) {
+		return nodes // 形状对不上：原样返回，绝不复制/丢失节点
+	}
+
+	// 按槽位重建：true 的格子依次取 seq 里的下一个，其余格子原样放回。
+	out := make([]config.Node, 0, len(nodes))
+	next := 0
+	for i, n := range nodes {
+		if !slots[i] {
+			// 【非槽位的格子必须原样放回】它可能坐着一个"刚被搬走"的节点：
+			// 归属字段已经改好了，位置留在原地。
+			out = append(out, n)
+			continue
+		}
+		out = append(out, seq[next])
+		next++
+	}
+	return out
+}
+
+// nodeSlotsOf 算出"目标分组的成员最终落在数组的哪几格"（供单测按生产代码的同一份
+// 约定构造输入；生产路径里的槽位算法与它略有不同 —— 生产还要处理"搬进来 / 搬出去"
+// 两类节点的格子让渡，见 MoveNodes 里那段注释）。
+//
+//	slots[i] = 节点 i **移动之前**属于目标分组，或者它**改到了**目标分组
+//
+// 约定：true 的个数必须等于目标分组的最终成员数，由 moveNodesInConfig 复核
+// （对不上就原样返回，绝不复制/丢失节点）。
+func nodeSlotsOf(nodes []config.Node, target string, changed map[string]bool) []bool {
+	slots := make([]bool, len(nodes))
+	for i, n := range nodes {
+		slots[i] = nodeBelongsInGroup(n, target) || changed[n.ID]
+	}
+	return slots
+}
+
 // DeleteNodes 删除若干节点，并释放它们的端口。
 //
 // 如果有别的节点把这个节点当前置，删除后那些节点的前置会失效，

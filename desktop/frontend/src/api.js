@@ -138,6 +138,12 @@ export const api = {
   deleteNodes: (ids) => call('DeleteNodes', ids),
   cloneNode: (id) => call('CloneNode', id),
   getNode: (id) => call('GetNode', id),
+  // 拖拽排序 / 拖到别的分组。**只传 id 序列，绝不回传整批节点对象**：
+  // 整行回传会把 speedMBps / 测试时间戳这类字段差异变成静默的数据丢失
+  // （后端 App.MoveNodes 的注释里写了完整理由）。
+  // targetGroup 传界面上的分组键（'__manual' = 手动组，后端归一成空串）。
+  moveNodes: (ids, targetGroup, beforeID) =>
+    call('MoveNodes', ids, targetGroup || '', beforeID || ''),
 
   // 激活
   activate: (ids) => call('Activate', ids),

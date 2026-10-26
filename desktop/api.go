@@ -727,6 +727,24 @@ func (a *API) UpdateNode(n config.Node) (config.Node, error) {
 	return out, nil
 }
 
+// MoveNodes 调整节点的顺序与分组归属（界面上的"拖拽排序 + 拖到别的分组"）。
+//
+// 【只收 id 序列，不收整批节点对象】界面上的每一行是 NodeView（统计、测试结论、
+// 运行状态都在里面），而配置里是 Node。让界面把"整行"发回来再存，等于把两边字段
+// 口径的差异变成静默的数据丢失（一次往返就能把 speedMBps、测试时间戳、今日统计
+// 擦掉）。这里只传 id，改什么由 internal/app.MoveNodes 一处决定。
+//
+// 语义、边界与"提取订阅节点"的处置见 internal/app/nodes.go 的 MoveNodes 注释。
+func (a *API) MoveNodes(ids []string, targetGroup string, beforeID string) error {
+	if a.app == nil {
+		return fmt.Errorf("应用尚未就绪")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return a.app.MoveNodes(ids, targetGroup, beforeID)
+}
+
 // DeleteNodes 删除节点。
 func (a *API) DeleteNodes(ids []string) error {
 	if a.app == nil {

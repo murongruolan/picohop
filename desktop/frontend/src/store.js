@@ -17,7 +17,15 @@ import {
 import { fitColumnWidths } from './columnfit'
 // 分组判据（手动节点可以让用户自己选分组；订阅节点跟着订阅走）收在 nodegroup.js 里，
 // 列表归堆、对话框的下拉、右键菜单的「移到分组」三处共用同一份实现。
-import { nodeGroupKey } from './nodegroup'
+//
+// 【为什么这里要 import 一个本地别名】下面那行 `export { … as GROUP_MANUAL } from
+// './nodegroup'` 只是**再导出**，它不会在本模块里建一个叫 GROUP_MANUAL 的本地绑定 ——
+// 在本文件里引用它会直接 ReferenceError（真踩过：确认弹窗那条路上炸了，
+// 而纯函数单测全绿）。所以本地一律用这个名字，再导出那行原样留着给别的模块用。
+import { nodeGroupKey, MANUAL_GROUP_ID as GROUP_MANUAL } from './nodegroup'
+// 拖拽排序 / 拖到别的分组的判定（含"这次要不要弹提取确认"）收在 nodedrag.js 里，
+// 与 NodeTable 共用同一份实现（判据写在组件里就只能靠真机点出来）。
+import { nodeMoveNeedsConfirm, nodeMoveConfirmText, nodeMoveManualGroupWarning } from './nodedrag'
 
 const LS_COLUMNS = 'cp.visibleColumns'
 const LS_COL_ORDER = 'cp.columnOrder'
@@ -737,6 +745,72 @@ export const useStore = defineStore('cp', {
     /** 上次的滚动位置（表格挂载后恢复用）。 */
     savedScrollTop() {
       return this.listScrollTop || 0
+    },
+
+    /**
+     * 拖拽排序 / 拖到别的分组（节点行的抓手拖动落定后调用）。
+     *
+     * 【为什么只把 id 序列发给后端，而不是"在本地把数组改好再整批存回去"】
+     * 后端的节点数组是**顺序的唯一真相**（跨机器跟着配置走），而且它还要顺手处理
+     * "订阅节点移出原订阅时清 SubID"这类规则。前端在本地拼一份新数组存回去，
+     * 等于把顺序语义复制到第二个地方，迟早与后端漂移；整行回传更糟 ——
+     * 界面拿到的是 NodeView（没有 SubID 之外的很多配置字段），存回去会擦数据。
+     *
+     * 【targetGroup 传的是界面上的分组键】'__manual' 由后端归一成空串（手动组）。
+     * 这里**不**做转换：判据只留一处（nodegroup.js 的 groupValueToField 是给
+     * 编辑对话框用的，两处各转一次反而容易只改一处）。
+     *
+     * @returns {Promise<boolean>} 是否真的发起了移动（false = 用户取消了确认）
+     */
+    async moveNodes(ids, targetGroup, beforeId = '') {
+      const list = (ids || []).filter(Boolean)
+      if (!list.length) return false
+
+      // 【拖到「手动节点」那一组的订阅节点：明确拒绝并解释】手动组的语义是
+      // "SubID 为空的节点"，后端会安全拒绝（理由见 internal/app 的 MoveNodes）。
+      // 但"拖过去没反应"对用户是无法解释的，所以在这里当场说清两条可行路径。
+      if (!targetGroup || targetGroup === GROUP_MANUAL) {
+        const warning = nodeMoveManualGroupWarning(this.nodes, list)
+        if (warning) {
+          notify('warning', '不能这样放进「手动节点」', warning)
+          return false
+        }
+      }
+
+      // 【提取确认】目标分组与订阅节点当前所属的订阅不一致时，后端会清空它的 SubID
+      // （= 从订阅里取出来变成手动节点）。这是一次不可逆的意图变更，必须先说清楚：
+      // 取出来之后订阅刷新不再管它，而且机场那边同样的节点不会自己再回来。
+      const extracted = nodeMoveNeedsConfirm(this.nodes, list, targetGroup, nodeGroupKey)
+      if (extracted.length) {
+        const { ElMessageBox } = await import('element-plus')
+        const targetLabel = this.groupLabelOf(targetGroup)
+        try {
+          await ElMessageBox.confirm(nodeMoveConfirmText(extracted, targetLabel), '从订阅里取出节点', {
+            type: 'warning',
+            confirmButtonText: '取出并移动',
+            cancelButtonText: '取消',
+          })
+        } catch {
+          return false // 用户取消：什么都不改
+        }
+      }
+
+      await api.moveNodes(list, targetGroup, beforeId)
+      // 【为什么这里还要自己拉一次】后端落盘后会广播 EventNodes，但那条路是
+      // "事件 → 700ms 去抖 → 重拉"，而拖动是一次**用户刚做完的显式动作**：
+      // 让顺序等 700ms 才动，看起来就像"拖了没反应"。所以立刻拉一次，
+      // 事件那次刷新随后到达、结果一致（幂等）。
+      await this.refresh()
+      return true
+    },
+
+    /** 分组键 → 可读的分组名（确认文案里用）。 */
+    groupLabelOf(groupKey) {
+      if (!groupKey || groupKey === GROUP_MANUAL) return '手动节点'
+      for (const g of this.nodeGroups) {
+        if (g.id === groupKey) return g.name
+      }
+      return groupKey
     },
 
     /** 把所选节点的本地端口置于未分配（后端会先停掉激活中的）。 */

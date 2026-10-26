@@ -1254,3 +1254,16 @@ body.cp-float-window .el-overlay-dialog {
 body.cp-col-reordering {
   cursor: grabbing !important;
 }
+
+/* ---------------------------------------------------------------------------
+ * 节点行拖拽（抓手在「别名」列里，见 NodeCell.vue）。
+ *
+ * 【为什么复用上面那套三态的说法】它与列头拖拽是**同一类交互**（按住把手拖动），
+ * 光标必须一样：悬浮是 grab（抓手自己的 cursor），拖动中给 body 挂
+ * .cp-row-reordering，整窗攥住手 —— 指针拖到表格之外、拖到别的行上，都还看得出来
+ * "我正在搬它"。!important 的理由同上面那条：EP 的列宽逻辑会往
+ * document.body.style.cursor 写 inline 值，不加 !important 盖不住。
+ * --------------------------------------------------------------------------- */
+body.cp-row-reordering {
+  cursor: grabbing !important;
+}

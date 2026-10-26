@@ -23,6 +23,14 @@ import { latestLatency } from '../nodesort'
 const props = defineProps({
   row: { type: Object, required: true },
   col: { type: String, required: true },
+  // 拖拽排序的抓手状态（见 NodeTable.vue 的节点行拖拽）。
+  //
+  // 【为什么用 prop 传进来，而不是在这里自己管】抓手的按下起点、位移门槛、
+  // 落点判定都在 NodeTable 里（那里才拿得到整张表的行与滚动容器）；单元格只负责
+  // "画一个把手、把 pointerdown 转出去、按状态上色"。两者用同一份状态，
+  // 才不会出现"行已经在拖了、抓手还画着未拖动的样子"。
+  canDrag: { type: Boolean, default: false },
+  dragging: { type: Boolean, default: false },
 })
 
 const store = useStore()
@@ -139,8 +147,32 @@ async function copyPort() {
     <span class="cp-tag-row"><span class="cp-tag is-brand">{{ row.protocolLabel }}</span></span>
   </template>
 
-  <!-- 别名：前面带状态点，这里也承担"测试中"的指示 -->
+  <!--
+    别名：前面带状态点，这里也承担"测试中"的指示。
+
+    【拖拽抓手为什么放在这一格里】使用者要求"抓手放在行首/「别名」单元格内，
+    **不要新增一列**" —— 新增列会牵动列目录、列宽自适应、列顺序归一化与一堆契约测试。
+    抓手只在悬停这一行时出现（见样式里的 .el-table__row:hover），
+    而且只在 col === 'name' 这一格里渲染：其它列不需要把手。
+  -->
   <template v-else-if="col === 'name'">
+    <!--
+      抓手：纯 pointerdown 转出去，自己不改任何状态。
+      【为什么 @click.stop】行上单击是"选中"、双击是"编辑"，点一下抓手不该改选中集合
+      （真正的守卫在 NodeTable 的 onRowClick 里按 settledDrag 吞掉整次手势的 click，
+      这里这一下是给"只按了一下没拖"的情况兜底）。
+    -->
+    <span
+      v-if="canDrag"
+      class="cp-grip"
+      :class="{ 'is-dragging': dragging }"
+      title="按住拖动：换顺序，或拖到别的分组"
+      aria-hidden="true"
+      @pointerdown.prevent.stop="$emit('drag-start', { id: row.id, event: $event })"
+      @click.stop
+      @dblclick.stop
+      >⠿</span
+    >
     <span class="cp-name">
       <span class="cp-dot" :class="stateClass" />
       <span :title="row.name">{{ row.name }}</span>
@@ -327,6 +359,53 @@ async function copyPort() {
 </template>
 
 <style scoped>
+/*
+ * 拖拽抓手（⠿）：只在**悬停这一行**时出现。
+ *
+ * 【为什么用 opacity 而不是 display/width】显隐要有过渡、而且要能参与行内排版：
+ * 用 display:none 会让别名文字在悬停时"跳一下"（宽度从 0 变成 14px），
+ * 而 width 过渡同理。这里【始终占位】、只过渡透明度与颜色 ——
+ * 代价是别名整体右移一点点，换来的是"抓手出现时全行不抖"。
+ *
+ * 【为什么常驻占位却不给 pointer 事件】不可拖时（表头排序生效 / 没有节点）
+ * 干脆不渲染（见模板的 v-if），所以这里不用管"禁用态"。
+ */
+.cp-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  margin-right: 2px;
+  color: var(--cp-text-3);
+  font-size: 13px;
+  line-height: 1;
+  /* 【为什么要把这几个字体排上来】⠿（U+283F）是盲文点阵字符：系统默认的界面字体
+     （Segoe UI / 微软雅黑）里不一定有它的字形，缺字时会退化成"豆腐块"（□）。
+     这几个字体都带盲文点阵，排在前面能保证它在 Windows / macOS 上都画得出点。
+     最后再退到 CSS 变量里那套界面字体，不至于因为字体缺失而整块空白。 */
+  font-family: 'Segoe UI Symbol', 'Apple Symbols', 'Noto Sans Symbols 2', var(--cp-font, sans-serif);
+  cursor: grab;
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease;
+  user-select: none;
+  /* 抓手本身不参与文本选择：拖的时候不该把别名选成一片蓝 */
+  -webkit-user-select: none;
+}
+/* 悬停整行时出现。用行选择器而不是抓手的 :hover：使用者要的是"鼠标移到行上"，
+   而不是"精确压在 14px 的字符上"才出现。 */
+:global(.cp-table-wrap .el-table__body tr.el-table__row:hover) .cp-grip {
+  opacity: 1;
+}
+.cp-grip:hover {
+  color: var(--cp-brand);
+}
+/* 正在被拖动的那一行：抓手保持可见、攥住的手型（与列头拖拽同一套语义）。 */
+.cp-grip.is-dragging {
+  opacity: 1;
+  cursor: grabbing;
+  color: var(--cp-brand);
+}
+
 /*
  * 标签单元格：与别名列的 .cp-name 同一套做法 —— 用 flex 让内容真正垂直居中。
  *

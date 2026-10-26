@@ -56,6 +56,22 @@ export const mockApi = {
     return Promise.resolve(mockApi.logs)
   },
 
+  /**
+   * 拖拽排序 / 拖到别的分组。
+   *
+   * 【为什么这里走真的 wails 替身】方法与参数名是**冻结的接口**
+   * （App.MoveNodes(ids, targetGroup, beforeID)）。探针用例在干净进程里核对
+   * "api.moveNodes 打出去的是 main.API.MoveNodes + 三个参数"，名字写错就会红。
+   */
+  moveNodes(ids, targetGroup, beforeID) {
+    mockApi.calls.push('MoveNodes')
+    mockApi.moved.push({ ids: [...ids], targetGroup, beforeID })
+    return call('MoveNodes', ids, targetGroup, beforeID)
+  },
+
+  /** 记录每一次 MoveNodes 的参数（测试用它验"落点是不是邻居 id 而不是屏幕下标"）。 */
+  moved: [],
+
   clearLogs() {
     mockApi.calls.push('ClearLogs')
     if (mockApi.clearLogsImpl) return mockApi.clearLogsImpl()
@@ -91,6 +107,7 @@ export function resetMockApi() {
   mockApi.getNodesCount = 0
   mockApi.testing = false
   mockApi.handlers = {}
+  mockApi.moved = []
 }
 
 export function notify() {}

@@ -1,0 +1,549 @@
+/**
+ * 节点行拖拽排序 / 拖到别的分组：纯判定 + store 落点契约的验证脚本（node --test）。
+ *
+ * 【要盯住的那几条】这套交互里最容易"看起来对、其实错"的地方有四类，
+ * 每一条都在这里钉住：
+ *   1. **落点必须是"邻居 id + 前/后"**，不是屏幕下标。组内默认只渲染前 200 个
+ *      （store.js 的 GROUP_LIMIT），把可见第 3 行拖到第 2 行时，如果前端按可见下标
+ *      发出去，节点会被插到第 200 位之后 —— 看着换了个位置、一刷新又不见了。
+ *      这里用一份 205 个节点的完整列表 + 只有 200 行的视图把这件事钉死。
+ *   2. **表头排序生效时不许拖**：那时列表是纯视图排序，拖出来的却是另一份基准顺序。
+ *   3. **折叠的组**：它的 children 是空数组，落点只能是"放进这一组"（末尾），
+ *      绝不能给它写 children（会把收起的组自己撑开）。
+ *   4. **拖完那一下 click 必须被吞掉**：否则每次拖完选中集合都变。
+ *
+ * 最后几条是组件文本契约（本仓库的测试设施没有 DOM，只能钉"组件用了这些函数、
+ * 接上了这些事件"）。
+ *
+ * 【没有验到的】没有 DOM、没有 Element Plus、没有真机拖拽：抓手长什么样、
+ * 自动滚动的速度、插入线画在哪一像素、光标有没有变，都只是文本契约，
+ * 不等于观感与手感。
+ *
+ * 跑法：cd desktop/frontend && npm test
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import {
+  MANUAL_GROUP,
+  NODE_DRAG_TOLERANCE_PX,
+  beyondDragTolerance,
+  canDragRows,
+  isNodeDragStart,
+  nodeDragIds,
+  nodeMoveConfirmText,
+  nodeMoveManualGroupWarning,
+  nodeMoveNeedsConfirm,
+  resolveNodeDrop,
+  rowDropZone,
+} from '../src/nodedrag.js'
+
+const src = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
+
+// ---------------------------------------------------------------------------
+// 工具：造节点 / 造分组树行（形状与 store.tableRows 一致）
+// ---------------------------------------------------------------------------
+
+const node = (id, extra = {}) => ({
+  id,
+  name: id,
+  groupKey: MANUAL_GROUP,
+  subId: '',
+  group: '',
+  ...extra,
+})
+
+const subNode = (id, subId, extra = {}) =>
+  node(id, { groupKey: subId, subId, ...extra })
+
+/**
+ * 造一棵"分组树行"。
+ *
+ * @param groups [{id, nodes, open}] —— open 为 false 时 children 是**空数组**，
+ *   与折叠组的真实形状一致（store.tableRows 就是这么给的）。
+ */
+const tree = (groups) =>
+  groups.map((g) => ({
+    id: `g:${g.id}`,
+    __group: true,
+    group: { id: g.id, name: g.id, isManual: g.id === MANUAL_GROUP, nodes: g.nodes },
+    children: g.open === false ? [] : g.nodes,
+    hiddenCount: 0,
+  }))
+
+/** 造"完整节点表"（byId 用）。 */
+const byIdOf = (nodes) => Object.fromEntries(nodes.map((n) => [n.id, n]))
+
+/** 一次拖动的入参（默认落在第一行上半 = 插到它前面）。 */
+function dropArgs(rows, all, draggedId, pointerY, extra = {}) {
+  const first = rows[0]
+  const hitRow = extra.hitRow === undefined ? (first.__group ? null : first) : extra.hitRow
+  return {
+    pointerY,
+    rows,
+    draggedId,
+    byId: byIdOf(all),
+    groupIdOf: (n) => n?.groupKey || MANUAL_GROUP,
+    isOpen: extra.isOpen || ((g) => g !== 'closed'),
+    hit: hitRow ? { row: hitRow, rect: extra.rect || { top: 100, height: 30 } } : null,
+    zone: extra.zone || 'before',
+    elementTop: extra.elementTop ?? 100,
+    ...extra.extra,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 一、拖动门槛：只有位移，没有长按
+// ---------------------------------------------------------------------------
+
+test('拖动门槛是位移（3px），不是时间：按住抓手立刻可拖，没有任何等待', () => {
+  assert.equal(NODE_DRAG_TOLERANCE_PX, 3, '与列头拖拽同一个容差，手感必须一致')
+  assert.equal(beyondDragTolerance(10, 12, 3), false, '2px 不算拖（手抖）')
+  assert.equal(beyondDragTolerance(10, 13, 3), true, '正好 3px 就算越过（不含隐式等待）')
+  assert.equal(beyondDragTolerance(10, 7, 3), true, '往反方向同样算')
+  assert.equal(isNodeDragStart({ x: 0, y: 0 }, { x: 0, y: 0 }), false)
+  assert.equal(isNodeDragStart({ x: 0, y: 0 }, { x: 1, y: 1 }), false)
+  assert.equal(isNodeDragStart({ x: 0, y: 0 }, { x: 3, y: 0 }), true)
+  assert.equal(isNodeDragStart({ x: 0, y: 0 }, { x: 0, y: 4 }), true)
+  assert.equal(isNodeDragStart(null, { x: 9, y: 9 }), false, '缺坐标不许开始拖')
+})
+
+test('行内上半 → 插到这一行之前，下半 → 之后', () => {
+  const rect = { top: 100, height: 30 } // 中线 115
+  assert.equal(rowDropZone(100, rect), 'before')
+  assert.equal(rowDropZone(114, rect), 'before')
+  assert.equal(rowDropZone(115, rect), 'after', '正好压中线算"之后"')
+  assert.equal(rowDropZone(130, rect), 'after')
+  assert.equal(rowDropZone(100, null), 'after', '拿不到矩形时给个安全默认值，不许抛')
+})
+
+// ---------------------------------------------------------------------------
+// 二、表头排序生效时禁拖（使用者的第 4 条）
+// ---------------------------------------------------------------------------
+
+test('表头排序生效时一律不许拖', () => {
+  assert.equal(canDragRows(null), true, '没排序 → 可拖')
+  assert.equal(canDragRows({ key: '', order: null }), true)
+  assert.equal(canDragRows({ key: 'latency', order: 'ascending' }), false, '升序生效 → 禁拖')
+  assert.equal(canDragRows({ key: 'name', order: 'descending' }), false, '降序生效 → 禁拖')
+  assert.equal(canDragRows({ key: 'latency', order: null }), true, '有列没方向 = 没排序')
+})
+
+// ---------------------------------------------------------------------------
+// 三、落点：邻居 id + 前/后（同一组内、跨组、组头、折叠组、空白区）
+// ---------------------------------------------------------------------------
+
+test('同一组内拖到某一行的上半 → beforeId 就是那一行（组内重排）', () => {
+  const a = node('a')
+  const b = node('b')
+  const c = node('c')
+  const rows = tree([{ id: MANUAL_GROUP, nodes: [a, b, c] }])
+  const drop = resolveNodeDrop(dropArgs(rows, [a, b, c], 'c', 100, { hitRow: rows[0].children[0] }))
+  assert.deepEqual(drop, { group: MANUAL_GROUP, beforeId: 'a', zone: 'before' })
+})
+
+test('拖到某一行的下半 → beforeId 为空，由调用方换算成"下一行之前"（后端只认 beforeId）', () => {
+  const a = node('a')
+  const b = node('b')
+  const rows = tree([{ id: MANUAL_GROUP, nodes: [a, b] }])
+  const drop = resolveNodeDrop(
+    dropArgs(rows, [a, b], 'a', 130, { hitRow: b, zone: 'after' }),
+  )
+  assert.deepEqual(drop, { group: MANUAL_GROUP, beforeId: null, zone: 'after' })
+})
+
+test('拖到组头上 → 放进这个组，落点是该组末尾（beforeId 为空）', () => {
+  const a = node('a')
+  const rows = tree([{ id: MANUAL_GROUP, nodes: [a] }])
+  const drop = resolveNodeDrop(
+    dropArgs(rows, [a], 'a', 105, { hitRow: rows[0], zone: 'before' }),
+  )
+  assert.deepEqual(drop, { group: MANUAL_GROUP, beforeId: null, zone: 'group' })
+})
+
+test('折叠的组（children 为空）→ 放进该组末尾，且**绝不**动 children', () => {
+  const hidden = node('h1', { groupKey: 'closed', group: 'closed' })
+  const rows = tree([{ id: 'closed', nodes: [hidden], open: false }])
+  const before = JSON.stringify(rows)
+  const drop = resolveNodeDrop(
+    dropArgs(rows, [hidden], 'other', 105, {
+      hitRow: rows[0],
+      isOpen: (g) => g !== 'closed',
+    }),
+  )
+  assert.deepEqual(drop, { group: 'closed', beforeId: null, zone: 'group' })
+  assert.equal(JSON.stringify(rows), before, '折叠组的 children 一个字都不许改（会给它撑开）')
+  assert.deepEqual(rows[0].children, [], '折叠态的 children 必须还是空数组')
+})
+
+test('指针落在表格末尾的空白处 → 最后一组的末尾（R9 要有明确语义）', () => {
+  const a = node('a')
+  const s = subNode('s', 'sub1')
+  const rows = tree([
+    { id: MANUAL_GROUP, nodes: [a] },
+    { id: 'sub1', nodes: [s] },
+  ])
+  // pointerY 在 elementTop 之下、又没命中任何一行（hit=null）
+  const drop = resolveNodeDrop(
+    dropArgs(rows, [a, s], 'a', 900, { hitRow: null, elementTop: 100 }),
+  )
+  assert.deepEqual(drop, { group: 'sub1', beforeId: null, zone: 'group' })
+})
+
+test('指针在表格之外（上方）又没有命中行 → 什么都不做', () => {
+  const a = node('a')
+  const rows = tree([{ id: MANUAL_GROUP, nodes: [a] }])
+  const drop = resolveNodeDrop(
+    dropArgs(rows, [a], 'a', 10, { hitRow: null, elementTop: 100 }),
+  )
+  assert.equal(drop, null)
+})
+
+// ---------------------------------------------------------------------------
+// 四、截断：可见前 200 里拖动，完整列表里位置必须正确
+// ---------------------------------------------------------------------------
+
+/**
+ * 把一次落点应用到**完整**节点列表上（这里只做"按 beforeId 找下标"这一步 ——
+ * 与后端 internal/app 的 moveNodesInConfig 同一个语义）。
+ */
+function applyDrop(fullIds, movedId, beforeId) {
+  const rest = fullIds.filter((x) => x !== movedId)
+  const at = beforeId ? rest.indexOf(beforeId) : rest.length
+  const out = rest.slice()
+  out.splice(at < 0 ? rest.length : at, 0, movedId)
+  return out
+}
+
+test('截断列表内拖动：可见第 3 行拖到第 2 行，完整列表里的位置也必须正确', () => {
+  // 205 个节点，但视图只渲染前 200 个（GROUP_LIMIT 的效果）
+  const all = []
+  for (let i = 0; i < 205; i++) all.push(subNode(`c${String(i).padStart(3, '0')}`, 'sub1'))
+  const visible = all.slice(0, 200)
+  const rows = tree([{ id: 'sub1', nodes: visible }])
+
+  // 把可见的第 3 行（c002）拖到第 2 行（c001）的上半
+  const drop = resolveNodeDrop(
+    dropArgs(rows, all, 'c002', 100, { hitRow: visible[1], rect: { top: 100, height: 30 } }),
+  )
+  assert.equal(drop.beforeId, 'c001', '落点必须是邻居 id，不是屏幕下标 1')
+  assert.equal(drop.group, 'sub1')
+
+  const next = applyDrop(
+    all.map((n) => n.id),
+    'c002',
+    drop.beforeId,
+  )
+  assert.deepEqual(next.slice(0, 4), ['c000', 'c002', 'c001', 'c003'], '完整列表里位置正确')
+  assert.equal(next.length, 205, '一个节点都不许丢')
+  assert.equal(next[3], 'c003', '截断点附近也不能错位')
+
+  // 【反例】如果落点用"可见下标"表达（1），插到完整列表的第 1 位 —— 看起来也对；
+  // 但真正会出事的是"拖到可见最后一行之后"：按可见下标会插到第 200 位，
+  // 而按 beforeId（下一行 = c200）插到第 199 位之后。这里把那个差别钉住。
+  const lastVisible = visible[199]
+  const dropEnd = resolveNodeDrop(
+    dropArgs(rows, all, 'c000', 900, { hitRow: null, elementTop: 100 }),
+  )
+  assert.equal(dropEnd.beforeId, null, '空白区 = 该组末尾')
+  const nextEnd = applyDrop(
+    all.map((n) => n.id),
+    'c000',
+    dropEnd.beforeId,
+  )
+  assert.equal(nextEnd[nextEnd.length - 1], 'c000')
+  assert.equal(lastVisible.id, 'c199')
+})
+
+// ---------------------------------------------------------------------------
+// 五、提取确认（订阅节点被拖出去）
+// ---------------------------------------------------------------------------
+
+test('拖到别的分组：订阅节点需要确认，手动节点不需要', () => {
+  const manual = node('m')
+  const sub = subNode('s', 'sub1')
+  const nodes = [manual, sub]
+  assert.deepEqual(nodeMoveNeedsConfirm(nodes, ['m'], 'sub2'), [], '手动节点换组没有副作用')
+  assert.deepEqual(
+    nodeMoveNeedsConfirm(nodes, ['s'], 'sub2').map((n) => n.id),
+    ['s'],
+    '订阅节点拖到别的分组 = 要提取，必须确认',
+  )
+  assert.deepEqual(nodeMoveNeedsConfirm(nodes, ['s'], 'sub1'), [], '在自己那条订阅里挪位置不算提取')
+  assert.deepEqual(
+    nodeMoveNeedsConfirm(nodes, ['s'], MANUAL_GROUP).map((n) => n.id),
+    ['s'],
+    '拖到「手动节点」那一组同样是"离开原订阅"，必须由用户先确认',
+  )
+})
+
+test('确认文案必须说清两件事：从订阅里取出、以及机场同名节点不会自己回来', () => {
+  const text = nodeMoveConfirmText([{ id: 's', name: '🇭🇰香港1号' }], '机场二')
+  assert.match(text, /从订阅里取出/, '要说清"取出"')
+  assert.match(text, /🇭🇰香港1号/, '要点名是哪个节点')
+  assert.match(text, /机场二/, '要说清放进哪一组')
+  assert.match(text, /不会自己再回来/, '要说清机场那边同名节点不会再回来')
+  assert.match(text, /身份相同|被跳过/, '要给出"为什么不会再回来"的原因')
+})
+
+test('确认文案里节点很多时只列前几个，但有总数', () => {
+  const many = Array.from({ length: 9 }, (_, i) => ({ id: `s${i}`, name: `N${i}` }))
+  const text = nodeMoveConfirmText(many, '手动节点')
+  assert.match(text, /将把 9 个节点/)
+  assert.match(text, /等 9 个/)
+})
+
+test('往「手动节点」拖订阅节点：必须显式拒绝并解释（不能"拖了没反应"）', () => {
+  const manual = node('m')
+  const sub = subNode('s', 'sub1', { name: '香港1号' })
+  assert.equal(nodeMoveManualGroupWarning([manual], ['m']), null, '手动节点没有这个问题')
+  const w = nodeMoveManualGroupWarning([manual, sub], ['s'])
+  assert.ok(w, '订阅节点必须有解释')
+  assert.match(w, /香港1号/)
+  assert.match(w, /还在订阅里/)
+  assert.match(w, /别的分组/, '要指出可行路径一：拖到别的分组（会问要不要取出）')
+  assert.match(w, /删掉那条订阅/, '要指出可行路径二：删订阅之后节点保留成手动节点')
+})
+
+// ---------------------------------------------------------------------------
+// 六、多选语义：只移动被拖的那一行
+// ---------------------------------------------------------------------------
+
+test('多选时也只移动被拖的那一行（明确的一种语义）', () => {
+  assert.deepEqual(nodeDragIds('a', ['a', 'b', 'c']), ['a'], '谁被按住谁动，没有例外')
+  assert.deepEqual(nodeDragIds('b', ['a', 'b']), ['b'])
+  assert.deepEqual(nodeDragIds('', ['a', 'b']), [], '没抓住行就什么都不做')
+  assert.deepEqual(nodeDragIds('a', []), ['a'])
+})
+
+// ---------------------------------------------------------------------------
+// 七、store.moveNodes：落点原样发出去 + 取消确认就什么都不改
+// ---------------------------------------------------------------------------
+
+// store.js 的初始化会读 localStorage；Node 里没有，给一个内存版。
+globalThis.localStorage = {
+  _m: new Map(),
+  getItem(k) {
+    return this._m.has(k) ? this._m.get(k) : null
+  },
+  setItem(k, v) {
+    this._m.set(k, String(v))
+  },
+  removeItem(k) {
+    this._m.delete(k)
+  },
+}
+
+const { register } = await import('node:module')
+// 用**录制版** wails 替身：本文件要验"store.moveNodes 到底把什么参数交给了后端"，
+// 默认的空壳替身会直接抛错（它专门用来防止测试真的碰后端）。
+register('./loader.mjs?stub=wails-recorder.mjs', {
+  parentURL: import.meta.url,
+  data: { fixtures: new URL('./fixtures/', import.meta.url).href },
+})
+const { createPinia, setActivePinia } = await import('pinia')
+const { mockApi, resetMockApi } = await import(new URL('./fixtures/api.mjs', import.meta.url).href)
+const { callNames, callArgs } = await import(new URL('./fixtures/wails-recorder.mjs', import.meta.url).href)
+const { ElMessageBox, resetElementPlusStub } = await import(
+  new URL('./fixtures/element-plus.mjs', import.meta.url).href
+)
+const { useStore } = await import(new URL('../src/store.js', import.meta.url).href)
+
+function freshStore() {
+  setActivePinia(createPinia())
+  const store = useStore()
+  store.bindEvents()
+  return store
+}
+
+/** 表格里一行的最小形状（store 只做归堆，用得上 groupKey/subId）。 */
+const view = (id, extra = {}) => ({
+  id,
+  name: id,
+  groupKey: MANUAL_GROUP,
+  subId: '',
+  group: '',
+  ...extra,
+})
+
+test('store.moveNodes 把 (ids, targetGroup, beforeId) 原样交给后端，并立刻重拉', async () => {
+  resetMockApi()
+  resetElementPlusStub()
+  callNames.length = 0
+  callArgs.length = 0
+  const store = freshStore()
+  mockApi.nodes = [view('a'), view('b')]
+
+  await store.moveNodes(['b'], MANUAL_GROUP, 'a')
+
+  assert.deepEqual(mockApi.moved, [{ ids: ['b'], targetGroup: MANUAL_GROUP, beforeID: 'a' }])
+  assert.deepEqual(mockApi.calls.filter((c) => c === 'MoveNodes'), ['MoveNodes'])
+  // 【冻结的接口名与参数顺序】后端那一个绑定就叫 MoveNodes，参数是
+  // (ids, targetGroup, beforeID)。名字对、顺序错一样是坏的（beforeID 会被当成分组）。
+  const sent = callArgs.find((c) => c.name === 'main.API.MoveNodes')
+  assert.ok(sent, `api.moveNodes 打出去的方法名必须是 main.API.MoveNodes，实际 ${callNames.join(',')}`)
+  assert.deepEqual(sent.args, [['b'], MANUAL_GROUP, 'a'], '参数顺序必须是 (ids, targetGroup, beforeID)')
+  assert.ok(mockApi.getNodesCount > 0, '拖动是显式动作，必须立刻重拉（不能等 700ms 去抖）')
+  assert.equal(ElMessageBox.calls.length, 0, '手动节点换组不需要确认')
+})
+
+test('拖订阅节点到别的分组：先弹确认；用户取消 → 一个请求都不发', async () => {
+  resetMockApi()
+  resetElementPlusStub()
+  const store = freshStore()
+  // 【为什么要 refresh 而不是直接写 store.nodes】真实路径上节点列表来自后端；
+  // 而这条用例要验的正是"store 里那两个节点里有一个是订阅节点"这个判据，
+  // 直接写字段容易被别处的刷新覆盖掉（refresh 走的是生产代码那一条路）。
+  mockApi.nodes = [view('a'), view('s', { groupKey: 'sub1', subId: 'sub1' })]
+  await store.refresh()
+
+  ElMessageBox.impl = () => Promise.reject(new Error('cancel'))
+  const ok = await store.moveNodes(['s'], 'sub2', '')
+
+  assert.equal(ok, false, '取消要如实返回 false')
+  assert.equal(ElMessageBox.calls.length, 1, '必须弹一次确认')
+  assert.deepEqual(mockApi.moved, [], '用户取消之后一个移动请求都不许发')
+  assert.equal(mockApi.calls.filter((c) => c === 'MoveNodes').length, 0)
+})
+
+test('拖订阅节点到别的分组：确认之后才真的移动', async () => {
+  resetMockApi()
+  resetElementPlusStub()
+  const store = freshStore()
+  mockApi.nodes = [view('s', { groupKey: 'sub1', subId: 'sub1' })]
+  await store.refresh()
+  store.subscriptions = [{ subscription: { id: 'sub2', name: '机场二' } }]
+
+  const ok = await store.moveNodes(['s'], 'sub2', '')
+
+  assert.equal(ok, true)
+  assert.deepEqual(mockApi.moved, [{ ids: ['s'], targetGroup: 'sub2', beforeID: '' }])
+  assert.match(ElMessageBox.calls[0].message, /从订阅里取出/)
+  assert.match(ElMessageBox.calls[0].message, /机场二/)
+})
+
+test('拖订阅节点到「手动节点」那一组：直接拒绝并解释，一个请求都不发', async () => {
+  resetMockApi()
+  resetElementPlusStub()
+  const store = freshStore()
+  mockApi.nodes = [view('s', { groupKey: 'sub1', subId: 'sub1', name: '香港1号' })]
+  await store.refresh()
+
+  const ok = await store.moveNodes(['s'], MANUAL_GROUP, '')
+
+  assert.equal(ok, false)
+  assert.deepEqual(mockApi.moved, [], '被拒绝时不许发移动请求')
+  assert.equal(ElMessageBox.calls.length, 0, '这是"不允许"而不是"要确认"，不该弹确认框')
+})
+
+// ---------------------------------------------------------------------------
+// 八、组件文本契约（没有 DOM，只能钉"接上了这套东西"）
+// ---------------------------------------------------------------------------
+
+test('NodeCell.vue：抓手只在「别名」列渲染，且不给它新增列', () => {
+  const cell = src('../src/components/NodeCell.vue')
+  assert.match(cell, /class="cp-grip"/, '缺抓手')
+  // 抓手必须在 col === 'name' 那一支里
+  const nameBranch = cell.match(/v-else-if="col === 'name'">([\s\S]*?)<\/template>/)
+  assert.ok(nameBranch, '找不到别名列的模板分支')
+  assert.match(nameBranch[1], /cp-grip/, '抓手必须在别名列里')
+  // 其它列不许出现抓手：模板里整份文件只该有**一个** class="cp-grip"
+  assert.equal(
+    (cell.match(/class="cp-grip"/g) || []).length,
+    1,
+    '抓手只能出现一次（在别名列里），别的列不许有',
+  )
+  // 样式里必须有悬停才出现的规则（hover 才显示，不是常驻）
+  assert.match(cell, /tr\.el-table__row:hover\)\s*\.cp-grip/, '缺"悬停整行才出现"的规则')
+  assert.match(cell, /cursor:\s*grab/, '抓手的光标必须是 grab（与列拖拽同一套）')
+  assert.match(cell, /@pointerdown\.prevent\.stop/, '抓手必须拦住 pointerdown（否则会开始选文字/原生拖放）')
+  // 【不许新增列】列目录里不能多出"抓手"这一列
+  const columns = src('../src/columns.js')
+  assert.doesNotMatch(columns, /grip|抓手/, '不许往列目录里新增一列')
+})
+
+test('NodeTable.vue：拖完吞 click、按住抓手起步、排序生效时禁拖', () => {
+  const vue = src('../src/components/NodeTable.vue')
+  // 1) 守卫：收拖动时置位
+  assert.match(vue, /dragState\.settledDrag = dragState\.active/, '收拖动时必须先判"这次是拖动"再清零')
+  // 2) 行上三类点击都要吞掉那一下（守卫在函数体最开头，注释之后）
+  const click = vue.match(/function onRowClick\(row, column, ev\)\s*\{([\s\S]*?)\n\}/)
+  assert.ok(click, '找不到 onRowClick')
+  assert.match(click[1], /dragState\.settledDrag\)\s*return/, 'onRowClick 开头必须吞掉刚拖过的那一下')
+  const dbl = vue.match(/function onRowDblClick\(row\)\s*\{([\s\S]*?)\n\}/)
+  assert.ok(dbl, '找不到 onRowDblClick')
+  assert.match(dbl[1], /dragState\.settledDrag\)\s*return/, 'onRowDblClick 开头也要吞（否则拖完会弹出编辑框）')
+  const menu = vue.match(/function onRowContextMenu\(row, column, ev\)\s*\{([\s\S]*?)\n\}/)
+  assert.ok(menu, '找不到 onRowContextMenu')
+  assert.match(menu[1], /dragState\.settledDrag\)\s*return/, '右键也走同一个守卫')
+  // 3) 清守卫必须是一条**没有条件**的按下路径
+  const press = vue.match(/function onTableAnyPointerDown\(\)\s*\{([^}]*)\}/)
+  assert.ok(press, '缺少"新手势开始清守卫"的 onTableAnyPointerDown')
+  assert.match(press[1], /dragState\.settledDrag = false/)
+  assert.doesNotMatch(press[1], /\bif\b|return/, '清守卫不许带条件（带条件就会漏清）')
+  assert.match(vue, /addEventListener\('pointerdown', onTableAnyPointerDown\)/)
+  assert.match(vue, /removeEventListener\('pointerdown', onTableAnyPointerDown\)/)
+  // 4) 排序生效时禁拖
+  assert.match(vue, /const canDrag = computed\(\(\) => canDragRows\(active\.value\)\)/)
+  assert.match(vue, /:can-drag="c\.key === 'name' && canDrag"/, '抓手必须接上 canDrag')
+  // 5) 落点判定走纯函数
+  assert.match(vue, /resolveNodeDrop\(\{/, '落点必须走可单测的纯函数')
+  assert.match(vue, /rowDropZone\(/, '行内前/后判定必须走纯函数')
+  // 6) 抓手事件接到 startNodeDrag
+  assert.match(vue, /@drag-start="\(p\) => startNodeDrag\(p\.id, p\.event\)"/)
+  // 7) 拖动中的行有明确视觉态
+  assert.match(vue, /cp-row-dragging/, '被抓的行必须有视觉态')
+  // 8) 插入指示线 + 组头高亮
+  assert.match(vue, /cp-node-dropline/, '缺横向插入指示线')
+  assert.match(vue, /cp-drop-group/, '缺组头高亮')
+  // 9) 贴边自动滚动
+  assert.match(vue, /EDGE_PX/, '缺贴边自动滚动')
+  assert.match(vue, /requestAnimationFrame\(autoScrollTick\)/)
+  // 10) 折叠组悬停自动展开（复用 store.toggleGroup，绝不自己写 children）
+  assert.match(vue, /store\.toggleGroup\(groupId\)/, '自动展开必须复用 store.toggleGroup')
+  assert.doesNotMatch(vue, /\.children\s*=\s*\[/, '绝不许给折叠组的 children 写值')
+  // 11) 不长期持有 DOM 引用：按 id 现查
+  assert.match(vue, /function rowTrOf\(id\)/)
+  assert.match(vue, /rowOf\(tr\)\?\.id === id/, '按 id 现查行，不长期持有 DOM 引用')
+})
+
+test('nodesort 与 nodedrag 的分工：表头排序仍是纯视图、不落盘', () => {
+  const vue = src('../src/components/NodeTable.vue')
+  assert.doesNotMatch(vue, /store\.(nodes|tableRows)\s*=/, '不许改 store 的底层顺序')
+  // 拖动只经 store.moveNodes（由后端落盘），不在前端直接改数组
+  assert.match(vue, /store\.moveNodes\(\[id\], drop\.group, drop\.beforeId \|\| ''\)/)
+})
+
+test('api.js：moveNodes 只传 (ids, targetGroup, beforeID) 三个参数', () => {
+  const api = src('../src/api.js')
+  assert.match(api, /moveNodes: \(ids, targetGroup, beforeID\) =>/)
+  assert.match(api, /call\('MoveNodes', ids, targetGroup \|\| '', beforeID \|\| ''\)/)
+  // 【绝不回传整批节点对象】方法签名里不许出现 nodes / rows 这类整批参数
+  assert.doesNotMatch(api, /moveNodes: \(nodes/, '不许把整批节点对象发回后端')
+})
+
+test('真实的 api.js：moveNodes 打给后端的方法名与参数顺序都对得上冻结的接口', async () => {
+  // 【为什么要另起一个干净进程】本测试进程里 src/api.js 已经被 loader 换成了替身
+  // （store 那几条用例需要它）。而"真 api.js 里的名字与参数顺序对不对"恰恰要的是
+  // **真的那份** —— 一个 loader 配置只能有一套替换规则，所以换一个进程来跑
+  // （与 clear_logs.test.mjs 核对 ClearLogs 的做法完全一致）。
+  const { execFileSync } = await import('node:child_process')
+  const out = execFileSync(
+    process.execPath,
+    [
+      'tests/probe/move_nodes_binding.mjs',
+      // 必须给**绝对** file URL：register() 在探针子进程里解析它，相对说明符
+      // 在 data:/file 这两种基准下行为不同（踩过：相对路径会 ERR_UNSUPPORTED_RESOLVE_REQUEST）。
+      new URL('./loader.mjs?stub=wails-recorder.mjs', import.meta.url).href,
+    ],
+    { cwd: new URL('..', import.meta.url), encoding: 'utf8' },
+  )
+  const got = JSON.parse(out.trim().split('\n').pop())
+  assert.equal(got.ok, true, `探针失败：${got.error}`)
+  assert.deepEqual(got.callNames, ['main.API.MoveNodes'], '真 api.js 的绑定必须打到 main.API.MoveNodes')
+  assert.deepEqual(
+    got.callArgs[0].args,
+    [['n1', 'n2'], '__manual', 'n3'],
+    '参数顺序必须是 (ids, targetGroup, beforeID)',
+  )
+})
