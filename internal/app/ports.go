@@ -62,6 +62,12 @@ func (a *App) allocatorLocked(excludeID string) *ports.Allocator {
 	if a.cfg.Settings.GlobalNodePortEnabled() {
 		al.MarkProject(a.cfg.Settings.GlobalNodePort, "全局节点端口")
 	}
+	// 同理，「分流端口」（域名分流的规则入口口）也是一个会被真的 bind 的本地
+	// 监听口：自动分配节点端口时绕开它。漏了这一句，新增节点就会悄悄抢走它，
+	// 那个监听器随后绑定失败，整条域名分流跟着失效。
+	if a.cfg.Settings.RulePortEnabled() {
+		al.MarkProject(a.cfg.Settings.RulePort, "分流端口")
+	}
 	return al
 }
 

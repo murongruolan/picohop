@@ -86,6 +86,18 @@ export const mockApi = {
   getSettings: () => Promise.resolve({}),
   getMeta: () => Promise.resolve({}),
   getFront: () => Promise.resolve({}),
+  /**
+   * 「分流端口」的运行状态。
+   *
+   * 【为什么要走 call() 而不是返回一个常量】ruledrag.test.mjs 用的是**真实的**
+   * src/api.js（这个文件只在 store 那几条用例里被替换），它调 getRulesPortStatus
+   * 会打到本文件里这个同形状的方法、再经 wails 替身记下方法名 —— 名字写错时
+   * 测试立刻红，而不是等到运行期界面上一句"后端未连接"。
+   */
+  getRulesPortStatus() {
+    mockApi.calls.push('GetRulesPortStatus')
+    return call('GetRulesPortStatus')
+  },
   getNodes() {
     mockApi.getNodesCount++
     return Promise.resolve(mockApi.nodes)

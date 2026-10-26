@@ -5,8 +5,8 @@
  * 刻意保持精简：只放主流客户端里**我们真的会用到**的项。
  * 没有订阅、没有开机自启、没有一堆用不上的开关。
  */
-import { computed, reactive, ref, watch } from 'vue'
-import { Folder, Refresh, RefreshRight } from '@element-plus/icons-vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { ArrowDown, ArrowUp, Folder, Rank, Refresh, RefreshRight } from '@element-plus/icons-vue'
 import { useStore } from '../../store'
 import { useUi } from '../../ui'
 import api, { notify } from '../../api'
@@ -15,6 +15,15 @@ import {
   SPEED_SECONDS_DEFAULT,
   normalizeSpeedBudgets,
 } from '../../speedlimit'
+import {
+  RULE_DRAG_TOLERANCE_PX,
+  ensureRuleIds,
+  isRuleDragStart,
+  moveRule,
+  resolveRuleDrop,
+  ruleDropZone,
+  stripRuleIds,
+} from '../../ruledrag'
 
 const store = useStore()
 const ui = useUi()
@@ -188,8 +197,284 @@ function blankSettings() {
     shortcutToggleAll: 'Ctrl+Alt+Shift+A',
     // 订阅下载用的 UA。默认值与后端 config.DefaultSubscriptionUA 保持一致。
     subscriptionUserAgent: 'clash.meta/mihomo-1.19.32',
+    // ---- 域名分流 ----
+    // 分流端口：0 = 关闭（默认）。它**只**影响从这个口进来的连接，
+    // 每节点端口与「全局节点端口」的语义一个字都不变。
+    rulePort: 0,
+    // 全不命中的动作：空串 = 直连。界面上写清楚它是什么（见那一行的 tooltip）。
+    ruleDefaultAction: '',
+    rules: [],
   }
 }
+
+/* ---------------------------------------------------------------------------
+ * 域名分流
+ * ------------------------------------------------------------------------ */
+
+/** 规则类型下拉。值与 Go 侧的 config.RuleType* 常量一一对应。 */
+const ruleTypeOptions = [
+  { value: 'domain', label: '全等域名', hint: '只匹配 example.com 本身' },
+  { value: 'domain-suffix', label: '域名后缀', hint: '匹配 example.com 与它的所有子域名' },
+  { value: 'domain-keyword', label: '域名关键字', hint: '域名里含这几个字就匹配' },
+]
+
+/** 分流端口的区间与全局节点端口一致（1-65535，0 = 关闭）。 */
+const RULE_PORT_MAX = 65535
+
+/**
+ * 把读回来的分流端口收拾成一个合法整数。
+ *
+ * 【为什么必须有这一层】el-input type=number 交回来的是**字符串**，而配置里
+ * 那个字段是 int；空串/非法值直接发回去会让后端反序列化失败（"设置保存不了"
+ * 却看不出为什么）。非法一律回落 0（关闭）—— 与后端 normalize() 对负数/坏值
+ * 的处理同向：坏值当"关闭"，绝不让它把启动路径拖崩。
+ */
+function normalizeRulePort(v) {
+  const n = Math.round(Number(v))
+  if (!Number.isFinite(n) || n < 0 || n > RULE_PORT_MAX) return 0
+  return n
+}
+
+/** 节点下拉的选项：直连 + 全部节点（与后端用同一套表示法：动作就是节点 id）。 */
+const ruleActionOptions = computed(() => [
+  { value: 'direct', label: '直连（不经任何节点与前置）' },
+  ...(store.nodes || []).map((n) => ({
+    value: n.id,
+    label: n.listenPort ? `${n.name} · :${n.listenPort}` : n.name,
+  })),
+])
+
+/** 规则动作的可读名（列表里显示用；节点被删掉时如实说明）。 */
+function ruleActionLabel(action) {
+  if (!action || action === 'direct') return '直连'
+  const n = (store.nodes || []).find((x) => x.id === action)
+  return n ? `节点「${n.name}」` : `节点已不存在（${action}）`
+}
+
+/** 规则类型的中文名。 */
+function ruleTypeLabel(type) {
+  return ruleTypeOptions.find((o) => o.value === type)?.label || type || '（未选类型）'
+}
+
+const rulesPortStatus = ref(null)
+
+async function refreshRulesPortStatus() {
+  try {
+    rulesPortStatus.value = await api.getRulesPortStatus()
+  } catch {
+    // 状态只是"锦上添花"的提示；拿不到就不显示，绝不因此打断设置面板。
+    rulesPortStatus.value = null
+  }
+}
+
+let ruleSeq = 0
+
+function addRule() {
+  form.rules = ensureRuleIds(
+    [...(form.rules || []), { type: 'domain-suffix', value: '', action: 'direct', enabled: true }],
+    ++ruleSeq,
+  )
+  if (!form.rulePort) form.rulePort = 10820
+  nextTick(() => {
+    const box = ruleListRef.value
+    if (box) box.scrollTop = box.scrollHeight
+  })
+}
+
+function removeRule(id) {
+  form.rules = (form.rules || []).filter((r) => r.id !== id)
+}
+
+function moveRuleBy(id, delta) {
+  const list = form.rules || []
+  const from = list.findIndex((r) => r.id === id)
+  if (from < 0) return
+  const to = from + delta
+  if (to < 0 || to >= list.length) return
+  // 上移/下移是拖拽的**键盘可达替代**：与拖拽写的是同一个数组、同一套落点语义。
+  const beforeId = delta < 0 ? list[to].id : list[to + 1]?.id || null
+  form.rules = moveRule(list, id, beforeId)
+}
+
+/* ---------------------------------------------------------------------------
+ * 规则行拖拽（3px 门槛 / 悬停抓手 / 插入指示线 / 拖完吞 click）
+ *
+ * 与 NodeTable.vue 的节点行拖拽是同一套交互，判定全部在 src/ruledrag.js（纯函数、
+ * 有单测）。这里只负责：拿坐标 → 问纯函数 → 写数组 / 画线 / 改类名。
+ *
+ * 【为什么用指针事件，不用 HTML5 拖放】原生 dragstart 会抢走文本框里的选择与
+ * 点击，而且门槛不可控（移动几像素就开始拖）。指针事件 + 自己的 3px 判定才与
+ * 表格那边的手感一致。
+ * ------------------------------------------------------------------------ */
+const ruleListRef = ref(null)
+const dragState = reactive({
+  id: '',
+  pointerId: -1,
+  startX: 0,
+  startY: 0,
+  x: 0,
+  y: 0,
+  active: false,
+  settledDrag: false,
+})
+const draggingRuleId = ref('')
+let ruleDropLine = null
+
+function ruleRows() {
+  const box = ruleListRef.value
+  if (!box) return []
+  return Array.from(box.querySelectorAll('[data-rule-id]'))
+}
+
+/** 指针命中的行与它的矩形（每次移动现算，不缓存）。 */
+function ruleHitAt(clientY) {
+  for (const el of ruleRows()) {
+    const rect = el.getBoundingClientRect()
+    if (rect.height <= 0) continue
+    if (clientY >= rect.top && clientY <= rect.bottom) {
+      return { id: el.getAttribute('data-rule-id'), rect }
+    }
+  }
+  return null
+}
+
+/** 当前落点（问纯函数）。 */
+function currentRuleDrop() {
+  const hit = ruleHitAt(dragState.y)
+  return resolveRuleDrop({
+    rows: (form.rules || []).map((r) => ({ id: r.id })),
+    draggedId: dragState.id,
+    hit,
+    zone: hit ? ruleDropZone(dragState.y, hit.rect) : 'after',
+  })
+}
+
+function showRuleLine(y) {
+  const box = ruleListRef.value
+  if (!box) return
+  const rect = box.getBoundingClientRect()
+  if (!ruleDropLine) {
+    ruleDropLine = document.createElement('div')
+    ruleDropLine.className = 'cp-rule-dropline'
+    document.body.appendChild(ruleDropLine)
+  }
+  ruleDropLine.style.left = `${rect.left}px`
+  ruleDropLine.style.top = `${y}px`
+  ruleDropLine.style.width = `${rect.width}px`
+  ruleDropLine.style.display = 'block'
+}
+
+function hideRuleLine() {
+  if (ruleDropLine) ruleDropLine.style.display = 'none'
+}
+
+function updateRuleMarker() {
+  hideRuleLine()
+  if (!dragState.active) return
+  const drop = currentRuleDrop()
+  if (!drop || drop.noop) return
+  const anchorId = drop.beforeId
+  const els = ruleRows()
+  // "插到某条之前" → 在那一行**上边缘**画线；末尾 → 在最后一行下边缘画线。
+  if (anchorId) {
+    const el = els.find((e) => e.getAttribute('data-rule-id') === anchorId)
+    if (el) showRuleLine(el.getBoundingClientRect().top)
+    return
+  }
+  const last = els[els.length - 1]
+  if (last) showRuleLine(last.getBoundingClientRect().bottom)
+}
+
+function startRuleDrag(id, ev) {
+  if (ev.button !== 0) return
+  dragState.id = id
+  dragState.pointerId = ev.pointerId
+  dragState.startX = ev.clientX
+  dragState.startY = ev.clientY
+  dragState.x = ev.clientX
+  dragState.y = ev.clientY
+  dragState.active = false
+  dragState.settledDrag = false
+  window.addEventListener('pointermove', onRulePointerMove, true)
+  window.addEventListener('pointerup', onRulePointerUp, true)
+  window.addEventListener('pointercancel', onRulePointerUp, true)
+  window.addEventListener('blur', onRuleDragCancel)
+}
+
+function onRulePointerMove(ev) {
+  if (ev.pointerId !== dragState.pointerId) return
+  dragState.x = ev.clientX
+  dragState.y = ev.clientY
+  if (!dragState.active) {
+    if (!isRuleDragStart({ x: dragState.startX, y: dragState.startY }, { x: ev.clientX, y: ev.clientY })) {
+      return
+    }
+    dragState.active = true
+    draggingRuleId.value = dragState.id
+    document.body.classList.add('cp-row-reordering')
+    document.body.style.cursor = 'grabbing'
+  }
+  // 拖动途中禁掉浏览器默认行为（否则按住抓手拖动会把行里的文字选成一片蓝）
+  ev.preventDefault()
+  updateRuleMarker()
+}
+
+function onRulePointerUp(ev) {
+  if (dragState.pointerId !== -1 && ev.pointerId !== dragState.pointerId) return
+  const wasActive = dragState.active
+  const id = dragState.id
+  // 【落点必须在收痕迹之前算】收痕迹会清掉坐标，之后再问就晚了。
+  const drop = wasActive ? currentRuleDrop() : null
+  endRuleDrag()
+  if (!wasActive || !drop || drop.noop) return
+  form.rules = moveRule(form.rules || [], id, drop.beforeId)
+}
+
+function onRuleDragCancel() {
+  endRuleDrag()
+}
+
+/** 收掉拖动的全部痕迹与监听（pointerup / pointercancel / blur / 卸载都到这里）。 */
+function endRuleDrag() {
+  // 【守卫必须在清零之前置位】下面几行会把 active 复位。为真时说明这一下已经被
+  // "拖动"消费掉，紧随其后由 click 触发的事件必须吞掉（见 onRuleHandleClick）。
+  dragState.settledDrag = dragState.active
+  window.removeEventListener('pointermove', onRulePointerMove, true)
+  window.removeEventListener('pointerup', onRulePointerUp, true)
+  window.removeEventListener('pointercancel', onRulePointerUp, true)
+  window.removeEventListener('blur', onRuleDragCancel)
+  document.body.classList.remove('cp-row-reordering')
+  document.body.style.cursor = ''
+  hideRuleLine()
+  dragState.id = ''
+  dragState.pointerId = -1
+  dragState.active = false
+  draggingRuleId.value = ''
+}
+
+/**
+ * 吞掉拖动之后紧随其后的那次 click。
+ *
+ * 【为什么不是"清掉 active 就够了"】click 是**单独**派发的（pointerup 之后），
+ * 而那时 active 已经被 endRuleDrag 复位。所以用一个单独的布尔位记"这一下被拖动
+ * 吃掉了"，并且留到**下一次 pointerdown** 才清（与表格那边同款）。
+ */
+function onRuleHandleClick(ev) {
+  if (dragState.settledDrag) {
+    ev.preventDefault()
+    ev.stopPropagation()
+  }
+}
+
+function onRuleAnyPointerDown() {
+  dragState.settledDrag = false
+}
+
+onBeforeUnmount(() => {
+  endRuleDrag()
+  ruleDropLine?.remove()
+  ruleDropLine = null
+})
 
 function blankFront() {
   return { type: 'socks5', host: '127.0.0.1', port: 10808, username: '', password: '', timeoutMs: 10000 }
@@ -220,9 +505,19 @@ watch(visible, async (v) => {
     // settingsDirty 的基准：先把非法值收拾干净再快照，"没动过却显示有改动"就不会出现。
     form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
     normalizeSpeedBudgets(form)
+    form.rulePort = normalizeRulePort(form.rulePort)
+    // 规则行的界面坐标（id）读回来时统一补一遍：它不落盘，老配置里没有；
+    // 不补的话拖拽与"上移/下移"就没有稳定落点可用。
+    ruleSeq = 0
+    form.rules = ensureRuleIds(s?.rules || [], ++ruleSeq)
+    ruleSeq = form.rules.length
+    form.ruleDefaultAction = form.ruleDefaultAction || ''
     Object.assign(front, blankFront(), f || {})
     originalFront = JSON.stringify(front)
     originalSettings = JSON.stringify(form)
+    // 「分流端口现在到底有没有在监听、为什么没在监听」只有后端知道，
+    // 打开面板时问一次，显示在端口输入框下面。
+    await refreshRulesPortStatus()
   } catch (e) {
     notify('error', '读取设置失败', String(e?.message || e))
   }
@@ -250,8 +545,16 @@ async function save() {
     // 用户手改、恢复默认、以后新增的入口都要落在同一个地方收口。
     form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
     normalizeSpeedBudgets(form)
+    // 分流端口同理；规则行的界面 id（不落盘）在提交前剥掉。
+    form.rulePort = normalizeRulePort(form.rulePort)
     if (frontDirty.value) await api.saveFront({ ...front })
-    if (settingsDirty.value) await api.saveSettings({ ...form })
+    if (settingsDirty.value) {
+      await api.saveSettings({
+        ...form,
+        rules: stripRuleIds(form.rules),
+        ruleDefaultAction: form.ruleDefaultAction || '',
+      })
+    }
     if (!frontDirty.value && !settingsDirty.value) notify('info', '没有改动', '')
     else notify('success', '设置已保存', '')
     // 主题即时生效，不用等重启
@@ -296,8 +599,16 @@ async function resetAll() {
     Object.assign(form, blankSettings(), s || {})
     form.logMaxMiB = normalizeLogMaxMiB(form.logMaxMiB)
     normalizeSpeedBudgets(form)
+    form.rulePort = normalizeRulePort(form.rulePort)
+    // 「恢复默认」会把规则表清空（Default().Settings 里没有规则），
+    // 所以界面这边的行 id 也要跟着重置。
+    ruleSeq = 0
+    form.rules = ensureRuleIds(s?.rules || [], ++ruleSeq)
+    ruleSeq = form.rules.length
+    form.ruleDefaultAction = form.ruleDefaultAction || ''
     originalSettings = JSON.stringify(form)
     store.setTheme(form.theme)
+    await refreshRulesPortStatus()
   } catch (e) {
     notify('error', '恢复失败', String(e?.message || e))
   }
@@ -457,6 +768,135 @@ const meta = computed(() => store.meta || {})
         </el-form>
         <div class="cp-hint" style="margin-top: 6px">
           导入、更新、分组与流量到期都在节点列表里：组头右键菜单。每条订阅还可以单独覆盖 UA。
+        </div>
+      </el-tab-pane>
+
+      <!-- ------------------------------------------------------------ -->
+      <el-tab-pane label="域名分流" name="rules">
+        <div class="cp-section">
+          分流端口
+          <el-tooltip
+            content="给「域名分流」单独开的一个本地端口（SOCKS5 + HTTP）。从它进来的连接按下面的规则表决定直连还是走某个节点。填 0 表示关闭。它只影响这个口：每节点端口与「全局节点端口」仍然是「连哪个口就走哪个节点」，规则不会改写它们。"
+            placement="top"
+            :show-after="400"
+          >
+            <span class="cp-tip-icon">?</span>
+          </el-tooltip>
+        </div>
+        <el-form class="cp-form" label-width="96px">
+          <el-row :gutter="14">
+            <el-col :span="9">
+              <el-form-item label="端口">
+                <el-input v-model="form.rulePort" type="number" placeholder="0 = 关闭" />
+              </el-form-item>
+            </el-col>
+            <el-col :span="15">
+              <el-form-item label="默认动作" label-width="82px">
+                <el-select v-model="form.ruleDefaultAction" style="width: 100%">
+                  <el-option label="直连" value="" />
+                  <el-option
+                    v-for="o in ruleActionOptions.filter((x) => x.value !== 'direct')"
+                    :key="o.value"
+                    :label="o.label"
+                    :value="o.value"
+                  />
+                </el-select>
+                <el-tooltip
+                  content="所有规则都没命中时走哪儿。默认是直连（与主流实现一致）：还没配规则时，分流端口的表现应该和「直接连」一样。改成某个节点之后，**所有不命中的流量**都会从那里出去。"
+                  placement="top"
+                  :show-after="400"
+                >
+                  <span class="cp-tip-icon">?</span>
+                </el-tooltip>
+              </el-form-item>
+            </el-col>
+          </el-row>
+          <div class="cp-hint">
+            <template v-if="!form.rulePort">分流端口为 0：规则不生效，没有任何监听。</template>
+            <template v-else-if="rulesPortStatus?.running">
+              正在监听 {{ rulesPortStatus.addr }} · 已启用 {{ rulesPortStatus.ruleCount }} 条规则 ·
+              用到 {{ rulesPortStatus.exitCount }} 个出口 · 默认走
+              {{ rulesPortStatus.defaultAction === 'direct' ? '直连' : ruleActionLabel(rulesPortStatus.defaultAction) }}
+            </template>
+            <template v-else>未在监听：{{ rulesPortStatus?.error || '保存后开始监听' }}</template>
+          </div>
+        </el-form>
+
+        <div class="cp-section">
+          规则（自上而下，首个命中）
+          <el-tooltip
+            content="域名匹配不区分大小写。顺序敏感：先从第一条开始试，命中即停 —— 所以把更具体的规则放在更靠前的行。拖动左侧抓手可以调整顺序；也可以键盘操作行尾的上移 / 下移按钮。"
+            placement="top"
+            :show-after="400"
+          >
+            <span class="cp-tip-icon">?</span>
+          </el-tooltip>
+          <el-button size="small" type="primary" plain @click="addRule">添加规则</el-button>
+        </div>
+
+        <div ref="ruleListRef" class="cp-rule-list" @pointerdown.capture="onRuleAnyPointerDown">
+          <div
+            v-for="(r, i) in form.rules"
+            :key="r.id"
+            class="cp-rule-row"
+            :class="{ 'is-dragging': draggingRuleId === r.id, 'is-off': r.enabled === false }"
+            :data-rule-id="r.id"
+          >
+            <span
+              class="cp-rule-grip"
+              :title="`按住拖动可调整顺序（第 ${i + 1} 条）`"
+              @pointerdown.stop="startRuleDrag(r.id, $event)"
+              @click="onRuleHandleClick"
+            >
+              <el-icon><Rank /></el-icon>
+            </span>
+            <span class="cp-rule-seq">{{ i + 1 }}</span>
+            <el-select v-model="r.type" size="small" style="width: 118px">
+              <el-option v-for="o in ruleTypeOptions" :key="o.value" :label="o.label" :value="o.value" />
+            </el-select>
+            <el-input
+              v-model="r.value"
+              size="small"
+              style="flex: 1"
+              :placeholder="r.type === 'domain-keyword' ? '例如 google' : '例如 example.com'"
+            />
+            <span class="cp-rule-arrow">→</span>
+            <el-select v-model="r.action" size="small" style="width: 176px">
+              <el-option v-for="o in ruleActionOptions" :key="o.value" :label="o.label" :value="o.value" />
+            </el-select>
+            <el-tooltip :content="r.enabled === false ? '已停用（保留在配置里，但不参与匹配）' : '启用中'" placement="top" :show-after="400">
+              <el-switch v-model="r.enabled" size="small" />
+            </el-tooltip>
+            <el-button
+              link
+              size="small"
+              :icon="ArrowUp"
+              :disabled="i === 0"
+              title="上移"
+              @click="moveRuleBy(r.id, -1)"
+            />
+            <el-button
+              link
+              size="small"
+              :icon="ArrowDown"
+              :disabled="i === form.rules.length - 1"
+              title="下移"
+              @click="moveRuleBy(r.id, 1)"
+            />
+            <el-button link size="small" type="danger" @click="removeRule(r.id)">删除</el-button>
+          </div>
+          <div v-if="!form.rules.length" class="cp-rule-empty">
+            还没有规则。分流端口上的所有连接都会走「默认动作」（现在是
+            {{ form.ruleDefaultAction ? ruleActionLabel(form.ruleDefaultAction) : '直连' }}）。
+          </div>
+        </div>
+
+        <div class="cp-hint" style="margin-top: 10px">
+          规则只在「分流端口」上生效：节点自己的端口、「全局节点端口」的出口完全不受影响。
+          动作选「直连」时流量从本机 IP 出去，日志与连接里都能看到「直连」两个字 —— 本程序绝不静默直连。
+        </div>
+        <div class="cp-hint" style="margin-top: 6px">
+          本期只按域名分流；DNS 分流（国内域名用国内 DNS）与进程 / 应用分流不在本期。
         </div>
       </el-tab-pane>
 
@@ -629,5 +1069,89 @@ const meta = computed(() => store.meta || {})
   border-color: var(--cp-brand);
   box-shadow: 0 0 0 2px var(--cp-brand-soft);
   color: var(--cp-brand);
+}
+
+/* ---------------------------------------------------------------------------
+ * 域名分流：规则列表
+ *
+ * 交互与表格里的节点行拖拽是同一套（3px 门槛 / 悬停抓手 / 插入指示线 /
+ * 拖完吞 click，判定在 src/ruledrag.js）。这里只写它需要的样式。
+ * ------------------------------------------------------------------------ */
+.cp-rule-list {
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 2px 2px 4px;
+}
+.cp-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--cp-radius-sm);
+}
+.cp-rule-row:hover {
+  background: var(--cp-panel-2);
+}
+/* 停用的规则整行压暗：一眼看得出"它还在配置里，但不参与匹配" */
+.cp-rule-row.is-off {
+  opacity: 0.55;
+}
+.cp-rule-row.is-dragging {
+  background: var(--cp-brand-soft);
+  border-color: var(--cp-brand);
+}
+.cp-rule-grip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 22px;
+  color: var(--cp-text-3);
+  cursor: grab;
+  /* 抓手不该能被选中：按住拖动时选中文字会让整行变蓝 */
+  user-select: none;
+}
+.cp-rule-grip:hover {
+  color: var(--cp-brand);
+}
+.cp-rule-row.is-dragging .cp-rule-grip {
+  cursor: grabbing;
+}
+.cp-rule-seq {
+  flex: 0 0 auto;
+  width: 16px;
+  text-align: right;
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.cp-rule-arrow {
+  flex: 0 0 auto;
+  color: var(--cp-text-3);
+}
+.cp-rule-empty {
+  padding: 14px 8px;
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+</style>
+
+<!--
+  拖动时的插入指示线是**挂在 document.body 上**的（与表格那边一样）：
+  它必须能画到列表容器之外（拖到列表边缘时那一条线要横贯整个列表宽度），
+  而 scoped 样式管不到动态创建的节点，所以这一段必须是全局的。
+-->
+<style>
+.cp-rule-dropline {
+  position: fixed;
+  display: none;
+  height: 2px;
+  background: var(--cp-brand);
+  box-shadow: 0 0 6px var(--cp-brand-soft);
+  pointer-events: none; /* 别抢拖动中的指针事件 */
+  z-index: 4000;
 }
 </style>

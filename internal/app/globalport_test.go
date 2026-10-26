@@ -29,7 +29,11 @@ import (
 //
 // 握手成功后会往链路里写一句握手语（handshake）：调用方读到它就足以证明
 // "整条链路是真的通到了这里"，而不需要再实现双向转发。
-func fakeSocks5Upstream(t *testing.T) (addr string, conns *atomic.Int64) {
+//
+// targets 非 nil 时，每读到一个请求目标就往里塞一条（丢弃式、带缓冲，
+// 理由见 rulesport_test.go 的 fakeUpstreamWithTargets）。它同时也是"这个
+// 服务端被当成一跳前置用"时的记录点 —— 那时收到的是**节点服务器地址**。
+func fakeSocks5Upstream(t *testing.T, targets chan string) (addr string, conns *atomic.Int64) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -60,11 +64,15 @@ func fakeSocks5Upstream(t *testing.T) (addr string, conns *atomic.Int64) {
 				if _, err := io.ReadFull(c, head); err != nil {
 					return
 				}
-				if err := skipSocksAddr(c, head[3]); err != nil {
+				host, port, err := readFakeSocksAddr(c, head[3])
+				if err != nil {
 					return
 				}
-				if _, err := io.ReadFull(c, make([]byte, 2)); err != nil {
-					return
+				if targets != nil {
+					select {
+					case targets <- net.JoinHostPort(host, strconv.Itoa(port)):
+					default:
+					}
 				}
 				// 成功应答
 				if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
@@ -81,6 +89,112 @@ func fakeSocks5Upstream(t *testing.T) (addr string, conns *atomic.Int64) {
 
 // fakeUpstreamGreeting 是假上游握手成功后回的那句话。
 const fakeUpstreamGreeting = "upstream-reached"
+
+// fakeSocks5Forwarder 是一个**真的会转发字节**的最小 SOCKS5 前置。
+//
+// 【为什么需要它（而不是上面那个假上游）】上面那个假上游握手完只说一句话就
+// 把后续字节丢掉；它当"出口上游"用正好（我们只关心"到没到"），但当"节点的前置"
+// 用时就不行了：节点还要在前置隧道里再做一次 SOCKS5 握手，而那次握手会打给
+// 假上游、被丢掉 —— 于是节点永远建不起来。
+//
+// 这个替身把 CONNECT 之后的两条流对接起来，于是"经前置 → 到节点服务器"这条
+// 链路真的能跑通；同时它记下自己**被拨了几次**、以及它替客户端连了哪个地址。
+// 域名分流那几条用例靠这两个记录区分"走了节点"与"真的直连"。
+func fakeSocks5Forwarder(t *testing.T) (addr string, dials *atomic.Int64, targets chan string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var count atomic.Int64
+	dials = &count
+	targets = make(chan string, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			count.Add(1)
+			go func(client net.Conn) {
+				defer client.Close()
+				if _, err := io.ReadFull(client, make([]byte, 3)); err != nil {
+					return
+				}
+				if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+					return
+				}
+				head := make([]byte, 4)
+				if _, err := io.ReadFull(client, head); err != nil {
+					return
+				}
+				host, port, err := readFakeSocksAddr(client, head[3])
+				if err != nil {
+					return
+				}
+				upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+				if err != nil {
+					_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				defer upstream.Close()
+				if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+					return
+				}
+				select {
+				case targets <- net.JoinHostPort(host, strconv.Itoa(port)):
+				default:
+				}
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(upstream, client); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(client, upstream); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), dials, targets
+}
+
+// readFakeSocksAddr 读一个 SOCKS5 地址并返回 (host, port)。
+//
+// 与 skipSocksAddr 是同一段解析，只是把值留下来 —— 域名分流那几条用例要靠它
+// 断言"上游收到的目标就是我们请求的那个"。
+func readFakeSocksAddr(c net.Conn, atyp byte) (string, int, error) {
+	var host string
+	switch atyp {
+	case 0x01:
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(c, b); err != nil {
+			return "", 0, err
+		}
+		host = net.IP(b).String()
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(c, l[:]); err != nil {
+			return "", 0, err
+		}
+		b := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(c, b); err != nil {
+			return "", 0, err
+		}
+		host = string(b)
+	case 0x04:
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(c, b); err != nil {
+			return "", 0, err
+		}
+		host = net.IP(b).String()
+	default:
+		return "", 0, fmt.Errorf("未知的地址类型 %d", atyp)
+	}
+	p := make([]byte, 2)
+	if _, err := io.ReadFull(c, p); err != nil {
+		return "", 0, err
+	}
+	return host, int(p[0])<<8 | int(p[1]), nil
+}
 
 func skipSocksAddr(c net.Conn, atyp byte) error {
 	switch atyp {
@@ -198,7 +312,7 @@ func globalPortTestApp(t *testing.T, upAddr string, nodeActive bool, globalPort 
 // 但从「全局节点端口」拨进去，流量经全局节点真的到达了远端。
 // 换句话说：这个口是一条**独立**链路，不依赖节点的激活状态、也不占用它的端口。
 func TestGlobalNodePortWorksWithoutActiveNode(t *testing.T) {
-	upAddr, upstreamConns := fakeSocks5Upstream(t)
+	upAddr, upstreamConns := fakeSocks5Upstream(t, nil)
 	gp := freeBase(t, 17600, 1)
 	a, nodePort := globalPortTestApp(t, upAddr, false, gp)
 
@@ -246,7 +360,7 @@ func TestGlobalNodePortWorksWithoutActiveNode(t *testing.T) {
 // 【为什么值得单测】最容易出的错是"这个口只支持 SOCKS5"——而使用者拿到的
 // 体验与节点端口不一致（浏览器配成 HTTP 代理就连不上），却很难看出原因。
 func TestGlobalNodePortSpeaksMixedProtocol(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	gp := freeBase(t, 17650, 1)
 	a, _ := globalPortTestApp(t, upAddr, false, gp)
 	got := waitGlobalPortRunning(t, a, gp)
@@ -277,7 +391,7 @@ func TestGlobalNodePortSpeaksMixedProtocol(t *testing.T) {
 
 // TestGlobalNodePortZeroMeansOff 端口 = 0 → 不监听（默认值就是关闭）。
 func TestGlobalNodePortZeroMeansOff(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	a, _ := globalPortTestApp(t, upAddr, false, 0)
 
 	st := a.GlobalNodePortStatus()
@@ -291,7 +405,7 @@ func TestGlobalNodePortZeroMeansOff(t *testing.T) {
 
 // TestGlobalNodePortNeedsGlobalNode 端口 > 0 但没有全局节点 → 不监听，且说明原因。
 func TestGlobalNodePortNeedsGlobalNode(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	host, portStr, _ := net.SplitHostPort(upAddr)
 	upPort, _ := strconv.Atoi(portStr)
 	base := freeBase(t, 17900, 1)
@@ -341,7 +455,7 @@ func TestGlobalNodePortSurvivesPortInUse(t *testing.T) {
 	_, busyStr, _ := net.SplitHostPort(peer.Addr().String())
 	busyPort, _ := strconv.Atoi(busyStr)
 
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	a, _ := globalPortTestApp(t, upAddr, false, busyPort)
 
 	st := waitGlobalPortUnavailable(t, a, busyPort)
@@ -404,7 +518,7 @@ func waitGlobalPortUnavailable(t *testing.T, a *App, port int) GlobalNodePortSta
 
 // TestGlobalNodePortFollowsPortChange 改端口 → 旧监听关掉、新监听生效。
 func TestGlobalNodePortFollowsPortChange(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	first := freeBase(t, 18000, 1)
 	second := first + 1
 	a, _ := globalPortTestApp(t, upAddr, false, first)
@@ -439,8 +553,8 @@ func TestGlobalNodePortFollowsPortChange(t *testing.T) {
 // 【为什么必须重建】链路是在构造时按节点配置建好的（出口、前置都定了），
 // 换节点之后继续用旧对象就是"设置里写着 B、实际从 A 出去"。
 func TestGlobalNodePortRebuildsOnNodeChange(t *testing.T) {
-	upA, connsA := fakeSocks5Upstream(t)
-	upB, connsB := fakeSocks5Upstream(t)
+	upA, connsA := fakeSocks5Upstream(t, nil)
+	upB, connsB := fakeSocks5Upstream(t, nil)
 	hostA, portAStr, _ := net.SplitHostPort(upA)
 	pa, _ := strconv.Atoi(portAStr)
 	hostB, portBStr, _ := net.SplitHostPort(upB)
@@ -504,7 +618,7 @@ func TestGlobalNodePortRebuildsOnNodeChange(t *testing.T) {
 
 // TestGlobalNodePortStopsWhenGlobalNodeDeleted 删掉全局节点 → 端口跟着停。
 func TestGlobalNodePortStopsWhenGlobalNodeDeleted(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	gp := freeBase(t, 18200, 1)
 	a, _ := globalPortTestApp(t, upAddr, false, gp)
 	waitGlobalPortRunning(t, a, gp)
@@ -883,7 +997,7 @@ func TestResolveGlobalPortSpec(t *testing.T) {
 // 【为什么要这条】每个调用点都调一次对齐；若它每次都重建监听器，
 // "保存一次设置"就会把正在用的连接全部打断。
 func TestReconcileIsIdempotent(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	gp := freeBase(t, 18300, 1)
 	a, _ := globalPortTestApp(t, upAddr, false, gp)
 	waitGlobalPortRunning(t, a, gp)
@@ -918,7 +1032,7 @@ func TestReconcileIsIdempotent(t *testing.T) {
 // 如果统计那条循环只遍历 a.servers，这个口的流量就会凭空消失，
 // 界面上"今日流量"永远不动。
 func TestGlobalNodePortCountsTrafficToGlobalNode(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	gp := freeBase(t, 18400, 1)
 	a, _ := globalPortTestApp(t, upAddr, false, gp)
 	got := waitGlobalPortRunning(t, a, gp)
@@ -951,7 +1065,7 @@ func TestGlobalNodePortCountsTrafficToGlobalNode(t *testing.T) {
 
 // TestGlobalNodePortClosedWithApp 程序退出时这个口要干净退出。
 func TestGlobalNodePortClosedWithApp(t *testing.T) {
-	upAddr, _ := fakeSocks5Upstream(t)
+	upAddr, _ := fakeSocks5Upstream(t, nil)
 	gp := freeBase(t, 18500, 1)
 	a, _ := globalPortTestApp(t, upAddr, false, gp)
 	waitGlobalPortRunning(t, a, gp)

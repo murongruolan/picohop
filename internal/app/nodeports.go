@@ -63,5 +63,8 @@ func (a *App) UnassignNodePorts(ids []string) (int, error) {
 	// 端口被拿掉也可能影响「全局节点端口」：如果被拿掉的是全局节点自己、
 	// 或它与全局端口撞过，现实都必须重新对齐一次（判据在状态机里）。
 	a.syncGlobalNodePort()
+	// 同理，「分流端口」的规则表可能正指着这个节点：它的端口一变（前置是以
+	// 另一个节点的方式引用时会跟着变），那条出口链路就要重建。
+	a.syncRulesPort()
 	return count, a.Save()
 }

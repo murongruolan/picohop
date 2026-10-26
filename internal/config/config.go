@@ -313,6 +313,43 @@ type Settings struct {
 	// 老配置里残留的 engineMode 字段会被 JSON 反序列化**忽略**（不需要迁移代码），
 	// 这与它历史上"空串 = sing-box"的默认值无关了。理由见 docs/MIHOMO_MIGRATION.md。
 
+	// ---- 域名分流（第一期） ----
+	//
+	// 【它是什么】一个**独立的规则入口端口**：从 RulePort 进来的连接，按
+	// Rules 这张表决定直连还是走某个节点。**每节点端口与「全局节点端口」
+	// 一个字都不改** —— 它们仍然是"连哪个口就走哪个节点"，规则只在分流端口
+	// 上生效（优先级：显式端口 > 规则）。这条边界在界面上也要写清楚。
+	//
+	// 【为什么必须是一个新端口，而不是给节点端口加规则】节点端口上"走哪个
+	// 节点"是用户点端口时就已经决定的事（他指到 10810 就是要那个节点）。
+	// 让规则去改写它会得到一个没有正确答案的冲突：同一个端口既是显式出口
+	// 又是规则入口。分开之后，两边的语义各自保持单义。
+	//
+	// RulePort 是分流端口号，**0 = 关闭**（默认 0）。
+	//
+	// 【0 = 关闭是显式语义，不需要额外记"设过没有"】与 GlobalNodePort 不同：
+	// 那个端口有"首次设置全局节点时自动分配"的行为，所以必须区分"从没设过"
+	// 与"用户显式设成 0"（见 GlobalNodePortExplicit）。分流端口没有任何自动
+	// 分配 —— 一定得用户自己填 —— 于是两种情况的**行为完全相同**（都=关闭），
+	// 再存一位只是多一处会漂移的状态。老配置里没有这个键，反序列化后就是 0，
+	// 也就自然是"关闭、行为与改动前一致"。
+	//
+	// 【为什么没有 omitempty】0 时的含义就是"关闭"，写出来让用户一眼看到
+	// 这里还有个分流端口；省掉它反而会让手工编辑配置的人不知道有这个东西。
+	RulePort int `json:"rulePort"`
+
+	// Rules 是域名分流规则表，**顺序敏感**（自上而下、首个命中）。
+	//
+	// 空 = 没有规则，此时分流端口上的所有连接都走 RuleDefaultActionRaw。
+	Rules []Rule `json:"rules"`
+
+	// RuleDefaultActionRaw 是"所有规则都没命中"时的动作：空 = 直连。
+	//
+	// 【为什么字段名带 Raw、取值走 RuleDefaultAction()】"空 = 直连"这条约定
+	// 必须只有一份实现（那里的注释解释了为什么默认直连），调用方不该各自
+	// 再去判一遍空串。字段名带 Raw 是为了不与那个方法重名。
+	RuleDefaultActionRaw string `json:"ruleDefaultAction"`
+
 	// ---- 底部栏目 ----
 	//
 	// 这三项是界面的布局偏好，跟着配置一起走：
@@ -396,24 +433,60 @@ func (s Settings) GlobalNodePortHost() string {
 
 // LocalListenPorts 返回本项目**所有会去 bind 的本地端口** -> 占用它的东西。
 //
-// 全局节点端口必须与它们全部错开（Validate 会拦住冲突）。这里是"本项目自己
-// 已经占了哪些口"的唯一一份清单：节点端口、全局前置代理端口、以及全局节点端口
-// 自己。谁将来再多一个本地监听口，都应该加进这张表 —— 端口冲突只有一个判据，
-// 散成几处各判一次，就一定会漏。
+// 全局节点端口与分流端口都必须与它们全部错开（Validate 会拦住冲突）。这里是
+// "本项目自己已经占了哪些口"的唯一一份清单：节点端口、全局前置代理端口、
+// 全局节点端口、分流端口。谁将来再多一个本地监听口，都应该加进这张表 ——
+// 端口冲突只有一个判据，散成几处各判一次，就一定会漏。
 func (c *Config) LocalListenPorts() map[int]string {
-	out := c.localListenPorts()
-	// 自己也算一个（界面展示"这个口归谁"时用得着）。校验那边要的是
+	byKey := c.localListenPorts()
+	out := make(map[int]string, len(byKey)+2)
+	for p, who := range byKey {
+		out[p] = listenOwnerLabel(who)
+	}
+	// 这两个口自己也算一个（界面展示"这个口归谁"时用得着）。校验那边要的是
 	// **除自己以外**的占用者，见 localListenPorts 的注释。
 	if c.Settings.GlobalNodePortEnabled() {
 		out[c.Settings.GlobalNodePort] = "全局节点端口"
 	}
+	if c.Settings.RulePortEnabled() {
+		out[c.Settings.RulePort] = "分流端口"
+	}
 	return out
 }
 
-// localListenPorts 返回"除全局节点端口自己以外"的所有本地监听口。
+// 本项目的本地监听口在占用表里的键。用常量而不是字面量：Validate 要按这些键
+// 把"是不是我自己占的"排除掉（见 validListenOwner），写错一个字就会让
+// "自己和自己冲突"永远报不出来。
+const (
+	portOwnerGlobalNode = "globalNodePort"
+	portOwnerRulePort   = "rulePort"
+	nodePortOwnerPrefix = "node:"
+)
+
+// listenOwnerLabel 把占用表的键翻成人能读的一行（界面展示用）。
+func listenOwnerLabel(key string) string {
+	switch {
+	case key == portOwnerGlobalNode:
+		return "全局节点端口"
+	case key == portOwnerRulePort:
+		return "分流端口"
+	case strings.HasPrefix(key, nodePortOwnerPrefix):
+		return "节点「" + strings.TrimPrefix(key, nodePortOwnerPrefix) + "」"
+	default:
+		return key
+	}
+}
+
+// localListenPorts 返回一张 port -> 占用者键 的表。
 //
-// 【为什么校验要用这一份】判据是"全局节点端口有没有撞上**别人**"。
-// 如果拿包含它自己的那张表去查，查到的永远是它自己 —— 一条冲突都报不出来。
+// 【键为什么是"机器可读的键"而不是显示名】校验要回答两个**不同**的问题：
+//   - "全局节点端口撞上别人了吗" → 撞上任何别人都是错误；
+//   - "分流端口撞上别人了吗"     → 同上，但**得排除它自己**，否则查到的
+//     永远是它自己，一条冲突都报不出来。
+//
+// 后者必须能判断"这个占用者是不是我要校验的那个口自己"，所以每个口先有一个
+// 稳定的键，显示名由 listenOwnerLabel 现翻。以前这里存的是显示名，靠字符串
+// 比较来排除自己 —— 那种写法一改文案就静默失效（比如"节点「X」"里多一个空格）。
 func (c *Config) localListenPorts() map[int]string {
 	out := map[int]string{}
 	for _, n := range c.Nodes {
@@ -424,7 +497,7 @@ func (c *Config) localListenPorts() map[int]string {
 		if name == "" {
 			name = "未命名节点"
 		}
-		out[n.ListenPort] = "节点「" + name + "」"
+		out[n.ListenPort] = nodePortOwnerPrefix + name
 	}
 	// 前置代理也是本机的一个端口：撞上它就是"自己拨自己"的环路
 	// （与 internal/app/ports.go 的 allocatorLocked 同一个理由）。
@@ -434,6 +507,29 @@ func (c *Config) localListenPorts() map[int]string {
 		}
 	}
 	return out
+}
+
+// validListenOwner 报告 port 被本项目的**哪一个**本地监听口占着（不含 who 自己）。
+//
+// who 取 portOwnerGlobalNode / portOwnerRulePort（校验那两个口时用），
+// 或空串（"追查任何占用者"的场合）。
+//
+// 返回的第二个值表示"确实被占了"。[为什么用 bool 而不是比较文案]
+// 调用方要判的是"撞没撞上"，不是"撞上的是哪一句文案"，见 localListenPorts 的注释。
+func (c *Config) validListenOwner(port int, who string) (string, bool) {
+	if port <= 0 {
+		return "", false
+	}
+	if owner, ok := c.localListenPorts()[port]; ok && owner != who {
+		return listenOwnerLabel(owner), true
+	}
+	if who != portOwnerGlobalNode && c.Settings.GlobalNodePortEnabled() && c.Settings.GlobalNodePort == port {
+		return "全局节点端口", true
+	}
+	if who != portOwnerRulePort && c.Settings.RulePortEnabled() && c.Settings.RulePort == port {
+		return "分流端口", true
+	}
+	return "", false
 }
 
 // Config 是完整的应用配置。
@@ -709,9 +805,57 @@ func (c *Config) Validate() []Issue {
 			// 拒绝。反过来，"端口被**本机别的程序**占着"不是配置冲突（我们的配置
 			// 自己没毛病），那种情况由运行期处理：记一条含端口与原因的日志、
 			// 把这个口标为不可用，下次条件变化时再试（见 internal/app/globalport.go）。
-			if owner, dup := c.localListenPorts()[p]; dup {
+			if owner, dup := c.validListenOwner(p, portOwnerGlobalNode); dup {
 				add("设置", "globalNodePort", "全局节点端口 %d 已被「%s」占用，请换一个端口或把那个端口改掉", p, owner)
 			}
+		}
+	}
+	// 分流端口：与全局节点端口同一套规则 —— 0 = 关闭；负数与超过 65535 是配置
+	// 错误；撞上本项目别的监听口必须在配置层拒绝（两个监听器注定有一个起不来，
+	// 而起不来的哪一个取决于启动顺序，用户看到的是"有时能用、重启一下又不行"）。
+	if p := c.Settings.RulePort; p != 0 {
+		if p < 0 || p > 65535 {
+			add("设置", "rulePort", "分流端口 %d 非法：应为 1-65535，或填 0 关闭", p)
+		} else if owner, dup := c.validListenOwner(p, portOwnerRulePort); dup {
+			add("设置", "rulePort", "分流端口 %d 已被「%s」占用，请换一个端口或把那个端口改掉", p, owner)
+		}
+	}
+	// 域名分流规则表：类型、取值、动作三样都要能指出**是第几条**
+	// （用户看到"第 3 条规则"才知道该去改哪一行）。
+	for i, r := range c.Settings.Rules {
+		scope := fmt.Sprintf("分流规则 #%d", i+1)
+		if !IsSupportedRuleType(r.Type) {
+			add(scope, "type", "不支持的规则类型 %q（可选 %s / %s / %s）",
+				r.Type, RuleTypeDomain, RuleTypeDomainSuffix, RuleTypeDomainKeyword)
+		}
+		if strings.TrimSpace(r.Value) == "" {
+			add(scope, "value", "规则取值不能为空")
+		}
+		// 【停用的规则不查动作】启停只是"参不参与匹配"，而动作是"打开时才需要"的：
+		// 用户常常先加一行、过一会儿再选出口，此时报"请选择走哪儿"属于噪音。
+		// 类型与取值照查 —— 那两样不会因为启用而变（见上面两条）。
+		if !r.Enabled {
+			continue
+		}
+		switch {
+		case strings.TrimSpace(r.Action) == "":
+			add(scope, "action", "请选择这条规则走哪儿（直连，或某个节点）")
+		case NormalizeRuleAction(r.Action) == ActionDirect:
+			// 直连是合法动作，不需要再查节点
+		default:
+			// 【为什么用当前配置里的节点 ID 现查】与前置引用同款：引用了一个
+			// 还不存在的节点，多半是那个节点已被删除。报出来而不是留到运行期
+			// 悄悄直连 —— 规则里配了节点却从本机 IP 出去，正是本项目最不能
+			// 接受的失败方式（见 internal/proxy/upstream.go 的说明）。
+			if !seenExists(c.Nodes, NormalizeRuleAction(r.Action)) {
+				add(scope, "action", "动作引用的节点不存在（%s），请重新选择", r.Action)
+			}
+		}
+	}
+	// 默认动作同款：空 = 直连（合法）；填了别的就必须是一个存在的节点。
+	if a := c.Settings.RuleDefaultAction(); a != "" && a != ActionDirect {
+		if !seenExists(c.Nodes, a) {
+			add("设置", "ruleDefaultAction", "默认动作引用的节点不存在（%s），请重新选择", c.Settings.RuleDefaultActionRaw)
 		}
 	}
 	// 0 是"用默认值"（见 mergeWithDefaults），不算错；上限之外才是配置错误。
@@ -1300,6 +1444,19 @@ func (c *Config) normalize(logMaxMiBPresent ...bool) {
 	if s.ShortcutToggleAll == "" {
 		s.ShortcutToggleAll = d.Settings.ShortcutToggleAll
 	}
+	// 域名分流：归一化规则表（去空白 + 域名转小写 + 动作大小写归一）。
+	//
+	// 【为什么 0 与"老配置里没有 rulePort 这个键"不必区分】见 Settings.RulePort
+	// 的注释：分流端口没有自动分配，两种情况的行为都是"关闭"，所以这里只需要
+	// 把负数按"关闭"处理（与 LogMaxMiB 的负数同款：坏值不能把启动路径拖崩），
+	// 不引入第二处"键在不在"的探测。
+	if s.RulePort < 0 {
+		s.RulePort = 0
+	}
+	// nil 与 [] 对使用者是同一件事，但序列化出来一个是 null、一个是 []；
+	// 统一成 []，界面拿到的永远是一个能直接 v-for 的数组。
+	s.Rules = NormalizeRules(s.Rules)
+	s.RuleDefaultActionRaw = NormalizeRuleAction(s.RuleDefaultActionRaw)
 
 	if c.Nodes == nil {
 		c.Nodes = []Node{}

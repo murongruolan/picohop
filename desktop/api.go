@@ -428,6 +428,18 @@ func (a *API) GetGlobalNodePortStatus() app.GlobalNodePortStatus {
 	return a.app.GlobalNodePortStatus()
 }
 
+// GetRulesPortStatus 返回「分流端口」（域名分流的规则入口）的运行状态。
+//
+// 与全局节点端口同一个理由：这个口的成败条件（端口 > 0、有没有被本机别的程序
+// 占着、规则指向的节点还在不在、允许局域网时有没有配齐鉴权）只有后端知道。
+// 设置页把原因显示在端口输入框下面，用户就不必"填完保存、发现连不上、再来问"。
+func (a *API) GetRulesPortStatus() app.RulesPortStatus {
+	if a.app == nil {
+		return app.RulesPortStatus{Error: "应用尚未就绪"}
+	}
+	return a.app.GetRulesPortStatus()
+}
+
 // GetConnections 返回连接表（活动的在前，随后是最近关闭的）。
 func (a *API) GetConnections() []app.ConnRecord {
 	if a.app == nil {
@@ -562,6 +574,12 @@ func (a *API) SaveSettings(s config.Settings) error {
 	// 配置、再去别处看校验结果。0 是"关闭"，原样放行。
 	if s.GlobalNodePort < 0 || s.GlobalNodePort > 65535 {
 		return fmt.Errorf("全局节点端口 %d 非法：应为 1-65535，或填 0 关闭", s.GlobalNodePort)
+	}
+	// 「分流端口」与它同一档：这里只挡"明显非法"的那一半（填了 70000 这类手滑
+	// 要立刻看到红字），范围与冲突的**权威**判据在 config.Validate（它是唯一
+	// 知道全部节点端口、前置端口、全局节点端口的地方）。0 是"关闭"，原样放行。
+	if s.RulePort < 0 || s.RulePort > 65535 {
+		return fmt.Errorf("分流端口 %d 非法：应为 1-65535，或填 0 关闭", s.RulePort)
 	}
 	// 【用户按下"保存"= 对这两个字段表过态了】把"显式设置过"这一位置真：
 	// 从此以后"端口是 0"要按"他就是要关闭"理解，程序不再自动分配端口

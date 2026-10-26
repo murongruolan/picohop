@@ -120,6 +120,24 @@ func idleTimeoutOrDefault(idle time.Duration) time.Duration {
 	return idle
 }
 
+// NewRoutedServer 在 NewServer 之上给 handler 挂上**规则钩子**（域名分流的
+// 规则入口端口专用）。
+//
+// 【为什么不给 NewServer 直接加一个 router 参数】那样每一个调用点（节点端口、
+// 全局节点端口、一堆测试）都要显式传一个 nil —— 而"nil Router = 行为与改动前
+// 逐字节一致"这条硬要求，最稳的保证就是**让默认路径根本碰不到这个字段**：
+// 只有这一个函数会去写 handler.Router，别的构造路径连提都不用提它。
+//
+// router 为 nil 时等价于 NewServer（调用方不必自己判）。
+func NewRoutedServer(node config.Node, frontCfg config.Front, idle time.Duration, router Router, logf func(string, ...any)) (*Server, error) {
+	s, err := NewServer(node, frontCfg, idle, logf)
+	if err != nil {
+		return nil, err
+	}
+	s.handler.Router = router
+	return s, nil
+}
+
 // listenHost 返回节点**实际会 bind** 的地址：空值回落到回环。
 //
 // 【为什么要有这个小函数】Start() 与 NewServer() 的空值兜底必须是同一条规则：

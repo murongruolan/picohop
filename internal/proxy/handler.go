@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/murongruolan/picohop/internal/config"
 )
 
 // Auth 是我们自己的 mixed 端口上的可选鉴权。
@@ -28,6 +30,13 @@ type Handler struct {
 	Front    Front
 	Upstream Upstream
 	Listen   *Auth
+
+	// Router 是**可选**的规则钩子，只有「分流端口」上的监听器会给它赋值。
+	//
+	// 【nil = 行为与没有这个功能时逐字节一致（硬要求）】节点端口与全局节点端口
+	// 上它是 nil，于是所有拨号都走上面的 Upstream + Front，一个分支都不多走。
+	// 为什么必须在拨号时求值、为什么直连要走显式出口，见 router.go 顶部。
+	Router Router
 
 	Idle     time.Duration
 	AllowUDP bool
@@ -47,6 +56,43 @@ func (h *Handler) logf(format string, args ...any) {
 func (h *Handler) fail(format string, args ...any) {
 	h.Stats.Errors.Add(1)
 	h.logf("失败: "+format, args...)
+}
+
+// exitFor 求出这条连接该走哪条出口（"出口"= Upstream + 它的第一跳 Front）。
+//
+// 【为什么收成一个函数，而不是在三个拨号点各写一遍】SOCKS5 CONNECT、
+// HTTP CONNECT、HTTP 转发三条路都必须问**同一条规则**、用**同一个兜底**；
+// 三份重复的判据迟早会漂移（例如某一条忘了问规则，那条路就永远走默认出口）。
+//
+// 【Router 为 nil 时做什么】原样返回 h.Upstream / h.Front —— 与没有这个功能
+// 时完全一样。这是"显式端口 > 规则"的落点：节点端口上根本没有规则可言。
+//
+// 【为什么出错不兜底直连】规则指向的节点不存在时，正确的做法是让这条连接
+// **失败**并说清原因。退回直连会让流量从本机 IP 出去，而用户明明配了节点 ——
+// 那是本项目最不能接受的失败方式。
+func (h *Handler) exitFor(ctx context.Context, target string) (Upstream, Front, error) {
+	if h.Router == nil {
+		return h.Upstream, h.Front, nil
+	}
+	d, err := h.Router.Route(ctx, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	up, front := d.Upstream, d.Front
+	if d.Direct || up == nil {
+		// 显式直连：出口与第一跳都换成直连，**连前置都不经**。
+		up, front = newDirectUpstream(), NewFront(config.Front{Type: config.FrontTypeDirect})
+	}
+	// 【为什么 Front 为空要兜回 h.Front】正常的路由实现一定会给出前置；
+	// 这里只是防止"路由器返回了出口却忘了前置"导致 dial 时对 nil 接口调方法
+	// 而 panic（那会让整条连接路径崩掉，而不是这条连接失败）。
+	if front == nil {
+		front = h.Front
+	}
+	if up == nil {
+		return nil, nil, fmt.Errorf("规则选出的出口不可用（目标 %s）", target)
+	}
+	return up, front, nil
 }
 
 // bufConn 把已经预读了字节的 bufio.Reader 与底层连接缝在一起。
@@ -192,10 +238,19 @@ func (h *Handler) serveSOCKS5(client net.Conn, br *bufio.Reader) {
 
 func (h *Handler) socksConnect(client net.Conn, br *bufio.Reader, host string, port int) {
 	target := net.JoinHostPort(host, strconv.Itoa(port))
+	// 【规则在**这里**求值，不在 Accept 时】域名要读完 SOCKS5 请求头才知道，
+	// 所以问规则的时刻就是"马上要拨号"的这一刻。见 router.go 顶部。
 	ctx, cancel := context.WithTimeout(context.Background(), h.Upstream.DialTimeout())
 	defer cancel()
 
-	remote, err := h.Upstream.Dial(ctx, h.Front, target)
+	dialUp, dialFront, err := h.exitFor(ctx, target)
+	if err != nil {
+		writeSocksReply(client, repHostUnreachable)
+		h.fail("规则选出口失败（目标 %s）: %v", target, err)
+		return
+	}
+
+	remote, err := dialUp.Dial(ctx, dialFront, target)
 	if err != nil {
 		writeSocksReply(client, repHostUnreachable)
 		h.fail("建立到 %s 的链路失败: %v", target, err)
@@ -240,8 +295,55 @@ func acquireUDPSession() bool {
 // releaseUDPSession 归还名额，必须与成功的 acquireUDPSession 一一配对。
 func releaseUDPSession() { udpSessionCount.Add(-1) }
 
+// exitForUDP 求出这条 UDP 会话该用哪条出口 + 第一跳。
+//
+// 与 exitFor 的分工：UDP ASSOCIATE 的请求里**没有目标域名**（目标在之后每个
+// 数据报的头部里，一条会话可以发往任意目标），所以这里只能问一次"这个监听器
+// 整体走谁"：
+//
+//	Router == nil（节点端口 / 全局节点端口）→ 原来的 h.Upstream + h.Front，一字不改；
+//	规则入口                                → 第一期的语义是**不做 UDP 分流**：
+//	                                          一律用默认动作那条出口（默认动作是
+//	                                          直连时就是直连）。理由见下面注释。
+//
+// 【为什么第一期不做 UDP 域名分流，而不是"顺手按第一个数据报分流"】
+// 一条 SOCKS5 UDP 会话是**一个**上游通道，而它的目标可以是任意多个域名；
+// 按第一个数据报选定出口意味着后续去别的域名也走同一个出口 —— 那不是分流，
+// 是一个更难解释的行为。真要做，得让每条会话按目标拆成多个上游通道，
+// 那属于下一期（连同 DNS 分流一起）。
+//
+// 【为什么默认动作是节点时这里要报错，而不是"那就退回节点自己的出口"】
+// 规则入口没有"自己的节点"这种东西 —— 它的出口完全由规则表决定。
+// 用一个没说清的出口转发 UDP 等于悄悄改变了用户的意图，所以直接拒绝
+// （writeSocksReply 会回 repCommandNotSupported），并在日志里说明。
+func (h *Handler) exitForUDP(ctx context.Context) (Upstream, Front, error) {
+	if h.Router == nil {
+		return h.Upstream, h.Front, nil
+	}
+	d, err := h.Router.Route(ctx, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	if !d.Direct {
+		return nil, nil, fmt.Errorf("规则入口暂不支持 UDP（默认动作不是直连；UDP 域名分流见下一期）")
+	}
+	return newDirectUpstream(), NewFront(config.Front{Type: config.FrontTypeDirect}), nil
+}
+
 func (h *Handler) socksUDPAssociate(tcp net.Conn, br *bufio.Reader) {
-	if !h.AllowUDP || !h.Upstream.SupportsUDP() {
+	// 先看"这个监听器整体走谁"，再判它支不支持 UDP：第二条判据依赖第一条的结果
+	// （节点出口与直连出口的 SupportsUDP 不一样）。
+	udpUp, udpFront, uerr := func() (Upstream, Front, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), h.Upstream.DialTimeout())
+		defer cancel()
+		return h.exitForUDP(ctx)
+	}()
+	if uerr != nil {
+		writeSocksReply(tcp, repCommandNotSupported)
+		h.fail("该链路不支持 UDP 转发：%v", uerr)
+		return
+	}
+	if !h.AllowUDP || !udpUp.SupportsUDP() {
 		writeSocksReply(tcp, repCommandNotSupported)
 		h.fail("该链路不支持 UDP 转发")
 		return
@@ -270,7 +372,7 @@ func (h *Handler) socksUDPAssociate(tcp net.Conn, br *bufio.Reader) {
 	defer pc.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), h.Upstream.DialTimeout())
-	up, err := h.Upstream.DialUDP(ctx, h.Front)
+	up, err := udpUp.DialUDP(ctx, udpFront)
 	cancel()
 	if err != nil {
 		writeSocksReply(tcp, repGeneralFailure)
@@ -509,7 +611,15 @@ func (h *Handler) httpConnect(client net.Conn, br *bufio.Reader, head *httpHead)
 
 	ctx, cancel := context.WithTimeout(context.Background(), h.Upstream.DialTimeout())
 	defer cancel()
-	remote, err := h.Upstream.Dial(ctx, h.Front, target)
+	// HTTP CONNECT 的域名在请求行里（head.target），解析完才问规则 —— 与 SOCKS5
+	// 那条路是同一个时刻、同一份判据（见 router.go 顶部）。
+	dialUp, dialFront, err := h.exitFor(ctx, target)
+	if err != nil {
+		writeHTTPStatus(client, 502, "Bad Gateway")
+		h.fail("规则选出口失败（目标 %s）: %v", target, err)
+		return
+	}
+	remote, err := dialUp.Dial(ctx, dialFront, target)
 	if err != nil {
 		writeHTTPStatus(client, 502, "Bad Gateway")
 		h.fail("建立到 %s 的链路失败: %v", target, err)
@@ -627,7 +737,14 @@ func (h *Handler) httpForward(client net.Conn, br *bufio.Reader, head *httpHead)
 
 	ctx, cancel := context.WithTimeout(context.Background(), h.Upstream.DialTimeout())
 	defer cancel()
-	remote, err := h.Upstream.Dial(ctx, h.Front, target)
+	// 绝对 URI（GET http://host/path）解析出来的域名同样在"要拨号"这一刻问规则。
+	dialUp, dialFront, err := h.exitFor(ctx, target)
+	if err != nil {
+		writeHTTPStatus(client, 502, "Bad Gateway")
+		h.fail("规则选出口失败（目标 %s）: %v", target, err)
+		return
+	}
+	remote, err := dialUp.Dial(ctx, dialFront, target)
 	if err != nil {
 		writeHTTPStatus(client, 502, "Bad Gateway")
 		h.fail("建立到 %s 的链路失败: %v", target, err)

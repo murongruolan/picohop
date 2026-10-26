@@ -124,6 +124,8 @@ export const api = {
   setGlobalNode: (id) => call('SetGlobalNode', id),
   // 「全局节点端口」的运行状态：没在监听时会给出原因（网络设置里显示在输入框下面）
   getGlobalNodePortStatus: () => call('GetGlobalNodePortStatus'),
+  // 「分流端口」（域名分流的规则入口）的运行状态，同样是"没在监听就给出原因"
+  getRulesPortStatus: () => call('GetRulesPortStatus'),
   // 开/关"全局代理模式"（=改 Windows 系统代理）。后端内核已在 02a56b1 就位。
   setSystemProxyMode: (on) => call('SetSystemProxyMode', on),
   closeAllConnections: () => call('CloseAllConnections'),

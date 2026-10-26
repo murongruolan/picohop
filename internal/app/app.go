@@ -66,6 +66,16 @@ type App struct {
 	// 反过来的写法会与 reconcile 互相死锁。
 	globalPortMu sync.Mutex
 
+	// rulesPort 是「分流端口」（域名分流的规则入口）的状态。
+	//
+	// 它与上面两个监听口都**互相独立**：不在 servers 表里（所以"停止全部节点"
+	// 不会顺手关掉它），也不挂在全局节点上。生命周期由 rulesport.go 的
+	// reconcileRulesPort 一处推演。
+	rulesPort *rulePortState
+	// rulesPortMu 与 globalPortMu 同一个作用（串起状态迁移），
+	// 锁序同样是 rulesPortMu → a.mu。
+	rulesPortMu sync.Mutex
+
 	// 最近一次启动失败的原因（按节点 ID）。
 	errs map[string]string
 
@@ -263,6 +273,9 @@ func (a *App) Close() {
 	// 否则进程退出时那个监听口会一直挂到进程真的结束（GUI 版退出路径上还有
 	// 系统代理要还原，中间那段时间它是"没人管但还在监听"的）。
 	a.closeGlobalNodePort()
+	// 「分流端口」同样在 servers 之外，而且它还额外握着一组出口隧道
+	// （WireGuard 的收包协程、mihomo 的实例），更要显式收干净。
+	a.closeRulesPort()
 	a.persistStats(true)
 	// 关句柄统一走 sink：轮转后 a.logFile 可能指向旧的那个文件，
 	// 真正"现在开着的"句柄只有 sink 知道。
@@ -462,6 +475,9 @@ func (a *App) SetSettings(s config.Settings) error {
 	// 所以整体重启之后必须让它跟着走。注意它是独立于节点端口的，
 	// 上面那句 RestartAll 一点也没碰它，状态全靠这一步对齐。
 	a.syncGlobalNodePort()
+	// 「分流端口」同理：端口号、规则表、默认动作、"允许局域网"（监听地址）
+	// 都可能刚被改过。它同样不在 servers 表里，RestartAll 碰不到它。
+	a.syncRulesPort()
 	a.emit(EventNodes, "")
 	return nil
 }
