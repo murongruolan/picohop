@@ -820,7 +820,13 @@ func TestRealityAuthFailureGetsHint(t *testing.T) {
 	if !errors.Is(got, raw) {
 		t.Fatal("提示必须包住原始错误（用户要能核对原文），实际没有")
 	}
-	for _, want := range []string{"REALITY authentication failed", "X25519MLKEM768", "pbk", "ShortId"} {
+	// 【这里为什么不再要求出现 pbk / ShortId】给界面用的**长清单**挪到了 internal/app 一处拼装
+	// （test.go 的 realityHintFor）：那句话会进界面的悬停提示，而悬停里放一长段很难看；而且只有
+	// 那里才知道"这个节点当下是不是 REALITY、开关是什么状态"。引擎这句的职责变成"**先指开关**"
+	// ——实测里它就是失败的唯一原因；**打开开关后仍失败**时才轮到下面那个分支（以及界面层）
+	// 把方向指向公钥 pbk / ShortId / SNI，那一刻才是这几条有意义的时候。
+	// 所以断言从"必须列全清单"收紧成"必须点名那个开关"（原始错误必须被包住这条照旧）。
+	for _, want := range []string{"REALITY authentication failed", "X25519MLKEM768"} {
 		if !strings.Contains(got.Error(), want) {
 			t.Errorf("提示里缺 %q：%s", want, got)
 		}

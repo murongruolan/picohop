@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -43,6 +44,12 @@ func (a *App) TestNodes(ids []string, kind string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.testCancel = cancel
 	a.testRunning = true
+	// 【新一轮，清掉上一轮的"确认过"标记】判据见 App.realityConfirmed：上一轮的
+	// 结论不该让这一轮少做一次确认 —— 用户点"再测一次"往往正是因为改过开关，
+	// 而那时他最需要的就是"实测到底通没通"这个结论。
+	a.realityConfirmedMu.Lock()
+	a.realityConfirmed = map[string]bool{}
+	a.realityConfirmedMu.Unlock()
 	a.testMu.Unlock()
 
 	// 把节点快照出来，测试期间用户改了配置也不影响本次结果。
@@ -67,6 +74,11 @@ func (a *App) TestNodes(ids []string, kind string) error {
 			a.testRunning = false
 			a.testCancel = nil
 			a.testMu.Unlock()
+			// 把"这一轮确认过谁"放下：它的语义就是"本轮之内最多一次"（见
+			// App.realityConfirmed），留着只会让下一轮误判成已经确认过。
+			a.realityConfirmedMu.Lock()
+			a.realityConfirmed = map[string]bool{}
+			a.realityConfirmedMu.Unlock()
 			a.persistStats(true)
 			a.emit(EventNodes, "")
 		}()
@@ -201,7 +213,7 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 		// 分类照样给出来，用户至少能分辨"是我的前置炸了"还是"这个节点废了"。
 		reason, raw := tester.FailReason(err)
 		a.Logf("「%s」%s测试失败（无法建立链路，%s）：%s", n.Name, testLabel(kind), reason, raw)
-		write(true, measured{errText: "无法建立链路（" + reason + "）：" + raw})
+		write(true, measured{errText: a.failureReasonText(ctx, n, "无法建立链路（"+reason+"）："+raw, raw)})
 		return
 	}
 	defer chain.Close()
@@ -247,7 +259,7 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 			// 只是标记成"最近一次延迟测试没测出数值"（审查 #19）。
 			//
 			// 原因照样交给界面（NodeView.LatencyError）：与测速那一路同一套。
-			write(false, measured{errText: reason + "：" + raw})
+			write(false, measured{errText: a.failureReasonText(ctx, n, reason+"："+raw, raw)})
 			return
 		}
 		a.Logf("「%s」真连接延迟 %d ms", n.Name, d.Milliseconds())
@@ -273,6 +285,263 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 		write(false, measured{ok: true, exitIP: res.IP})
 	}
 }
+
+// failureReasonText 是"失败原因进界面之前的最后一道加工"，几条失败路径共用。
+//
+// 【为什么必须共用一处】"REALITY 认证失败"这类错误会从**两个**地方冒出来，而且
+// 哪个先冒出来取决于服务端的形态：
+//   - 建链就失败（mihomo 的出站在 Start/首次拨号时没把 REALITY 握手认下来）→
+//     「无法建立链路」那一路；
+//   - 链路建起来了、但经它发出去的请求在握手那一层被拒（本机实测的形态：
+//     真连接测试报的是请求失败）→ 有数值的那一路。
+//
+// 只给其中一路加提示的话，用户看到的有没有提示取决于服务端是哪种形态 ——
+// 那种"时有时无"比完全没有更糟（他会以为已经修好了）。
+//
+// base 是要交给界面的完整原因；primary 是其中"最初那次失败"的原文 —— 判据只看
+// primary。测速那一路会把自己的失败与各备用地址的失败拼成一长段（见 speedTestWith），
+// 而"备用地址撞上 REALITY 认证失败"推不出"这个节点需要后量子密钥交换"，
+// 所以判据不能拿整段去匹配。
+//
+// 判据、名额、措辞全在下面调用的那三个函数里，这里只负责"拿到结果并拼上去"。
+func (a *App) failureReasonText(ctx context.Context, n config.Node, base, primary string) string {
+	// 【为什么只在这一条错误上多做一次拨号】见 realityHintFor / realityProbe。
+	// 一句话：这是唯一"有一句说明书没说、但用户能自己动手验证"的失败
+	// （服务端要不要后量子密钥交换）。别的失败（超时、连接被拒绝、公钥不对…）
+	// 都没有"翻一个开关就能分辨"的形态，多拨一次只是白花时间。
+	//
+	// 【为什么最多一次】markRealityConfirmed 是原子的"占名额"：同一个节点在一次
+	// 批量测试里可能同时被真连接与测速两条链路测到（各失败一次），不占名额就会
+	// 对同一个节点拨两次。占不到名额的这一路直接用"可能"措辞。
+	//
+	// 注意：确认结果是**附加信息**，它只影响这句提示的措辞，绝不改变本次测试的
+	// 结论（unreachable / 数值）—— 那是另一条链路的事。
+	probe := realityProbeNotTried
+	if realityHintFor(n, primary, realityProbeNotTried) != "" && a.markRealityConfirmed(n.ID) {
+		probe = a.realityProbeSucceededFor(ctx, n)
+	}
+	if hint := realityHintFor(n, primary, probe); hint != "" {
+		return base + "。" + hint
+	}
+	return base
+}
+
+// ------------------------------------------------------------------
+// REALITY 认证失败：可行动的提示 + 一次确认拨号
+// ------------------------------------------------------------------
+
+// REALITY 认证失败时附在失败原因后面的话。刻意都很短：它们要进界面上那一格
+// 的**悬停提示**（NodeCell.vue 的 el-tooltip），长句子挤在提示里很难看
+// —— 解释性内容不属于界面正文，这里的取舍是"只留用户能做的那一个动作"。
+const (
+	// realityHintPossible 是"只做了静态判断、还没实测"时的措辞。
+	// 措辞必须留着"可能"二字：此刻我们唯一确凿的证据是"这一层没被服务端认下来",
+	// 而公钥/ShortId/SNI 不对也会是同一句话 —— 说成结论就是瞎猜。
+	realityHintPossible = "这个节点可能需要打开「支持 X25519MLKEM768」（节点编辑 → TLS → Reality）"
+	// realityHintConfirmed 是"把开关当成 true 再拨一次、实测通了"之后才用的措辞。
+	realityHintConfirmed = "已实测：打开「支持 X25519MLKEM768」后这个节点就能连上"
+)
+
+// realityProbeResult 是"确认拨号"的三种结局（含"没做"）。
+type realityProbeResult int
+
+const (
+	realityProbeNotTried  realityProbeResult = iota // 没做（判据不成立，或本轮已经做过一次）
+	realityProbeSucceeded                           // 实测通了：提示升级成确定结论
+	realityProbeFailed                              // 实测仍不通：保留"可能"措辞，也不给第二个猜测
+)
+
+// realityProbeTimeout 是一次确认拨号的总预算（建链 + 一次极小请求）。
+//
+// 【为什么是 8 秒这个量级】它与"真连接测试"同一口径（那里给 15 秒，因为它还要
+// 加上取样间隔与冷连接重试）。这里只需要一次冷连接 + 一次几十字节的请求，
+// 而且**它加在一次已经失败的测试后面** —— 预算是"多花的钱"，不是成功率。
+// 取小了会把慢链路误判成"确认不通"（那是假阴性，比不做确认更坏：用户照着一个
+// 错结论就不去打开那个开关了），取大了就是每次失败都白等。8 秒是本机实测里
+// 143 ms（失败）/ 794 ms（成功）那两个数字的十倍以上留量。
+const realityProbeTimeout = 8 * time.Second
+
+// realityProbeURL 是确认拨号请求的目标。
+//
+// 【为什么是它，而不是真连接测试那个地址、更不是测速地址】
+//   - 一次握手级别的探测（只建链不发请求）在这里**分辨不出**东西：REALITY 认证
+//     失败恰恰发生在 TLS/REALITY 握手那一层，而"把开关打开后握手能建起来"
+//     必须走到"请求真的被送出去、并且有响应回来"才算数 —— 只连上 TCP 什么都
+//     证明不了。所以必须发一个请求。
+//   - 但请求必须**极小**：这是诊断，不是测速。ipify 这个地址回的是几十字节
+//     的 JSON（`{"ip":"..."}`），并且**就在这条链路自己的既有用途上**（「出口 IP」
+//     测试发的就是它，见 TestExit）—— 引入一个新地址只会多一个会失效的东西。
+//   - 它与真连接测试的默认地址（http://cp.cloudflare.com/generate_204）同样是
+//     "小目标"，选 ipify 只是因为本包里已经用它，不再新增第三方依赖。
+//
+// 绝不能用 20 MiB 那个测速下载：那是"为了确认一个布尔值，先花掉用户一整天的
+// 流量"。这个取舍不是省一点，是省几个数量级。
+// realityProbeURL 是上面那个地址的默认值。目标是可覆盖的（见 App.probeURL 与
+// "测试用的接缝"），因为单测既不该依赖外网，也不该为了一个自签证书去放宽 TLS 校验。
+const realityProbeURL = "https://api.ipify.org?format=json"
+
+// realityConfirmedFor 返回本节点在这一轮里是否已经做过确认拨号。
+func (a *App) realityConfirmedFor(id string) bool {
+	a.realityConfirmedMu.Lock()
+	defer a.realityConfirmedMu.Unlock()
+	return a.realityConfirmed[id]
+}
+
+// markRealityConfirmed 登记"本节点在本轮的确认拨号已经用掉了"，返回 false 表示
+// 名额已经被别的测试路径（例如同一节点的真连接与测速各失败一次）用掉。
+//
+// 【为什么要登记 + 判据合在一起】"读一下没做过、然后再去拨一次"是典型的
+// check-then-act：同一个节点可能在一次批量测试里被两条链路并发测到，两边都会
+// 读到"没做过"、于是各拨一次 —— 而那正是要避免的开销。这里用一把锁把它变成
+// 原子的"占名额"，抢不到的那个直接跳过。
+func (a *App) markRealityConfirmed(id string) bool {
+	a.realityConfirmedMu.Lock()
+	defer a.realityConfirmedMu.Unlock()
+	if a.realityConfirmed[id] {
+		return false
+	}
+	a.realityConfirmed[id] = true
+	return true
+}
+
+// realityHintFor 是失败原因进界面之前的最后一道加工：给"REALITY 认证失败"这类
+// 失败附一句**用户能照做**的话。
+//
+// 【为什么界面需要这句话】这一格以前只有"失败"两个字与一句分类，而 REALITY
+// 认证失败给出的分类（"REALITY 认证失败"）只说明"哪一层没通"，不说明"改什么"。
+// 用户唯一能自己试的动作就是那个开关 —— 不说出来他就只能来问。
+//
+// 【判据为什么是三条同时成立】少任何一条都会把提示挂到不该挂的地方：
+//   - 非 REALITY 节点：那个开关在界面上根本不在（Reality 区块只在配了公钥时
+//     出现），提示一个不存在的开关等于把人带沟里；
+//   - 开关已经打开：同一句话的原因这时更可能是公钥/ShortId/SNI。再劝他"打开
+//     开关"是错的，而且他打开不了（已经开着）；
+//   - 错误不是这一类：普通的超时/连接被拒绝/连接被中断与后量子密钥交换无关，
+//     给它们挂这句提示就是误导。
+//
+// 【为什么不看 tester.FailReason 分出来的"分类"字符串】分类是从原始错误算出来的，
+// 而分类**必须**在中文文案上取字符串（"REALITY 认证失败"）。本条判据直接认
+// mihomo 写死的那句英文原文常量（tester.RealityAuthFailed），与引擎、分类三处
+// 共用同一条判据 —— 不会出现"分类说是 REALITY、提示却不认"这种自相矛盾。
+//
+// result 由确认拨号给出（见 realityProbe），它决定措辞是"可能"还是"已实测"。
+func realityHintFor(n config.Node, errText string, result realityProbeResult) string {
+	if errText == "" {
+		return ""
+	}
+	if !n.TLS.EnabledReality() {
+		return ""
+	}
+	if n.TLS.RealitySupportMLKEM768 {
+		return ""
+	}
+	if !tester.RealityAuthFailed(errors.New(errText)) {
+		return ""
+	}
+	// 确认成功才把话升级成结论；失败/没做都保留"可能"这种不肯定的措辞。
+	if result == realityProbeSucceeded {
+		return realityHintConfirmed
+	}
+	return realityHintPossible
+}
+
+// realityProbeSucceededFor 把确认拨号的结果压成 realityHintFor 能用的取值。
+func (a *App) realityProbeSucceededFor(ctx context.Context, n config.Node) realityProbeResult {
+	if a.probeRealityMLKEM768(ctx, n) {
+		return realityProbeSucceeded
+	}
+	return realityProbeFailed
+}
+
+// probeRealityMLKEM768 做那次确认拨号：把「支持 X25519MLKEM768」当成 true 再拨一次。
+//
+// 【为什么必须**新建**一条出口，而不是复用刚失败的那条】刚失败的那条链路里，
+// 出站是**建链时**按当时的配置造好的（mihomo 的 outbound 在构造那一刻就把
+// RealityOpts 读走了，见 engine.buildMihomoOutbound）。在旧链路上再拨一次，
+// 用的还是那份 SupportX25519MLKEM768=false 的 ClientHello —— 于是"确认成功"
+// 会是假的（它根本没换过握手），而"确认失败"也无法说明任何事。所以这里走
+// openTestChain 重新建一条：新节点配置 → 新出站 → 新的握手。
+//
+// 【为什么绝不能改用户配置】这个函数只构造一份**内存里的候选节点**（n 的副本），
+// 开关只在这一份副本上是 true，从不写回 a.cfg、更不落盘。检测的职责是告知，
+// 是否落盘必须是用户的动作：替用户打开一个"改变握手内容"的开关，等于替他改了
+// 一个我们并不完全理解的协议行为（另一部分服务端只认旧握手，默认关正是为此）。
+//
+// 【为什么用极小请求】见 realityProbeURL 的注释。
+//
+// 【失败/超时一律静默降级】任何一步出错都只是返回 false：调用方保留"可能"措辞，
+// 原本的失败提示一个字都不受影响。这里绝不 panic、绝不把错误抛给测试路径 ——
+// 确认本来就是"锦上添花"，它坏了不该让主测试结果变样。
+func (a *App) probeRealityMLKEM768(ctx context.Context, n config.Node) bool {
+	// 用户已经在关应用/已经在收尾：不要再起任何东西（与 syncGlobalNodePort 同一判据）。
+	select {
+	case <-a.closing:
+		return false
+	default:
+	}
+
+	// 候选节点：只有开关不同。其余字段一律原样复制 —— 确认拨号要走的必须
+	// **就是**这个节点（同一服务器/端口/公钥/前置/传输），否则测的就不是它了。
+	candidate := n
+	candidate.TLS.RealitySupportMLKEM768 = true
+
+	// 独立预算：既覆盖建链，也覆盖那次请求（openTestChain 内部另有一个 30 秒的
+	// 建链上限，这里的外层 ctx 是更紧的那一道）。挂在传入的 ctx 上，用户点"停止"
+	// 时它跟着一起结束。
+	pctx, cancel := context.WithTimeout(ctx, realityProbeTimeout)
+	defer cancel()
+
+	chain, err := a.openTestChain(pctx, candidate)
+	if err != nil {
+		a.Logf("「%s」REALITY 确认拨号：开关打开后仍然建不起链路，放弃确认（%v）", n.Name, err)
+		return false
+	}
+	defer chain.Close()
+
+	// 目标默认是那个极小地址；被测试覆盖时用它（见 App.probeURL）。
+	target := a.probeURL
+	if target == "" {
+		target = realityProbeURL
+	}
+	res := tester.FetchIP(pctx, func(c context.Context, network, addr string) (net.Conn, error) {
+		// 单测可以在这里把最终拨号换掉（见"测试用的接缝"）；生产路径为 nil，
+		// 于是原样走这条链路自己的能力 —— 与「出口 IP」测试同一处调用。
+		if f := a.probeOverride; f != nil {
+			return f(c, network, addr)
+		}
+		return chain.Dial(c, network, addr)
+	}, target, "REALITY 确认拨号")
+	if !res.OK {
+		// 【负结论也要说清楚，但不给第二个猜测】这里只报"实测仍不通"这个事实，
+		// 不顺手猜"可能是公钥错了"：我们对那个原因没有任何实测证据，而用户照
+		// 一条猜的原因去改公钥，代价比什么都不知道更大。
+		a.Logf("「%s」REALITY 确认拨号：把「支持 X25519MLKEM768」当成打开再拨一次，仍然不通（%v）",
+			n.Name, res.Err)
+		return false
+	}
+	// 只写结论、不写那一次的耗时/流量：这一条不是测量结果，把它写进日志会让
+	// 用户以为它是"这个节点的延迟/速度"。流量统计那边它本来就不进（见 chain 的注释）。
+	a.Logf("「%s」REALITY 确认拨号：把「支持 X25519MLKEM768」当成打开再拨一次，实测可通（出口 %s）",
+		n.Name, res.IP)
+	return true
+}
+
+// ------------------------------------------------------------------
+// 测试用的接缝（生产路径一个字都不会碰）
+// ------------------------------------------------------------------
+//
+// 【为什么这两个字段必须存在】确认拨号要的是一条**真实的链路**：真的建出口、
+// 真的握手、真的发一个请求。而单测给不了真的 REALITY 服务端，也不该依赖外网 ——
+// 没有接缝的话，"确认成功/失败/超时分别给什么提示、有没有污染测量、有没有改配置"
+// 这一整组判据就只能靠人肉去真实节点上试。
+//
+// 接缝只有两个，都挂在 App 上（不改包级状态，因此用例之间不互相干扰）：
+//
+//	probeDial —— 覆盖确认那一步最终的"直接拨号"；
+//	probeURL  —— 覆盖确认请求的目标（默认就是 realityProbeURL）。
+//
+// 生产路径两者都是零值：probeDial 为 nil 时走链路上报的拨号能力，probeURL 为空时
+// 用 realityProbeURL。**没有任何生产代码去读或改它们**（只有 New 之外的测试会赋值）。
 
 // writeTestResult 是 runOneTest 里那个 write 闭包的等价物，供拆出去的动作复用。
 //
@@ -454,7 +723,13 @@ func (a *App) speedTestWith(ctx context.Context, n config.Node, dial tester.Dial
 		// 保留旧的 SpeedMBps、只把 SpeedFailed 立起来（审查 #19）—— 数据没了，
 		// 用户只能重测，而重测又要再走一次链路。失败原因经 m.errText 交给界面，
 		// 让"失败"两个字有得悬停。
-		a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{errText: msg})
+		//
+		// 判据只看最初那次失败（cfgErr）：后面那些备用地址各自的结果是"附加上去的
+		// 说明"，其中某一条撞上 REALITY 认证失败推不出"这个节点需要后量子密钥
+		// 交换"（见 failureReasonText 的 primary）。
+		a.writeTestResult(ctx, n.ID, TestSpeed, false, measured{
+			errText: a.failureReasonText(ctx, n, msg, cfgErr.Error()),
+		})
 		return
 	}
 	// 日志里的下载量用实际字节数：撞上字节上限时它会正好落在那个上限附近，

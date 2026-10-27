@@ -32,6 +32,7 @@ import (
 
 	"github.com/murongruolan/picohop/internal/config"
 	"github.com/murongruolan/picohop/internal/proxy"
+	"github.com/murongruolan/picohop/internal/tester"
 )
 
 // MihomoUpstream 用 mihomo 的出站层实现 proxy.Upstream。
@@ -228,11 +229,6 @@ func (u *MihomoUpstream) Dial(ctx context.Context, _ proxy.Front, target string)
 	return conn, nil
 }
 
-// realityAuthFailedMarker 是 mihomo 在 REALITY 握手"连上了、但服务端没认"时写死的原文
-// （component/tls/reality.go:127）。认它必须看文案：那句话是 errors.New 出来的普通错误，
-// 没有任何可判定的类型，而它恰恰是**最需要提示**的一种失败 —— 见 realityHint。
-const realityAuthFailedMarker = "REALITY authentication failed"
-
 // realityHint 给"REALITY 认证失败"补一句能行动的话。
 //
 // 【为什么值得在错误里加话】这是本项目里最难归因的一句失败：TCP 通（① 裸拨号成功）、
@@ -242,20 +238,23 @@ const realityAuthFailedMarker = "REALITY authentication failed"
 // 最后这一条用户自己猜不到，而它对应一个开关（support-x25519mlkem768），
 // 实测就是本机这个节点失败的唯一原因（证据见 config.TLSOptions.RealitySupportMLKEM768）。
 //
+// 【为什么用 tester.RealityAuthFailed 而不是自己判文案】那句话（mihomo 源码里的
+// 常量）现在被三处共用：这里、tester 的分类、以及 internal/app 的"要不要多做一次
+// 确认拨号"。各写一份字面量就会出现"分类认了、提示不认"这种自相矛盾。
+//
 // 【只在还没打开那个开关时提示】已经开了还报同一句，说明原因在别处（公钥/ShortId/SNI），
 // 这时再劝他"打开开关"只会把人带偏。
 func realityHint(err error, n config.Node) error {
-	if err == nil || !strings.Contains(err.Error(), realityAuthFailedMarker) {
+	if !tester.RealityAuthFailed(err) {
 		return err
 	}
 	if n.TLS.RealitySupportMLKEM768 {
-		return fmt.Errorf("%w（该节点的「后量子密钥交换 X25519MLKEM768」已经打开，所以这一条"+
-			"更可能是公钥 pbk / ShortId 与服务端不一致，或 SNI 不在服务端的 serverNames 里）", err)
+		return fmt.Errorf("%w（开关已打开，原因更可能在公钥 pbk / ShortId / SNI）", err)
 	}
-	return fmt.Errorf("%w（服务端没认这次 REALITY 握手。可能的原因：公钥 pbk / ShortId 与服务端"+
-		"不一致、SNI 不在服务端的 serverNames 里，或**服务端要求后量子密钥交换**："+
-		"在节点的 TLS → Reality 里打开「支持 X25519MLKEM768」再测一次。实测里最后这一条"+
-		"就是本机这个节点失败的唯一原因）", err)
+	// 【为什么这段话现在写短了】这句错误会经 tester.FailReason 进界面的**悬停提示**，
+	// 而悬停里放一长段话很难看。模板（该做什么）交给 internal/app 一处拼装 ——
+	// 那里才知道"这个节点当下是不是 REALITY、开关是什么状态"，见 realityHintFor。
+	return fmt.Errorf("%w（可能是服务端要求后量子密钥交换：可打开 TLS → Reality 的「支持 X25519MLKEM768」）", err)
 }
 
 // DialUDP 建立 UDP 通道。

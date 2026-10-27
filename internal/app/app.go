@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -180,6 +181,21 @@ type App struct {
 	testMu      sync.Mutex
 	testCancel  context.CancelFunc
 	testRunning bool
+
+	// realityConfirmed 记"这一轮测试里，哪些节点已经为 REALITY 认证失败做过一次
+	// 确认拨号"（见 test.go 的 realityProbe）。受 realityConfirmedMu 保护。
+	//
+	// 【为什么按轮而不是永久】结论挂在这一次失败上就够了：下一轮测试重新测一遍，
+	// 值不值得再拨一次由那时的结果决定。永久记住的话，用户改完开关（或服务端
+	// 情况变了）之后重测就再也拿不到确认结论 —— 而"改完再测一次"正是这个提示
+	// 引导他做的动作。
+	realityConfirmed   map[string]bool
+	realityConfirmedMu sync.Mutex
+
+	// probeOverride / probeURL 只给测试用（生产路径恒为 nil / 空），
+	// 见 test.go 里"测试用的接缝"那一段的说明。
+	probeOverride func(ctx context.Context, network, addr string) (net.Conn, error)
+	probeURL      string
 }
 
 // New 创建应用实例；cfg 为 nil 时从磁盘载入。
@@ -206,6 +222,9 @@ func New(cfgPath string) (*App, error) {
 		logs:          newRingBuffer(1000),
 		closing:       make(chan struct{}),
 		lastDay:       config.Today(),
+		// 预建一张空表：runOneTest 可能被直接调用（没有 TestNodes 那一层），
+		// 而向 nil map 写会 panic —— 这个包里的测试就是这么调的。
+		realityConfirmed: map[string]bool{},
 	}
 	// 日志总占用上限取一份原子快照（见 logMaxMiB 字段的注释：轮转判断要现取，
 	// 但又不能为此去拿 a.mu）。cfg 已经过 config.Load 的 normalize()，

@@ -60,6 +60,24 @@ func RegisterMihomoFactory(f func(config.Node, config.Front, func(string, ...any
 	mihomoFactory = f
 }
 
+// MihomoFactoryForTest / SetMihomoFactoryForTest 是给**别的包**的单测用的取存口。
+//
+// 【为什么需要导出】mihomoFactory 是包级变量，本包自己的用例直接赋值就行
+// （见 upstream_engine_test.go / idle_test.go）；但 internal/app 里有一条测试要
+// 验证"确认拨号会**新建**一条开关已翻成 true 的出口" —— 那件事只有从工厂这一层
+// 才看得见，而它跨包。没有这两个口，那条测试就只能去改生产代码的结构。
+//
+// 【生产路径不碰它们】只有测试会调用；调用方必须把 SetMihomoFactoryForTest 的
+// 返回值（原工厂）在 Cleanup 里放回去，否则会影响同包内其它用例。
+func MihomoFactoryForTest() func(config.Node, config.Front, func(string, ...any)) (Upstream, error) {
+	return mihomoFactory
+}
+
+// SetMihomoFactoryForTest 见 MihomoFactoryForTest 的说明。
+func SetMihomoFactoryForTest(f func(config.Node, config.Front, func(string, ...any)) (Upstream, error)) {
+	mihomoFactory = f
+}
+
 // NewUpstream 按节点配置创建出口实现。
 //
 // frontCfg 是已经解析好的前置（直连 / 全局代理 / 另一个节点的本地端口）。

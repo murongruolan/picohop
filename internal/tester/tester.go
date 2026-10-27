@@ -270,6 +270,13 @@ func netFailReason(err error) string {
 		// 后者这个节点根本没通。
 		return "连接被中断"
 	}
+	// 【REALITY 认证失败必须排在最后那句泛泛的"连接失败"之前】它落到最后就会
+	// 被说成"连接失败" —— 而这句话对用户毫无指向：TCP 与 TLS 其实都通了，
+	// 问题只在 REALITY 那一层，改"连接"相关的任何东西都不会有效（见
+	// RealityAuthFailed 的注释）。界面据此把这一类跟普通失败分开悬停。
+	if RealityAuthFailed(err) {
+		return "REALITY 认证失败"
+	}
 	return "连接失败"
 }
 
@@ -411,6 +418,44 @@ func (e *TLSPhaseError) Unwrap() error { return e.Err }
 // 而且必须说清楚的形态：**这个地址只有明文 HTTP，不能用于 HTTPS**。
 // 原文是 Go 源码里的常量、不是系统本地化文案，所以按文案认出它是可靠的。
 const httpToHTTPSClientMarker = "server gave HTTP response to HTTPS client"
+
+// RealityAuthFailedMarker 是 mihomo 在 REALITY 握手"连上了、但服务端没认"时写死的原文
+// （component/tls/reality.go：`errors.New("REALITY authentication failed")`）。
+//
+// 【为什么把这句话挪到 tester 包并导出】它同时要被三处认，而三处必须认同一条：
+//   - internal/engine 拿它给"建链失败"补一句能行动的话；
+//   - 本包的 netFailReason 拿它把这一类从泛泛的"连接失败"里分出来（用户要据此
+//     决定改什么，见 RealityAuthFailed 的注释）；
+//   - internal/app 拿它决定"要不要多做一次确认拨号"。
+//
+// 三处各写一份字面量的话，改一处漏一处就会出现"分类说是 REALITY 认证失败、
+// 却不触发确认"这种自相矛盾。原文是 mihomo 源码里的常量、不是系统本地化文案，
+// 所以按文案认出它是可靠的 —— 与 httpToHTTPSClientMarker 同一个理由。
+const RealityAuthFailedMarker = "REALITY authentication failed"
+
+// RealityAuthFailed 判断这次失败是不是"REALITY 那层没把这次握手认下来"。
+//
+// 【为什么必须单独认这一类】它是本项目里最难归因的一句失败：TCP 通、TLS 也通，
+// 唯一的问题在 REALITY 自己那一层 —— 可能的原因有公钥/ShortId 与服务端不一致、
+// SNI 不在服务端的 serverNames 里，也可能是**服务端要求后量子密钥交换而我们的
+// ClientHello 里没有**（对应节点里的「支持 X25519MLKEM768」开关）。最后这一条
+// 用户自己猜不到，而它恰好是可行动的那一条。
+//
+// 【判据为什么不宽不窄】只看 mihomo 写死的那一句常量原文：只有它指向
+// "REALITY 那一层没认"，而普通的"连接失败/超时/连接被拒绝"里根本不会出现它 ——
+// 所以既不会把普通失败误伤成 REALITY 问题（那会白白多拨一次），也不会漏掉
+// 真正需要提示的那一类。
+//
+// 判据落在 err.Error() 的整条文本上（与 isConnDropped 末尾那句系统文案兜底同一
+// 个路子）：mihomo 那句话是 errors.New 出来的**普通错误**，没有任何可判定的
+// 类型，而它常常已经被 %w 包进了 url.Error / fmt.Errorf —— 类型上认不出来，
+// 但无论包多少层，这句原文都还在里面。
+func RealityAuthFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), RealityAuthFailedMarker)
+}
 
 // FailReason 把一次失败的**原始错误**翻成"分类 + 原文"两段，供界面与日志使用。
 //
