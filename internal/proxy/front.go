@@ -19,6 +19,60 @@ import (
 // 收包协程看到它应当安静退出。
 var ErrUDPChannelClosed = errors.New("UDP 通道会话已结束")
 
+// ErrUDPReceiveTimeout 表示"本次等待窗口内没有数据报"，通道本身还是好的。
+// 只有 ReceiveFromUDP 没拿到 quit 通道时才会有这个返回值（见下面的常量）。
+var ErrUDPReceiveTimeout = errors.New("UDP 收包超时（等待窗口内没有数据报）")
+
+// ProxyUDPRecvTimeout 是 ReceiveFromUDP 在调用方**没有提供 quit 通道**（传 nil）
+// 时允许阻塞的最长时间。
+//
+// 【为什么必须有这个兜底】
+// `select` 里对一个 nil channel 的收发是**永久阻塞**的。所以
+// `ReceiveFromUDP(nil, buf)` 在"既没有数据报、对端也不再回包"时会永远卡住调用方。
+// 这正是本项目踩过的坑：一个"等外部 DNS 应答"的用例传了 nil，
+// 于是 go test ./... 挂满 600 秒（10 分钟）才以超时 panic 收场。
+//
+// 两个量级的选择理由：
+//   - 5 秒足够覆盖一次公网 UDP 往返（含慢链路），不会把正常工作误判成超时；
+//   - 又足够短，保证"忘了给 quit"的调用方在秒级被发现，而不是把整个测试/关停流程挂死。
+const ProxyUDPRecvTimeout = 5 * time.Second
+
+// recvUDPFrom 是各 UDPChannel 实现共用的收包骨架，把"quit 为 nil"这一个坑
+// 收敛到一处，避免每个实现各写一份 select 时漏掉兜底。
+//
+// 语义：
+//   - quit != nil：quit 被关 → ErrUDPChannelClosed；done 被关 → net.ErrClosed；
+//     否则一直等数据报（与历史行为一致，绝不加超时）。
+//   - quit == nil：最多等 ProxyUDPRecvTimeout，到点返回 ErrUDPReceiveTimeout；
+//     **等到数据报仍然正常返回**（普通测试就是这么用的）。
+func recvUDPFrom(pkts <-chan udpPacket, quit, done <-chan struct{}, buf []byte) (int, string, int, error) {
+	if quit != nil {
+		select {
+		case p := <-pkts:
+			n := copy(buf, p.payload)
+			return n, p.host, p.port, nil
+		case <-quit:
+			return 0, "", 0, ErrUDPChannelClosed
+		case <-done:
+			return 0, "", 0, net.ErrClosed
+		}
+	}
+
+	// 这里刻意**不借用调用方的 buf**：select 落败的那条分支可能稍后才写入它，
+	// 与调用方的复用/断言形成数据竞争。所以这里只等信号，真要返回数据时
+	// 才把 payload 拷进 buf（上面那条分支）。
+	timer := time.NewTimer(ProxyUDPRecvTimeout)
+	defer timer.Stop()
+	select {
+	case p := <-pkts:
+		return copy(buf, p.payload), p.host, p.port, nil
+	case <-done:
+		return 0, "", 0, net.ErrClosed
+	case <-timer.C:
+		return 0, "", 0, ErrUDPReceiveTimeout
+	}
+}
+
 type UDPChannel interface {
 	// SendToUDP 发送一个数据报到指定目标。
 	SendToUDP(payload []byte, host string, port int) error
@@ -33,6 +87,19 @@ type UDPChannel interface {
 	// 收包协程就永远醒不过来，device.Close() 也永远等不到 —— 直接死锁
 	// （现象是 fatal error: all goroutines are asleep - deadlock!，
 	//   以及界面上"点停止卡死"）。
+	//
+	// 【quit 允许为 nil，但绝不允许"因此永久阻塞"】
+	// 实现必须把 quit == nil 当作"调用方没给取消信号"，退回一个**有限的**
+	// 等待窗口（ProxyUDPRecvTimeout），到点返回 ErrUDPReceiveTimeout。
+	//
+	// 为什么要把这条写进接口契约：`select` 里对 nil channel 的收发是**永久阻塞**，
+	// 于是 ReceiveFromUDP(nil, buf) 在"没有数据报、对端也不回包"时会把调用方
+	// 永远卡死 —— 而这偏偏是"等外部应答"最容易踩的调用形状（测试里就踩了：
+	// 前置可达但 UDP 收不到应答，整个 go test ./... 挂满 600 秒才 panic）。
+	//
+	// 别把 ErrUDPReceiveTimeout 当成"通道坏了"：它只说明这个窗口内没有数据报，
+	// 调用方应当重试（见 socksbind.go 的收包循环），只有 ErrUDPChannelClosed /
+	// net.ErrClosed 才代表会话结束。
 	ReceiveFromUDP(quit <-chan struct{}, buf []byte) (n int, srcHost string, srcPort int, err error)
 	// Close 释放通道（控制连接 + UDP socket）。
 	Close() error
@@ -303,15 +370,8 @@ func (c *plainUDPChannel) SendToUDP(payload []byte, host string, port int) error
 }
 
 func (c *plainUDPChannel) ReceiveFromUDP(quit <-chan struct{}, buf []byte) (int, string, int, error) {
-	select {
-	case p := <-c.pkts:
-		n := copy(buf, p.payload)
-		return n, p.host, p.port, nil
-	case <-quit:
-		return 0, "", 0, ErrUDPChannelClosed
-	case <-c.done:
-		return 0, "", 0, net.ErrClosed
-	}
+	// quit 为 nil 时由 recvUDPFrom 退回有限等待窗口（见 ProxyUDPRecvTimeout 的注释）。
+	return recvUDPFrom(c.pkts, quit, c.done, buf)
 }
 
 func (c *plainUDPChannel) Close() error {
@@ -409,15 +469,10 @@ func (c *socks5UDPChannel) SendToUDP(payload []byte, host string, port int) erro
 }
 
 func (c *socks5UDPChannel) ReceiveFromUDP(quit <-chan struct{}, buf []byte) (int, string, int, error) {
-	select {
-	case p := <-c.pkts:
-		n := copy(buf, p.payload)
-		return n, p.host, p.port, nil
-	case <-quit:
-		return 0, "", 0, ErrUDPChannelClosed
-	case <-c.done:
-		return 0, "", 0, net.ErrClosed
-	}
+	// 【原来为什么会挂】这里曾经是裸 select，quit 传 nil 就等于 `<-nil`（永久阻塞），
+	// 调用方一旦既没有数据报、对端又不回包，就再也回不来了（测试里挂满 600 秒）。
+	// 现在统一走 recvUDPFrom：quit == nil 时退回到有限的等待窗口。
+	return recvUDPFrom(c.pkts, quit, c.done, buf)
 }
 
 func (c *socks5UDPChannel) Close() error {

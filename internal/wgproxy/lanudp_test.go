@@ -105,9 +105,16 @@ func TestSocksUDPRelayToLAN(t *testing.T) {
 	t.Logf("已经由前置发出：%s:%d", lanIP, echoPort)
 
 	buf := make([]byte, 2048)
+	// 【这个 8 秒上限原来也是假的】ReceiveFromUDP 的第一个参数是 quit 通道，
+	// 传 nil 等于 `<-nil`（永久阻塞），所以 deadline 循环里第一次 ReceiveFromUDP
+	// 就会把用例挂死（无论 deadline 写成多少都救不回来）。
+	// 现在显式给一个到点就关的 quit 通道，让上限真的生效。
+	quit, stopWait := boundedQuit(8 * time.Second)
+	defer stopWait()
+
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		n, host, port, rerr := ch.ReceiveFromUDP(nil, buf)
+		n, host, port, rerr := ch.ReceiveFromUDP(quit, buf)
 		if rerr != nil {
 			t.Logf("接收出错：%v", rerr)
 			break

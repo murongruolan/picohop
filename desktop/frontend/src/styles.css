@@ -336,15 +336,52 @@ textarea,
   background: var(--cp-text-3);
 }
 
+/*
+ * 别名盒（「别名」列里真正装名字的那个盒子）。
+ *
+ * 【为什么会"硬切断字"而不是省略号 —— 本次修的就是这条】
+ * 这一格的宽度链是：`td`（列宽）→ `.cell`（左右各 10px 内边距、`overflow:hidden`、
+ * 库自带的 `white-space:normal`）→ 抓手 16px → `.cp-name` → 状态点 13px → 名字 span。
+ * 名字一长，`.cp-name` 就**正好**把这一格剩下的宽度占满：真机 CDP 实测（132px 列宽）
+ *   `.cell` 边框盒 131、内边距左右各 10 ⇒ 裁剪右界在**相对 121.00px**；
+ *   抓手占满 16px（x 0→16）；`.cp-name` 与名字 span 的右边界也**正好落在 121.00px**。
+ * 于是"…"这个字符被画在 121.00 处、而它的**墨迹比排进宽度宽一点点**，
+ * 最后一个点就被 `.cell` 的 `overflow:hidden` 切掉半颗。真机逐列墨迹剖面
+ * （13px 字号下"…"的排进宽 10.58px、可见墨迹跨 5 列）：
+ *   未修（预留 0px）→ 三个点落在 x 276-277 / 280-281 / **283-284**，而裁剪边界是 287：
+ *                    末点只剩 3px 可用（它的墨迹本来跨 5 列），屏幕上就是半颗点；
+ *   修后（预留 8px）→ 三个点落在 270-271 / 274-275 / 277-278，末点离边界 9px、完整。
+ * 上面这两个状态是在**同一个二进制**里、用"注入 padding-right:0 抵消修复"的前后对照
+ * 量出来的（同一批行、同一列宽 132px），所以可以直接比。
+ * 留 8px 就是给"…"自己的墨迹腾地方；保留字符数实测不变（P-Shadowsocks 都是 11 个），
+ * 所以这一格只是"名字右侧多了 8px 呼吸位"，代价可忽略。
+ *
+ * 【为什么不写成 padding: 0 8px 0 0】左边那个 0 是 `.cell` 的内边距，重复写只会
+ * 让注释与规则各说一套。
+ * 【min-width:0 的取舍】这一格的 flex 项默认 `min-width:auto`；但名字 span 自己带
+ * `overflow:hidden`，按 flexbox 口径"带 overflow:hidden 的 flex 项自动最小尺寸就是 0"，
+ * 所以实测把 span 上显式那句 min-width:0 删掉，省略号照样正常（单测因此只把
+ * `padding-right` 钉成必需项）。这里仍然留着它、并留下这条注释：真正让省略号生效的是
+ * span 上那三件套，显式 min-width:0 只是把"这个盒子可以被压得比内容窄"写给下一位看。
+ *
+ * 【同类的其余长文本列为什么不用一起改】实测（CDP 量 + 像素复核）「地址」「前置」两格
+ * 走的是 `.cp-ellipsis`：block + overflow:hidden + text-overflow:ellipsis + white-space:nowrap，
+ * 而且它们的右边界只占满到 `td` 的内容盒、比 `.cell` 的裁剪边界还多出 `.cell` 自己的
+ * 10px 右内边距 —— 省略号有地方画，不会出现这里那颗半点。所以它们不需要预留，
+ * 只需要在单测里守住那三件套别被改掉（见 tests/namefit.test.mjs 第四节）。
+ */
 .cp-name {
   display: flex;
   align-items: center;
   min-width: 0;
+  /* 给省略号的墨迹腾出地方（理由与逐档实测见上面那段） */
+  padding-right: 8px;
 }
 .cp-name span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 .cp-name-dim {
   color: var(--cp-text-3);

@@ -1926,6 +1926,16 @@ onBeforeUnmount(() => {
 .cp-table-wrap .el-table__body td.cp-name-cell .cp-grip {
   flex: 0 0 auto;
 }
+/*
+ * 【同一格里还有一处"看着像省略号、其实是硬切断字"的坑，根因不在这一条】
+ * 名字过长时 `.cp-name` 正好占满这一格的剩余宽度，名字 span 的右边界与
+ * `.cell` 的裁剪边界重合（实测 132px 列宽下两者都在相对 121.00px 处），
+ * 于是 `text-overflow:ellipsis` 画的"…"被 `.cell` 的 overflow:hidden 切掉半颗，
+ * 屏幕上就是"最后一个字被硬切"。修法是给 `.cp-name` 预留一点宽度
+ * （见 src/styles.css 的 .cp-name：padding-right + 逐档实测数字）。
+ * 这里只改"谁居中/谁不收缩"，**没有**动抓手的位置与命中区（仍 14×13、
+ * 左边缘仍在单元格内容起点），行高也仍是 34px。
+ */
 .cp-group-more {
   font-size: 12px;
   color: var(--cp-brand);
