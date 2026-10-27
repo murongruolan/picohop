@@ -1839,6 +1839,58 @@ onBeforeUnmount(() => {
   height: 100%;
 }
 /*
+ * 【本次实报缺陷 · 根因在这里：标签格里的**树形缩进占位**】「类型」是第一个自定义列，
+ * 于是 Element Plus 的树形模式会把两个"缩进占位"塞进这一格的 `.cell` 里（见
+ * element-plus/src/table/src/config.mjs 的 treeCellPrefix：
+ * `<span class="el-table__indent" style="padding-left:16px">` 与
+ * `<span class="el-table__placeholder">`，后者库里的样式是 `width: 20px`）。
+ *
+ * 真机实测（1180×740 逻辑窗口，隔离数据目录，8 种协议各一行；列宽取自适应算出的 100px，
+ * 用 CDP 读 getBoundingClientRect / Range.getClientRects / computed 样式）：
+ *   · 该格 `.cell` 的边框盒 99px、左右内边距 = 左 14 + 右 10 ⇒ 内容区只有 75px；
+ *   · 里面有三个 flex 项：缩进盒 16px（x 14→30）+ 占位盒 14.67px（x 30→44.67）
+ *     + 标签行 `.cp-tag-row` 60.39px ⇒ 需要 91.06px，比 75px 多 16.06px；
+ *   · flex 项默认可收缩（`flex-shrink:1`），而缩进/占位是不带文字的 span（压不扁），
+ *     于是这 16px 几乎全从 `.cp-tag-row` 上扣掉 —— 实测它被压到 **44.33px**（x 44.67→89）；
+ *   · 但 `.cp-tag` 自己带着 `white-space:nowrap`，**不会**跟着变窄：实测它仍是
+ *     60.39px、右边界落在 **105.06**，比这一格 `.cell` 的边框盒右边界 99 还多出 6.06px。
+ * 于是三种可观察的坏结果同时出现（按列宽由宽到窄）：
+ *   ① 标签的**底色与圆角右边被切**（`.cell` 的 `overflow:hidden` 只裁到 99）；
+ *   ② 文字**紧贴甚至越过**裁剪边界：`SOCKS5` 墨迹右边界 = 97.06，距 99 只剩 1.94px，
+ *      最后一个字被压得只剩一线（看起来就像 `SOCKSS`）；`WireGuard` = 109.52、
+ *      `Shadowsocks` = 122.56 —— 已经**越过边界被真的切掉**；
+ *   ③ 而同为 5 字符的 `VLESS` 墨迹右边界只有 88.31（字符推进更窄），
+ *      恰好停在内边距边界 89 之内 —— 这就是使用者看到的"`SOCKS5` 花了、`VLESS` 正常"。
+ *
+ * 【改法】这一列的内容只有一个标签，**不需要**参与树形缩进：把两个占位盒子从版面上
+ * 彻底去掉（`display:none`，盒子都不生成），把宽度全留给标签。
+ * · 为什么不用 `width:0`：`.el-table__indent` 的缩进是**行内 style** 的 padding-left，
+ *   只有 `display:none` 能一并绕开它，不必和行内样式的优先级打架。
+ * · 去掉之后实测：标签行与标签都从 x=14 起画，`SOCKS5` 的墨迹右边界从 97.06 收到 66.39
+ *   （离裁剪边界 99 还剩 30px 以上），"最后一个字被压扁"的现象消失。
+ * · 横向层次由「别名」等其余列保留（组头自己跨全列，不受影响），
+ *   这一列的文字因而与「别名」列左对齐 —— 这是刻意换来的"协议名完整显示"。
+ * · 组头行早就有同一套做法（见上面 tr.cp-group-row 那三条 display:none 的规则），
+ *   这里只是把它扩展到节点行的标签格。
+ */
+.cp-table-wrap .el-table__body td.cp-tag-cell .el-table__indent,
+.cp-table-wrap .el-table__body td.cp-tag-cell .el-table__placeholder {
+  display: none !important;
+}
+/*
+ * 标签自己**钉住不被压扁**。
+ *
+ * 【为什么必须显式写】`.cp-tag-row` 是 flex 容器（见 NodeCell.vue 的 .cp-tag-row），
+ * `.cp-tag` 是它的 flex 项，默认 `flex-shrink:1`。这一列用户是可以拖窄的
+ * （下限见 columns.js 的 PROTOCOL_COL_MIN），拖窄时若允许收缩，标签只会被
+ * `.cell` 的 `overflow:hidden` 切掉一截 —— 那正是使用者看到的"字被遮住"。
+ * 钉成 `0 0 auto` 之后它始终保持自身宽度：宽度够就完整显示，宽度不够也是
+ * 整个标签一起溢出（可被横向滚动看到），不会出现"半个字"。
+ */
+.cp-table-wrap .el-table__body td.cp-tag-cell .cp-tag-row > .cp-tag {
+  flex: 0 0 auto;
+}
+/*
  * 「别名」列：单元格内容同样必须做成 flex 容器（cp-name-cell 由 cellClass 打上）。
  *
  * 【为什么原来会偏 —— 这是本次的根因】

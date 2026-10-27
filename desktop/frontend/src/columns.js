@@ -33,6 +33,81 @@ export const MIN_COL_WIDTH = 56
 /** 上限：避免手滑把一列拖到把其它列全挤出屏幕。 */
 export const MAX_COL_WIDTH = 900
 
+/**
+ * 标签列宽度的余量（px）：在"刚好装得下"之上再留这么多。
+ *
+ * 【为什么需要】算出来的"刚好装得下"是**这一台机器、这一种字体、这一次测量**的结果：
+ * 不同 Windows 版本上 "Microsoft YaHei UI" 的回退链可能落到别的字体（字符推进会差几个
+ * 百分点），再加上亚像素累积与设备缩放，贴着边界取值迟早会在别人机器上切掉半个字。
+ * 7px 大约是标签盒宽度的 6%~8%，比"贴着边界取值"实用（`.cp-tag` 的 7px 内边距就是同一量级）。
+ *
+ * 【谁在用它】下面 PROTOCOL_COL_MIN / TRANSPORT_COL_MIN 的取值都要经过它，
+ * 且 `tests/tagfit.test.mjs` 断言"下限 ≥ 装得下最宽标签 + 本余量"。
+ */
+export const TAG_MIN_MARGIN_PX = 7
+
+/**
+ * 「类型」列的下限：**必须放得下最长的协议名标签**，不能再是通用的 56。
+ *
+ * 【为什么不能沿用 56 —— 这是本次实报缺陷的一半原因】这一列的内容不是普通文字，
+ * 而是一个有内边距与边框的标签（`.cp-tag`）。56px 减掉单元格内边距只剩 32px，
+ * 连 "HTTP" 都放不下，更别说 "Shadowsocks"。于是任何让这一列变窄的路径
+ * （首次打开的自适应分配、用户把它拖到下限）都会把标签挤到格子外面去。
+ *
+ * 取值怎么来的（真机量出来的，不是估的）：
+ *   · 最长的协议显示名是 "Shadowsocks"（11 个字符）；
+ *   · 在程序的真实字体（11.5px "Microsoft YaHei UI"…）下，它画出来的墨迹宽 = 73.81px
+ *     （`Range.getClientRects()` 与 `CanvasRenderingContext2D.measureText()` 两条路一致），
+ *     标签盒 = 73.81 + 左右各 7px 内边距 + 左右各 1px 边框 = 89.81px；
+ *   · 单元格能放标签的宽度 = 列宽 − 24px（columnfit.js 的 CELL_PADDING_PX）
+ *     ⇒ 装得下需要列宽 ≥ 113.81px；
+ *   · 真机边界核对（本次修之前的构建，8 列默认布局）：列宽 106 时 `WireGuard` /
+ *     `Shadowsocks` / `Hysteria2` 的文字右边界**已经越过** `.cell` 的裁剪边界
+ *     （超出 3.9 / 16.4 / 2.2px，被真的切掉），`SOCKS5` / `VLESS` / `HTTP` 因为字符推进窄而侥幸躲过。
+ * 这里取 121 = ceil(113.81 + TAG_MIN_MARGIN_PX(7))，期望宽度取 160。
+ * （tests/tagfit.test.mjs 会把"min ≥ 装得下最宽标签 + 余量"这条算术钉住。）
+ *
+ * 【已知边界，写在明面上】项目内置的协议显示名都短于 "Shadowsocks"。若将来新增
+ * 更长的协议名，或者换成字符推进明显更宽的字体，121 可能重新不够 ——
+ * 那时 `tests/tagfit.test.mjs` 会红（它把这套"列宽能不能装下标签"的算术钉住了）。
+ * 另外：单元格的左右内边距与本列的下限是**同一件事的两半**，改一处必须改另一处。
+ */
+export const PROTOCOL_COL_MIN = 121
+/** 「类型」列的期望宽度：比下限略宽一点，让首次打开的自适应不必把余量全补到它身上。 */
+export const PROTOCOL_COL_WIDTH = 160
+
+/**
+ * 「传输协议」列的下限：同样必须放得下标签，而不是通用的 56/90。
+ *
+ * 【为什么这一列也会切】这一列装的也是 `.cp-tag`（同一个组件、同一套内边距），
+ * 内容却比「类型」列更长：`internal/config/model.go` 的 `TransportLabel()` 会产出
+ * `shadowsocks`、`aes-256-gcm`、`quic+salamander`、`httpupgrade+tls` 这类文本。
+ * 用真机实测（同一套字体，`Range.getClientRects()` 与 canvas `measureText` 两条路一致；
+ * 所需列宽 = 墨迹 + 标签内边距/边框 16px + 单元格内边距 24px）：
+ *   · `shadowsocks` 墨迹 72.50 → 标签盒 88.50 → 需要列宽 113.81px；`aes-256-gcm` 同量级；
+ *   · `quic+salamander` 墨迹 95.39 → 盒 111.39 → 需要列宽 136.39px；`httpupgrade+tls` 需要 130.61px；
+ *   · 列宽 90（本次修之前的取值）时这一格只有 66px 可用，`shadowsocks` 的文字右边界
+ *     比裁剪边界多出 11.5px —— 原样被 `.cell` 的 overflow:hidden 切掉，
+ *     **连省略号都没有**，界面显示成 `shadowsoc`。
+ * 取 145 = ceil(136.39 + TAG_MIN_MARGIN_PX(7))；期望宽度取 170。
+ *
+ * 【这一列**做不到**"任何取值都不被切"，这是取值本身决定的，写在明面上】
+ * `TransportLabel()` 的取值**没有上界**：
+ *   · Shadowsocks 直接返回用户填的 `Method` —— 真机见到 `2022-blake3-aes-128-gcm`（23 字符，
+ *     需要 186px）；
+ *   · Hysteria2 返回 `"quic+" + Obfs` —— 混淆名用户可填；
+ *   · 其余是用户填的 `Network` 再拼 `+tls` / `+reality` —— `httpupgrade+reality` 需要 152px。
+ * 所以"设一个能装下最长取值的下限"是不可能的（没有最长）。这里的取舍是：
+ *   · **天天会看到的短标签**（shadowsocks / 各加密方法 / quic+salamander / httpupgrade /
+ *     grpc+reality …）由 145 保证完整显示；
+ *   · 上面那三种长尾取值仍会被切（无省略号）—— 真要治得给标签本身加省略号/tooltip
+ *     （`.cp-tag` 现在不做省略号），属于另一件事，本次不动，已在
+ *     `tests/tagfit.test.mjs` 里作为"已知长尾"记录并断言我们**没有**声称覆盖它。
+ */
+export const TRANSPORT_COL_MIN = 145
+/** 「传输协议」列的期望宽度：同「类型」，比下限略宽一点。 */
+export const TRANSPORT_COL_WIDTH = 170
+
 /** 默认可见的列，顺序即产品要求顺序。 */
 export const DEFAULT_VISIBLE = [
   'protocol',
@@ -57,12 +132,12 @@ export const FIXED_LEADING = ['protocol', 'name', 'listenPort']
 /** 全部可选列。 */
 export const ALL_COLUMNS = [
   { key: 'state', label: '状态', width: 88, min: 56, align: 'center' },
-  { key: 'protocol', label: '类型', width: 106, min: 56 },
+  { key: 'protocol', label: '类型', width: PROTOCOL_COL_WIDTH, min: PROTOCOL_COL_MIN },
   { key: 'name', label: '别名', width: 208, min: 72 },
   { key: 'listenPort', label: '本地端口', width: 100, min: 90, align: 'right' },
   { key: 'server', label: '地址', width: 300, min: 80 },
   { key: 'port', label: '远程端口', width: 96, min: 90, align: 'right' },
-  { key: 'transport', label: '传输协议', width: 122, min: 90 },
+  { key: 'transport', label: '传输协议', width: TRANSPORT_COL_WIDTH, min: TRANSPORT_COL_MIN },
   { key: 'latency', label: '延迟(ms)', width: 94, min: 92, align: 'right' },
   { key: 'real', label: '真连接(ms)', width: 106, min: 108, align: 'right' },
   { key: 'speed', label: '速度(MB/s)', width: 116, min: 104, align: 'right' },

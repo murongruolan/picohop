@@ -88,9 +88,20 @@ test('表头下限（正在排序）：只有那一列多留一个排序图标�
   const iconDelta = (key) =>
     headerMinWidth(columnByKey(key), { minColWidth: MIN_COL_WIDTH, sortKey: key }) -
     headerMinWidth(columnByKey(key), { minColWidth: MIN_COL_WIDTH })
+  // 【"目录 min 已经兜住"这一类的代表现在是「类型」】它的下限是 PROTOCOL_COL_MIN(121)，
+  // 远高于"表头文字 + 内边距"算出来的 52px，所以排序图标加不进任何宽度 —— 这是**对的**：
+  // 下限不是文字决定的，就没有"为图标变宽"的余地。原来这里用「类型」举例"应当明显变宽"，
+  // 那是它 min=56 时的事；那个 min 正是本次要修的缺陷（标签被切），不能再退回去。
+  assert.equal(
+    iconDelta('protocol'),
+    0,
+    `「类型」的下限已经由标签宽度兜住，排序不该再让它变宽（实际 +${iconDelta('protocol')}px）；` +
+      '若这里不再是 0，说明 PROTOCOL_COL_MIN 被改回了"文字下限"量级 —— 标签又会被切',
+  )
+  // 真正"由文字下限决定"的那一类，排序时必须明显变宽（出口 IP：文字 + 内边距 = 74 > min 76 附近）
   assert.ok(
-    iconDelta('protocol') >= SORT_ICON_PX - 4,
-    `「类型」的目录 min(56) 低于文字下限，排序时应当明显为图标变宽（实际 +${iconDelta('protocol')}px）`,
+    iconDelta('exitIp') >= SORT_ICON_PX - 4,
+    `「出口 IP」的目录 min 低于文字下限，排序时应当明显为图标变宽（实际 +${iconDelta('exitIp')}px）`,
   )
   assert.ok(iconDelta('listenPort') > 0, '「本地端口」排序时应当为图标变宽')
   assert.ok(iconDelta('latency') > 0, '「延迟(ms)」排序时应当为图标变宽')
