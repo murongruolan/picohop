@@ -98,6 +98,22 @@ type TLSOptions struct {
 	RealityPublicKey string `json:"realityPublicKey,omitempty"`
 	RealityShortID   string `json:"realityShortId,omitempty"`
 	RealitySpiderX   string `json:"realitySpiderX,omitempty"`
+	// RealitySupportMLKEM768 对应 mihomo 的 `support-x25519mlkem768`：
+	// 是否在 ClientHello 里带上 **X25519MLKEM768** 这个混合密钥交换（后量子）。
+	//
+	// 【为什么必须有一个开关，且默认关】mihomo 的默认是 false —— 它会在握手前把这个
+	// key share **删掉**（component/tls/reality.go 的 BuildRemovedX25519MLKEM768HandshakeState，
+	// 注释写着 "for X25519MLKEM768 does not work properly with the old reality server"），
+	// 而一部分服务端（新版 Xray 的 REALITY）只有在收到这个 key share 时才认这次
+	// 握手，于是客户端拿到的是一句很难猜的 `REALITY authentication failed`。
+	//
+	// 【实测证据（2026-10，本机，同一个服务端、只改这一个布尔）】
+	//	SupportX25519MLKEM768=false → 143 ms  ❌ connect error: REALITY authentication failed
+	//	SupportX25519MLKEM768=true  → 794 ms  ✅ 隧道建立、HTTP 200、拿到出口 IP
+	// 同一批订阅里另外两个 Reality 节点两个取值都成功 —— 所以这是**逐节点**的差异，
+	// 不能替用户一刀切：默认关（与 mihomo 一致、对只认旧握手的服务端最安全），
+	// 连不上时由用户显式打开。
+	RealitySupportMLKEM768 bool `json:"realitySupportMlkem768,omitempty"`
 }
 
 // EnabledReality 说明是否配置了 Reality。

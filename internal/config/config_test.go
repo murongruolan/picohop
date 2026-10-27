@@ -406,7 +406,8 @@ func TestConfigJSONRoundTrip(t *testing.T) {
 		Server: "h", Port: 443, UUID: "u", Flow: "xtls-rprx-vision",
 		Transport: TransportOptions{Network: "ws", Path: "/p", Host: "hh"},
 		TLS: TLSOptions{Enabled: true, ServerName: "s", ALPN: []string{"h2"},
-			Fingerprint: "chrome", RealityPublicKey: "pbk", RealityShortID: "sid"},
+			Fingerprint: "chrome", RealityPublicKey: "pbk", RealityShortID: "sid",
+			RealitySupportMLKEM768: true},
 		Front: "global",
 	}}
 	data, err := json.Marshal(cfg)
@@ -421,6 +422,11 @@ func TestConfigJSONRoundTrip(t *testing.T) {
 	if n.Flow != "xtls-rprx-vision" || n.Transport.Path != "/p" ||
 		n.TLS.RealityPublicKey != "pbk" || len(n.TLS.ALPN) != 1 || n.Front != "global" {
 		t.Errorf("往返丢字段：%+v", n)
+	}
+	// 后量子密钥交换开关是"连不上时唯一的自救手段"，丢了它用户就再也打不开
+	// （见 model.TLSOptions.RealitySupportMLKEM768 的实测证据）。
+	if !n.TLS.RealitySupportMLKEM768 {
+		t.Error("往返丢了 realitySupportMlkem768：用户打开过的开关会被静默关回去")
 	}
 	if n.TLS.EnabledReality() != true {
 		t.Error("EnabledReality 应为真")

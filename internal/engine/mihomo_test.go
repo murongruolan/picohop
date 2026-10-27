@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -294,6 +295,54 @@ func TestVlessOptionMapping(t *testing.T) {
 		}
 		if o.RealityOpts.PublicKey != "PUBKEY" || o.RealityOpts.ShortID != "abcd" {
 			t.Fatalf("RealityOpts 映射错误：%+v", o.RealityOpts)
+		}
+	})
+
+	t.Run("REALITY：后量子密钥交换开关必须透传到 mihomo", func(t *testing.T) {
+		// 【这条测试是为了一个真的把人挡住的缺陷】mihomo 的 `support-x25519mlkem768`
+		// 在默认（false）时会**删掉** ClientHello 里的 X25519MLKEM768 key share
+		// （component/tls/reality.go:58）。一部分新版 Xray REALITY 服务端只在收到
+		// 这个 key share 时才认握手，客户端拿到的却是一句 `REALITY authentication failed`
+		// —— 从这句话里看不出与"后量子"有任何关系。
+		//
+		// 实测（同一个服务端，唯一变量是这个布尔）：
+		//	false → 143 ms ❌ REALITY authentication failed
+		//	true  → 794 ms ✅ HTTP 200、拿到出口 IP
+		//
+		// 【反向验证】把 vlessOption 里 `SupportX25519MLKEM768:` 那一行删掉，这条立刻变红。
+		n := base()
+		// 公钥必须是**形状正确**的假值：mihomo 的 RealityOptions.Parse 会 base64url 解码
+		// 并要求正好 32 字节，形状不对就构造不出出站（那样这条测试就验不到透传、
+		// 只验到"公钥写错了"）。这一串是 0x00..0x1f 共 32 字节的 base64url 编码。
+		const fakePubKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+		n.TLS.RealityPublicKey = fakePubKey
+		n.TLS.RealityShortID = "abcd"
+		n.TLS.Fingerprint = "chrome"
+
+		// 默认（用户没打开）必须是 false —— 与 mihomo 自己的默认一致，不能替用户
+		// 一刀切：实测里有服务端两个取值都行，而 mihomo 的源码注释明确写着这个
+		// key share 对"旧 reality 服务端"不工作。
+		o, err := vlessOption(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.RealityOpts.SupportX25519MLKEM768 {
+			t.Fatal("用户没打开时不该替他把后量子密钥交换打开（那会让只认旧握手的服务端失败）")
+		}
+
+		n.TLS.RealitySupportMLKEM768 = true
+		o, err = vlessOption(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !o.RealityOpts.SupportX25519MLKEM768 {
+			t.Fatal("节点打开了「支持 X25519MLKEM768」，但没透传给 mihomo —— " +
+				"mihomo 会照样把它从 ClientHello 里删掉，症状是只有一句 " +
+				"`REALITY authentication failed`，用户无从下手")
+		}
+		// 真的构造一遍：字段落位不等于 mihomo 收得下（它的 Parse 会校验公钥/ShortId 形状）。
+		if _, err := buildMihomoOutbound(n, nil); err != nil {
+			t.Fatalf("打开后量子开关的 REALITY 出站应当能构造出来，实际 %v", err)
 		}
 	})
 
@@ -752,4 +801,48 @@ func TestTLSParamMappingAllTLSProtocols(t *testing.T) {
 			t.Fatalf("vless：uTLS 指纹不该进证书 pin 字段，实际报错 %v", err)
 		}
 	})
+}
+
+// TestRealityAuthFailureGetsHint 锁死"`REALITY authentication failed` 这句要带上能行动的话"。
+//
+// 【为什么这句必须加话】它是本项目最难归因的一句失败：TCP 通、TLS 也通（直接发一次
+// 普通 TLS 能拿到 SNI 那个站点真实的证书），问题只在 REALITY 那一层。原因可能是
+// 公钥/ShortId/SNI，也可能是**服务端要求后量子密钥交换而我们的 ClientHello 里没有**
+// —— 最后这一条对应一个开关，用户自己不可能从这句话里猜到。实测里它就是失败的唯一原因。
+//
+// 【判据为什么看文案】mihomo 那句是 errors.New 出来的普通错误，没有可判定的类型
+// （component/tls/reality.go:127）。这里用构造出来的同形错误验证，不依赖网络。
+func TestRealityAuthFailureGetsHint(t *testing.T) {
+	raw := errors.New("64.90.17.152:25671 connect error: REALITY authentication failed")
+
+	node := config.Node{ID: "r", Name: "r", Protocol: config.ProtocolVLESS}
+	got := realityHint(raw, node)
+	if !errors.Is(got, raw) {
+		t.Fatal("提示必须包住原始错误（用户要能核对原文），实际没有")
+	}
+	for _, want := range []string{"REALITY authentication failed", "X25519MLKEM768", "pbk", "ShortId"} {
+		if !strings.Contains(got.Error(), want) {
+			t.Errorf("提示里缺 %q：%s", want, got)
+		}
+	}
+
+	// 已经打开那个开关还报同一句 → 说明原因在别处，这时不许再劝他"打开开关"。
+	opened := node
+	opened.TLS.RealitySupportMLKEM768 = true
+	got2 := realityHint(raw, opened)
+	if strings.Contains(got2.Error(), "打开「支持 X25519MLKEM768」") {
+		t.Errorf("已经打开开关时不该再提示去打开它：%s", got2)
+	}
+	if !strings.Contains(got2.Error(), "公钥") {
+		t.Errorf("已经打开开关时应当把方向指向公钥/ShortId/SNI：%s", got2)
+	}
+
+	// 与 REALITY 无关的错误一律原样返回：提示不该出现在别的失败上。
+	other := errors.New("dial tcp 1.2.3.4:443: i/o timeout")
+	if got3 := realityHint(other, node); got3 != other {
+		t.Errorf("无关错误不该被改写：%v", got3)
+	}
+	if got4 := realityHint(nil, node); got4 != nil {
+		t.Errorf("nil 应当原样返回 nil，实际 %v", got4)
+	}
 }

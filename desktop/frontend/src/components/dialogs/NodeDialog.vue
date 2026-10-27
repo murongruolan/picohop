@@ -83,6 +83,10 @@ function blankForm() {
       realityPublicKey: '',
       realityShortId: '',
       realitySpiderX: '',
+      // 后量子密钥交换：mihomo 默认关（会在握手前删掉 X25519MLKEM768 key share），
+      // 而一部分新版 Xray REALITY 服务端只有收到它才认握手 —— 症状是
+      // `REALITY authentication failed`。默认必须与后端一致（false）。
+      realitySupportMlkem768: false,
     },
     wireguard: {
       privateKey: '',
@@ -765,6 +769,19 @@ const flowOptions = [
             <el-col :span="6">
               <el-form-item label="SpiderX">
                 <el-input v-model="form.tls.realitySpiderX" placeholder="仅用于导出" />
+              </el-form-item>
+            </el-col>
+          </el-row>
+          <el-row :gutter="14">
+            <el-col :span="12">
+              <el-form-item label="支持 X25519MLKEM768">
+                <el-tooltip
+                  content="打开后握手会带上后量子密钥交换。一部分新版 Xray REALITY 服务端只有收到它才认握手，而关着的时候报的是一句「REALITY authentication failed」。默认关（与 mihomo 一致，对只认旧握手的服务端最安全）：连不上时打开它再测一次，还不行就说明问题在公钥/ShortId/SNI。"
+                  placement="top"
+                  :show-after="400"
+                >
+                  <el-switch v-model="form.tls.realitySupportMlkem768" />
+                </el-tooltip>
               </el-form-item>
             </el-col>
           </el-row>
