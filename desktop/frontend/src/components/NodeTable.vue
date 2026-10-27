@@ -1043,18 +1043,24 @@ function rowClass({ row }) {
 /**
  * 单元格类名。
  *
- * 两个用途：
- *   - `cp-node-indent`：订阅节点的「别名」列缩进一点，让分组层次看得见；
+ * 用途：
  *   - `cp-tag-cell`：「类型」「传输协议」两列的内容只有一个协议标签。这两列的单元格
  *     自己要做成 flex 容器来垂直居中 —— `inline-block` 的标签默认按**基线**对齐，
  *     在表格这类行高比内容高的地方会明显往下坠（实测比别名文字低 8~9px）。
  *     用单元格级的 flex 比在模板里套一层包装 span 可靠：不管里面装的是行内还是块级，
  *     都由单元格统一居中。
+ *   - `cp-name-cell`：「别名」列的单元格同理必须做成 flex 容器 —— 原因不是标签的
+ *     基线，而是这一格里有**两个不同层级**的孩子：抓手 `⠿`（行内级）与 `.cp-name`
+ *     （块级）。行内级盒子后面跟块级盒子时，浏览器会在它俩之间插一个匿名块，两者
+ *     不可能排在同一行，于是整格变成两行、名字被挤到第二行（实测真机偏低 8.5px、
+ *     贴下边框）。详见样式里那条规则的说明。
  */
 function cellClass({ row, column }) {
   if (row.__group) return ''
   const prop = column?.property
-  return prop === 'protocol' || prop === 'transport' ? 'cp-tag-cell' : ''
+  if (prop === 'protocol' || prop === 'transport') return 'cp-tag-cell'
+  if (prop === 'name') return 'cp-name-cell'
+  return ''
 }
 
 /**
@@ -1615,15 +1621,55 @@ onBeforeUnmount(() => {
  * 【为什么必须这么做】`.cp-tag` 是 inline-block，默认按基线对齐，而表格行通常比
  * 一个标签高，于是标签整体往下坠（实测比同一行的别名文字低 8~9px，看起来像贴着行下边框）。
  * 给标签自己写 `vertical-align: middle` 效果不够；把单元格内容做成 flex、用
- * `align-items: center`，才是与行高无关的居中。别名列本来就靠 `.cp-name` 的 flex 居中，
- * 这两列现在与它同一套机制。
+ * `align-items: center`，才是与行高无关的居中。
+ *
+ * 【不要再写"别名列本来就靠 .cp-name 居中"】这句话原来是这条规则的理由，而它是错的：
+ * `.cp-name` 自己是个 flex 容器没错，但它是**块级**的，而同一格里还有一个行内级的抓手，
+ * 于是那一格是两个块级盒子（见下面 td.cp-name-cell 的说明）—— 它从来就没有把名字居中过。
+ * 这次实测把它查出来了（真机偏低 8.5px）。别名列现在也走"单元格 flex"这一套口径。
  */
 .cp-table-wrap .el-table__body td.cp-tag-cell .cell {
   display: flex;
   align-items: center;
-  /* 必须撑满行高：flex 容器若只有自身内容那么高，align-items 等于没做事，
-     而表格行往往被同一行的别名列撑得更高（那一列是块级 .cp-name）。 */
+  /* 撑满行高：flex 容器若只有自身内容那么高，align-items 就只是在那个小盒子里居中。
+     行高由同行最高的那一格决定，所以这里不能假设行高恰好等于标签高。 */
   height: 100%;
+}
+/*
+ * 「别名」列：单元格内容同样必须做成 flex 容器（cp-name-cell 由 cellClass 打上）。
+ *
+ * 【为什么原来会偏 —— 这是本次的根因】
+ * 这一格里有**两个层级不同**的孩子：拖拽抓手 `⠿`（`.cp-grip`，`display:inline-flex`，
+ * 行内级）与名字盒 `.cp-name`（`display:flex`，**块级**）。行内级盒子后面跟一个块级
+ * 盒子时，浏览器会在两者之间插入一个匿名块：它们**不可能**排在同一行。于是这一格的
+ * 内容被排成两行 ——
+ *     第 1 行：抓手（`opacity:0`，平时看不见，但**照样占一行的高度**）
+ *     第 2 行：`.cp-name`（名字真正画在这里）
+ * 真机实测（1180×740，清理过的隔离配置）：
+ *     · 整行被撑到 37.38px（CSS 里写的是 `td { height: 34px }`）；
+ *     · 名字行盒的中心比行中心低 8.5px，**墨迹**中心低 10.3~10.8px；
+ *     · 名字下面只剩 0px，上面却有 22px —— 就是使用者看到的"贴着下边框"。
+ * 同一行其它列没有第二个块级盒子，所以一直是正的（类型列 -0.5px、延迟列 -0.6px）：
+ * 这也解释了为什么"只有别名列看起来偏下"。
+ *
+ * 【改法】把这一格的 .cell 变成 flex 容器：抓手与 `.cp-name` 成为**并列的 flex 项**，
+ * 由 `align-items: center` 一起居中，那一行"抓手行"自然消失，行高回到 CSS 写的 34px。
+ *
+ * 【为什么抓手要钉住不收缩】flex 项默认可收缩：别名很长时 14px 的抓手会被压窄
+ * （实测被压到 9.8~10.5px），抓手的位置与命中区就跟着变了。钉成 `0 0 auto` 之后
+ * 它仍是 14×13、左边缘仍在单元格内容起点（实测 x 110→124，与改前一致）。
+ *
+ * 【改名文字为什么会右移 16px】抓手本来就是"常驻占位、只过渡透明度"（见 NodeCell.vue
+ * 的说明），它占的是行内 16px（宽 14px + 右外边距 2px）。改前它在自己那一行上，
+ * 这 16px 没有从名字里扣掉；现在两者真的并排了，名字就从 123px 变成 139px 起画。
+ * 这正是那段注释里"代价是别名整体右移一点点"的原意，不是本次新引入的行为。
+ */
+.cp-table-wrap .el-table__body td.cp-name-cell .cell {
+  display: flex;
+  align-items: center;
+}
+.cp-table-wrap .el-table__body td.cp-name-cell .cp-grip {
+  flex: 0 0 auto;
 }
 .cp-group-more {
   font-size: 12px;
