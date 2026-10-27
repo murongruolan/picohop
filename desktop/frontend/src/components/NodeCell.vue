@@ -152,7 +152,7 @@ async function copyPort() {
 
     【拖拽抓手为什么放在这一格里】使用者要求"抓手放在行首/「别名」单元格内，
     **不要新增一列**" —— 新增列会牵动列目录、列宽自适应、列顺序归一化与一堆契约测试。
-    抓手只在悬停这一行时出现（见样式里的 .el-table__row:hover），
+    抓手只在悬停这一行时出现（见样式里按行身份点亮的 .cp-row-hover），
     而且只在 col === 'name' 这一格里渲染：其它列不需要把手。
   -->
   <template v-else-if="col === 'name'">
@@ -391,11 +391,15 @@ async function copyPort() {
   /* 抓手本身不参与文本选择：拖的时候不该把别名选成一片蓝 */
   -webkit-user-select: none;
 }
-/* 悬停整行时出现。用行选择器而不是抓手的 :hover：使用者要的是"鼠标移到行上"，
-   而不是"精确压在 14px 的字符上"才出现。 */
-:global(.cp-table-wrap .el-table__body tr.el-table__row:hover) .cp-grip {
-  opacity: 1;
-}
+/* 悬停整行时抓手出现的规则**不在这里**：它由 .cp-row-hover 这个**行类名**驱动，
+   而"这一行亮不亮"是 NodeTable 的事（那条规则写在 NodeTable.vue 的全局样式段里，
+   与"组头悬停底色"同处一地）。留在本组件里的两条 scoped 写法都实测失败过：
+     · `:global(...) .cp-grip`   → 整条规则不带 data-v 哈希，抓手命不中；
+     · `:deep(...) .cp-grip`     → 哈希落在祖先上（`[data-v-x] .cp-table-wrap ...`），
+                                   从根就开始要求哈希，同样命不中。
+   原因是抓手是 tr 的后代，而 scoped 属性只能落在**选择器链条的某一个元素**上，
+   中间任何一段加上去都会把 `tr > td > div > span.cp-grip` 这条后代链断掉。
+   所以它必须是一条全局规则。 */
 .cp-grip:hover {
   color: var(--cp-brand);
 }

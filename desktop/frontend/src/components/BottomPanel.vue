@@ -319,15 +319,48 @@ function copyShown() {
 
 // ---- 日志区右键菜单 ----
 const logMenu = ref({ show: false, x: 0, y: 0 })
+/** 菜单自己的盒子（用来量真实尺寸 —— 别再拿 130 / 78 这类常数去估）。 */
+const logMenuEl = ref(null)
 
-function openLogMenu(e) {
-  const box = e.currentTarget.getBoundingClientRect()
+/**
+ * 菜单**排布后**相对日志内容区的落点。
+ *
+ * 【为什么不能再用常数估】这里原本是 `x ≤ width-130`、`y ≤ height-78`：
+ * 130 和 78 是"菜单大概多宽/多高"的估计值。菜单只要多一项（或字号变了一点），
+ * 贴右下角右键时它就会从日志框里伸出去 —— 和节点列表那个右键菜单是同一个坑。
+ * 现在改成量渲染后的真实尺寸，再把整个盒子夹进日志框。
+ *
+ * 【为什么不改成 position: fixed】菜单是日志内容区的子元素，而这块是 overflow:auto
+ * 的滚动容器；fixed 之后滚动日志时它会脱离内容停在原地，反而更奇怪。这里保持
+ * "跟着内容走"的语义，只把溢出这一件事修掉。
+ */
+function layoutLogMenu(px, py) {
+  const box = logMenuTarget()?.getBoundingClientRect()
+  if (!box) return
+  const menuW = logMenuEl.value?.offsetWidth || 124
+  const menuH = logMenuEl.value?.offsetHeight || 86
   logMenu.value = {
     show: true,
-    // 贴在光标处，但不超出日志框
-    x: Math.min(e.clientX - box.left, box.width - 130),
-    y: Math.min(e.clientY - box.top, Math.max(0, box.height - 78)),
+    // 先夹上界，再兜住负数 —— 反过来的话 maxX 为负时会算出负坐标（菜单跑到框外左上）
+    x: Math.max(0, Math.min(px - box.left, box.width - menuW)),
+    y: Math.max(0, Math.min(py - box.top, box.height - menuH)),
   }
+}
+
+/** 菜单绝对定位的参考框（它就是 .cp-logs-box 的 padding box）。 */
+function logMenuTarget() {
+  return (logMenuEl.value?.offsetParent) || logBox.value
+}
+
+function openLogMenu(e) {
+  // 先把指针位置存下来再用：事件对象不能被异步持有，而第一次量尺寸前菜单还没渲染。
+  const px = e.clientX
+  const py = e.clientY
+  // 第一遍按缺省尺寸放（此时菜单还没进 DOM），第二遍拿真实尺寸纠偏。
+  layoutLogMenu(px, py)
+  nextTick(() => {
+    if (logMenu.value.show) layoutLogMenu(px, py)
+  })
 }
 
 function closeLogMenu() {
@@ -584,9 +617,11 @@ watch(
               class="cp-logs-line"
             ><span v-if="row.ts" class="cp-log-ts">{{ row.ts + ' ' }}</span><span class="cp-log-body">{{ row.body }}</span></div>
 
-            <!-- 右键菜单：全选 / 复制所选 / 清除所有 -->
+            <!-- 右键菜单：全选 / 复制所选 / 清除所有。
+                 位置由 layoutLogMenu 按**渲染后的真实尺寸**夹进日志框（不再用 130/78 估）。 -->
             <div
               v-if="logMenu.show"
+              ref="logMenuEl"
               class="cp-logs-menu"
               :style="{ left: logMenu.x + 'px', top: logMenu.y + 'px' }"
               @click.stop

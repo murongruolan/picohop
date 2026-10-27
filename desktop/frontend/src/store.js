@@ -26,6 +26,9 @@ import { nodeGroupKey, MANUAL_GROUP_ID as GROUP_MANUAL } from './nodegroup'
 // 拖拽排序 / 拖到别的分组的判定（含"这次要不要弹提取确认"）收在 nodedrag.js 里，
 // 与 NodeTable、编辑对话框共用同一份实现（判据写在组件里就只能靠真机点出来）。
 import { confirmSubExtraction } from './nodedrag'
+// 行级视觉状态（悬停高亮 / Shift 范围选择）一律按**行身份**判定，不按下标：
+// 判据与理由收在 rowidentity.js（详见那里的说明）。
+import { shiftRangeIds } from './rowidentity'
 
 const LS_COLUMNS = 'cp.visibleColumns'
 const LS_COL_ORDER = 'cp.columnOrder'
@@ -185,7 +188,14 @@ export const useStore = defineStore('cp', {
 
     // 选择
     selectedIds: [],
-    anchorIndex: -1,
+    /**
+     * 范围选择的锚点 —— 存的是**节点 id**，不是下标。
+     *
+     * 名字沿用 anchorIndex 是为了不改动别处的引用；但取值语义已经变了：
+     * 空串 = 还没有锚点。改用下标会随分组展开/收起、筛选变化而失效，
+     * 让 Shift 选中另一个分组里的行（见 selectRow 的说明）。
+     */
+    anchorIndex: '',
 
     // 测试
     testing: false,
@@ -652,14 +662,18 @@ export const useStore = defineStore('cp', {
      * 支持 Ctrl（切换单个）与 Shift（范围选择），否则单选。
      * 之所以不用表格自带的勾选列：那样每行前面都多一个复选框，
      * 和"简洁"的目标相冲。
+     *
+     * 【锚点为什么存 id 而不是下标】原来它是 `visibleNodes` 的下标，而那个列表会
+     * 随"展开/收起分组、搜索、切状态筛选"整体平移 —— 下标一过期，Shift 选出来的
+     * 就是另一个分组里的另一行（与"悬停错行"同一类病：按下标决定行级视觉状态）。
+     * 现在存节点 id，每次现算它当前的下标，下标只在当次计算里用一下。
      */
     selectRow(node, ev) {
       const list = this.visibleNodes
       const idx = list.findIndex((n) => n.id === node.id)
-      if (ev?.shiftKey && this.anchorIndex >= 0 && idx >= 0) {
-        const [a, b] = [this.anchorIndex, idx].sort((x, y) => x - y)
-        const range = list.slice(a, b + 1).map((n) => n.id)
-        this.selectedIds = Array.from(new Set([...this.selectedIds, ...range]))
+      if (ev?.shiftKey && this.anchorIndex && idx >= 0) {
+        const range = shiftRangeIds(list, this.anchorIndex, node.id)
+        if (range.length) this.selectedIds = Array.from(new Set([...this.selectedIds, ...range]))
         return
       }
       if (ev?.ctrlKey || ev?.metaKey) {
@@ -667,11 +681,11 @@ export const useStore = defineStore('cp', {
         if (set.has(node.id)) set.delete(node.id)
         else set.add(node.id)
         this.selectedIds = [...set]
-        this.anchorIndex = idx
+        this.anchorIndex = node.id
         return
       }
       this.selectedIds = [node.id]
-      this.anchorIndex = idx
+      this.anchorIndex = node.id
     },
 
     selectAllVisible() {

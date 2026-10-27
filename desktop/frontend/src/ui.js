@@ -63,7 +63,12 @@ export const useUi = defineStore('cp-ui', {
      * User-Agent、更新间隔），还要先预览一次"会导入什么"。
      */
     subDialog: false,
-    /** 右键菜单：node 与 group 二选一（节点菜单 / 订阅组头菜单）。 */
+    /**
+     * 右键菜单：node 与 group 二选一（节点菜单 / 订阅组头菜单）。
+     *
+     * x/y 是**指针的 clientX/clientY**，不是最终落点：菜单要渲染出来才知道自己多高，
+     * 落点由 ContextMenu.vue 量完真实尺寸再算（见 menuplace.js）。
+     */
     contextMenu: { open: false, x: 0, y: 0, node: null, group: null },
     /** 正在进行的耗时操作（用于按钮 loading） */
     busy: '',
@@ -98,6 +103,7 @@ export const useUi = defineStore('cp-ui', {
       this.shareDialog.open = false
     },
 
+    /** 打开节点菜单。x/y 传指针坐标即可，落点由 ContextMenu 量真实尺寸后夹取。 */
     openContextMenu(x, y, node) {
       this.contextMenu = { open: true, x, y, node, group: null }
     },
@@ -106,6 +112,10 @@ export const useUi = defineStore('cp-ui', {
      *
      * 与节点菜单共用一份坐标与开关状态：同时只可能有一个菜单开着，
      * 分成两个状态反而会出现"两个菜单叠在一起"。
+     *
+     * 【为什么也走同一套落点计算】组头菜单同样是"项数不定的手写菜单"
+     * （是否手动组、有没有 webPageUrl、有没有 missing 都在增减项），
+     * 单独给它一套坐标逻辑迟早会分叉成第二个"估高"。
      */
     openGroupContextMenu(x, y, group) {
       this.contextMenu = { open: true, x, y, node: null, group }

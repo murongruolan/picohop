@@ -87,7 +87,10 @@ test('NodeTable.vue：组头单元格走统一居中口径（flex + 撑满行高
   assert.ok(cell, '找不到"只对组头行的 .cell 撑满行高"那条规则')
   assert.match(cell[0], /height:\s*100%/, '.cell 不撑满，行高比内容高时文字就贴下边框')
 
-  const tpl = vue.match(/<div v-if="row\.__group" class="([^"]+)"/)
+  // 【正则为什么允许跨行】组头那一段现在多了一个 data-row-key（悬停高亮按行身份
+  // 判定用，见 rowidentity.js），属性会换行排；只认"同一行里 class 紧跟 v-if"
+  // 会在无关的属性重排上误红。
+  const tpl = vue.match(/<div\s+v-if="row\.__group"[\s\S]{0,240}?class="([^"]+)"/)
   assert.ok(tpl, '找不到组头单元格的模板')
   assert.ok(tpl[1].split(/\s+/).includes('cp-group-cell'),
     '组头单元格必须带上 cp-group-cell，否则上面那条居中规则不会生效')

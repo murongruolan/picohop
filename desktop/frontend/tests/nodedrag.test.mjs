@@ -764,8 +764,28 @@ test('NodeCell.vue：抓手只在「别名」列渲染，且不给它新增列',
     1,
     '抓手只能出现一次（在别名列里），别的列不许有',
   )
-  // 样式里必须有悬停才出现的规则（hover 才显示，不是常驻）
-  assert.match(cell, /tr\.el-table__row:hover\)\s*\.cp-grip/, '缺"悬停整行才出现"的规则')
+  // 样式里必须有"悬停才出现"的规则 —— 而且必须是**按行身份点亮**的那条类名，
+  // 不许退回 `tr:hover`：伪类的命中测试缓存会在表体每秒重建之后错行，
+  // 表现就是"鼠标在这行、另一行也亮了"（本次修的缺陷，详见 src/rowidentity.js）。
+  // 规则本体在 NodeTable.vue 的全局样式段（下面单独断言），这里只钉"没有退回伪类"。
+  assert.doesNotMatch(
+    cell,
+    /tr\.el-table__row:hover/,
+    '抓手不许再用 tr:hover 判定（伪类会错行，见 rowidentity.js）',
+  )
+  // 【作用域哈希落不到斜杠上】抓手是 `tr > td > div.cell > span.cp-grip` 这条后代链
+  // 末端的元素，而 scoped 的 data-v 只能加在链条中某一个元素上、加在中间就把链断掉。
+  // 实测两种写法都不行：`:global(...) .cp-grip` 生成的规则完全没有 data-v；
+  // `:deep(...) .cp-grip` 生成 `[data-v-x] .cp-table-wrap ...`，哈希落到祖先上。
+  // 所以这条规则必须写在 NodeTable.vue 的**全局**样式段里，这里钉住这一点。
+  const table = src('../src/components/NodeTable.vue')
+  assert.match(
+    table,
+    /\.cp-table-wrap \.el-table__body tr\.el-table__row\.cp-row-hover \.cp-grip\s*\{[^}]*opacity:\s*1/,
+    '抓手显隐必须由 NodeTable 的全局规则按行身份驱动（scoped 写法命不中，见注释）',
+  )
+  assert.doesNotMatch(cell, /:deep\([^)]*cp-row-hover/, 'NodeCell 里不许再用 :deep 写这条（哈希会落到祖先上）')
+  assert.doesNotMatch(cell, /:global\([^)]*cp-row-hover/, 'NodeCell 里不许再用 :global 写这条（规则拿不到 data-v）')
   assert.match(cell, /cursor:\s*grab/, '抓手的光标必须是 grab（与列拖拽同一套）')
   assert.match(cell, /@pointerdown\.prevent\.stop/, '抓手必须拦住 pointerdown（否则会开始选文字/原生拖放）')
   // 【不许新增列】列目录里不能多出"抓手"这一列
@@ -816,6 +836,55 @@ test('NodeTable.vue：拖完吞 click、按住抓手起步、排序生效时禁�
   // 11) 不长期持有 DOM 引用：按 id 现查
   assert.match(vue, /function rowTrOf\(id\)/)
   assert.match(vue, /rowOf\(tr\)\?\.id === id/, '按 id 现查行，不长期持有 DOM 引用')
+})
+
+test('NodeTable.vue：悬停高亮按**行身份**决定，且不许再依赖 :hover', () => {
+  const vue = src('../src/components/NodeTable.vue')
+  // 1) 行类名接口：身份判定走纯函数（可单测，见 tests/rowidentity.test.mjs）
+  assert.match(vue, /rowIsHighlighted\(row, hoverKey\.value\)/, '行是否点亮必须问纯函数')
+  assert.match(vue, /cp-row-hover/, '缺按身份点亮的行类名')
+  // 组行同样按身份（否则组头的悬停底色又回到伪类手里）
+  const rowClass = vue.match(/function rowClass\(\{ row \}\)\s*\{([\s\S]*?)\n\}/)
+  assert.ok(rowClass, '找不到 rowClass')
+  assert.match(rowClass[1], /rowIsHighlighted/, '组行也要按身份点亮')
+  // 2) 身份字符串由**渲染这一行时**写进 DOM，事件那边只读回同一个字符串
+  assert.match(vue, /:data-row-key="rowIdentity\(row\)"/, '缺行身份（data-row-key）')
+  assert.match(vue, /hoverKeyFromEventTarget\(ev\.target\)/, '事件里必须按身份取，不许取位置')
+  // 不许出现任何"第几行"的写法
+  assert.doesNotMatch(vue, /rowIndex|rows\[\$?index\]/, '行级视觉不许用下标')
+  // 3) 唯一写入点 + 指针不动时的兜底重判（元素命中测试按当前布局现算）
+  assert.match(vue, /nextHighlightKey\(/, '状态写入必须过纯函数（只有一个字符串）')
+  assert.match(vue, /addEventListener\('pointerover', onTablePointerOver\)/)
+  assert.match(vue, /removeEventListener\('pointerover', onTablePointerOver\)/, '必须收掉监听')
+  assert.match(vue, /document\.elementFromPoint\(/, '兜底重判要按当前布局现算指针下是谁')
+  // 4) 样式层：把 Element Plus 那条 :hover 底色显式压掉，否则它还会自己亮一行
+  assert.match(
+    vue,
+    /tr:hover\s*>\s*td\.el-table__cell\s*\{\s*background-color:\s*transparent\s*!important/,
+    '必须压掉 EP 的 :hover 行底色（否则等于双保险失效）',
+  )
+  assert.match(
+    vue,
+    /tr\.cp-row-hover\s*>\s*td\.el-table__cell\s*\{[^}]*background-color:\s*var\(--cp-brand-soft\)/,
+    '按身份点亮的那一行要有底色',
+  )
+  assert.match(
+    vue,
+    /tr\.cp-group-row\.cp-row-hover\s*>\s*td\.el-table__cell\s*\{[^}]*var\(--cp-group-bg-hover\)/,
+    '组头的悬停底色也要按身份给',
+  )
+  // 组头那条旧的 :hover 规则必须消失（留着就等于两套判定并存）
+  assert.doesNotMatch(vue, /tr\.cp-group-row:hover\s*>/, '组头不许再留 :hover 判定')
+})
+
+test('store.js：Shift 范围选择的锚点存的是节点 id，不是下标', () => {
+  const store = src('../src/store.js')
+  const select = store.match(/selectRow\(node, ev\)\s*\{([\s\S]*?)\n {4}\},/)
+  assert.ok(select, '找不到 selectRow')
+  assert.match(select[1], /shiftRangeIds\(/, '范围选择必须走纯函数（锚点按 id）')
+  assert.match(select[1], /this\.anchorIndex = node\.id/, '锚点必须记节点 id')
+  assert.doesNotMatch(select[1], /this\.anchorIndex = idx/, '锚点不许再记下标')
+  assert.doesNotMatch(select[1], /\.sort\(\(x, y\) => x - y\)/, '不许再对下标排序求范围')
 })
 
 test('nodesort 与 nodedrag 的分工：表头排序仍是纯视图、不落盘', () => {

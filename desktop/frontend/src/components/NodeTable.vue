@@ -47,6 +47,12 @@ import {
 } from '../nodedrag'
 import { nodeGroupKey } from '../nodegroup'
 import { groupSpan } from '../groupspan'
+import {
+  hoverKeyFromEventTarget,
+  nextHighlightKey,
+  rowIdentity,
+  rowIsHighlighted,
+} from '../rowidentity'
 import { notify } from '../api'
 import { Refresh, Top } from '@element-plus/icons-vue'
 import NodeCell from './NodeCell.vue'
@@ -74,6 +80,50 @@ const cols = computed(() =>
     .map((key) => columnByKey(key))
     .filter(Boolean),
 )
+
+// ------------------------------------------------------------------
+// 列名点击排序（别名 / 本地端口 / 延迟 / 速度）
+// ------------------------------------------------------------------
+/**
+ * 【这一节为什么声明在"自适应列宽"之前，而不是按阅读顺序放后面】
+ * 下面的 applyFit 有一条 `immediate: true` 的 watch，它的依赖里有
+ * `active.value?.key`。实测：那条 watch 的**依赖求值会在 setup 期间就跑**，
+ * 读到尚未声明的 `active` 会抛
+ * `ReferenceError: Cannot access '…' before initialization`
+ * （真机控制台实测，基线版本同样有）。把 sortState / active 提到 watch 之前，
+ * 声明顺序与"谁依赖谁"一致，这个错就消失了（改后真机控制台核对过：0 条）。
+ * 三者的语义与其后的用法一个字节都没改，只是位置前移。
+ */
+
+/**
+ * 【为什么排序状态只放这里，不进 store】
+ *   store.nodes 的顺序是"数据"，而"按哪列排、往哪边排"是"这次看到哪儿了"。
+ *   混在一起的话，第三次点击要"还原"就得再存一份原始顺序，而那份备份会在
+ *   刷新、导入、订阅更新之后立刻过期 —— 还原出来的就成了另一份东西。
+ *   只放一个 ref：关掉排序时行直接从 store 拿原样的那份，还原是无条件的。
+ */
+const sortState = ref({ key: '', order: null })
+
+/**
+ * 真正生效的排序。
+ *
+ * 点过排序的那一列可能被用户隐藏了（列显示是多选），那时必须当作没排序：
+ * 箭头跟着列一起消失，行交回原样。
+ */
+const active = computed(() => activeSort(sortState.value, store.visibleColumns))
+
+/**
+ * 表头排序生效时**一律不许拖**（使用者的第 4 条）。
+ *
+ * 【为什么】表头排序是纯视图（nodesort.js 每次从基准顺序重排、不落盘），
+ * 而拖拽改的是基准顺序。两者同时生效时，用户看着一份排过序的列表去拖，
+ * 改的却是另一份顺序 —— "我明明把它放在第一个，怎么还在第八个"。
+ * 所以排序生效时抓手根本不渲染（连"拖了没反应"都不会发生）。
+ *
+ * 【它为什么也必须在这里】它读 `active`，声明顺序必须在 `active` 之后
+ * （同一个 TDZ 理由）。它只被 startNodeDrag 与模板读，放在这一节没有副作用。
+ */
+const canDrag = computed(() => canDragRows(active.value))
 
 /**
  * 自适应列宽：**只在"用户没自定义过列宽"时**生效。
@@ -592,14 +642,9 @@ const dragState = {
 const nodeDrag = ref({ id: '' })
 
 /**
- * 表头排序生效时**一律不许拖**（使用者的第 4 条）。
- *
- * 【为什么】表头排序是纯视图（nodesort.js 每次从基准顺序重排、不落盘），
- * 而拖拽改的是基准顺序。两者同时生效时，用户看着一份排过序的列表去拖，
- * 改的却是另一份顺序 —— "我明明把它放在第一个，怎么还在第八个"。
- * 所以排序生效时抓手根本不渲染（连"拖了没反应"都不会发生）。
+ * 表头排序生效时**一律不许拖** —— 这条规则与它的 computed（canDrag）在一起，
+ * 见上面「列名点击排序」那一节（它必须声明在 active 之后，原因写在那里）。
  */
-const canDrag = computed(() => canDragRows(active.value))
 
 /** 某一行的节点对象（从**完整**节点表取，不是只有当前可见的那几行）。 */
 const nodeById = computed(() => {
@@ -951,24 +996,82 @@ function onTableAnyPointerDown() {
 }
 
 // ------------------------------------------------------------------
-// 列名点击排序（别名 / 本地端口 / 延迟 / 速度）
+// 悬停高亮：**按行身份**点亮，恰好一行
 // ------------------------------------------------------------------
 /**
- * 【为什么排序状态只放这里，不进 store】
- *   store.nodes 的顺序是"数据"，而"按哪列排、往哪边排"是"这次看到哪儿了"。
- *   混在一起的话，第三次点击要"还原"就得再存一份原始顺序，而那份备份会在
- *   刷新、导入、订阅更新之后立刻过期 —— 还原出来的就成了另一份东西。
- *   只放一个 ref：关掉排序时行直接从 store 拿原样的那份，还原是无条件的。
+ * 【这是本次修的那个"鼠标在 A 行、B 行也变色"的根因所在，务必读完再改】
+ *
+ * 症状：鼠标压在「手动节点」某一行上，隔着分组头的「kc 分组第一个节点」也自己变色；
+ * 偶发，不是每次都能看到。
+ *
+ * 取证（原文见报告与 .cache/hoverprobe/）：
+ *   · 出问题那一行的 classList 是 `el-table__row--level-1 el-table__row` ——
+ *     **没有** `hover-row`、**没有** `current-row`、**没有**任何我们加的类；
+ *   · 但它的 td 计算底色是 `rgba(79, 124, 255, 0.1)`，正来自 Element Plus 的
+ *     `:hover` 伪类规则
+ *     （`.el-table--enable-row-hover .el-table__body tr:hover > td.el-table__cell`，
+ *      配 `--el-table-row-hover-bg-color: var(--cp-brand-soft)`）。
+ *   · 实测本表里 `hover-row` **从不出现**：Element Plus 的"按下标加类"那条路
+ *     （table-body/index.mjs 第 22-56 行的 `rows[newVal]`）只在 isComplex
+ *     （有固定列）时跑，而我们没有任何 fixed 列。
+ *
+ * 所以这是 **CSS 伪类**问题（浏览器的命中测试缓存），不是"JS 按下标加类"。
+ * 伪类的判定权在浏览器手里，而这张表每秒都被 stats 重建一次；缓存与真实布局
+ * 一旦错开，同一个指针位置就会同时命中两个元素 —— 两行同时亮。
+ *
+ * 【怎么修】不再让伪类决定"哪一行亮"：`:hover` 只负责产生事件，
+ * 亮哪一行由这里的**单个身份字符串**决定（纯函数在 src/rowidentity.js）：
+ *   · 状态只有一个字符串 → 结构上不可能同时表达两行；
+ *   · 比较的是行身份（节点 id / 组 id）而不是下标 → 分组头夹在中间也不会串行；
+ *   · 样式表里把 EP 那条 `:hover` 底色显式压掉（见本文件底部与 styles.css），
+ *     否则它还会自己亮一行，等于双保险失效。
+ *
+ * 【为什么还要那条"指针没动也要重新判定"的定时器】重建/重排之后 DOM 可能在指针
+ * 底下换了行。`mouseover` 系事件只在指针**移动**时来，所以补一个低频兜底：
+ * 用 elementFromPoint 现算"指针下是哪一行"，仍然只写这一个字符串。
+ * 频率取 120ms：肉眼看不到延迟，而它只做一次 elementFromPoint + 最多一次赋值。
  */
-const sortState = ref({ key: '', order: null })
+const hoverKey = ref('')
+let hoverTimer = 0
+/** 指针最后一次的视口坐标（页面级，用于 elementFromPoint）。 */
+const hoverPoint = { x: -1, y: -1 }
+
+/** 指针事件：把"这一行是谁"翻译成身份，交给纯函数决定要不要改。 */
+function onTablePointerOver(ev) {
+  if (ev.pointerType && ev.pointerType !== 'mouse') return
+  hoverPoint.x = ev.clientX
+  hoverPoint.y = ev.clientY
+  hoverKey.value = nextHighlightKey(hoverKey.value, hoverKeyFromEventTarget(ev.target))
+}
+
+/** 指针离开表格容器：一律熄灭（没有任何行可以被算作悬停）。 */
+function onTablePointerLeave() {
+  hoverPoint.x = -1
+  hoverPoint.y = -1
+  hoverKey.value = ''
+}
 
 /**
- * 真正生效的排序。
+ * 兜底：指针没动、但行在它下面换了位置时重新判定。
  *
- * 点过排序的那一列可能被用户隐藏了（列显示是多选），那时必须当作没排序：
- * 箭头跟着列一起消失，行交回原样。
+ * 【为什么不用 :hover 现查】那正是要摆脱的东西。"指针下是谁"只能由布局回答，
+ * 所以这里问 elementFromPoint —— 它与真实布局同步，与浏览器的
+ * `:hover` 缓存**不是**同一份数据（这次量到过两者不一致的情形：命中测试缓存
+ * 还停在上一次布局上）。
  */
-const active = computed(() => activeSort(sortState.value, store.visibleColumns))
+function resampleHover() {
+  if (hoverPoint.y < 0) return
+  const el = document.elementFromPoint(hoverPoint.x, hoverPoint.y)
+  const key = hoverKeyFromEventTarget(el)
+  hoverKey.value = nextHighlightKey(hoverKey.value, key)
+}
+
+// ------------------------------------------------------------------
+// 列表行（内部排序 / 截断口径见上面的"列名点击排序"一节）
+// ------------------------------------------------------------------
+
+/**
+ * 列头点击后由 Element Plus 告知"排哪列、往哪边"。
 
 /**
  * 列头箭头的状态。
@@ -1030,13 +1133,18 @@ function handleSortChange({ prop, order }) {
 }
 
 function rowClass({ row }) {
-  if (row.__group) return 'cp-group-row'
+  // 【组行也要按身份点亮】组头的悬停底色同样不该交给 :hover（同一个理由）。
+  // 身份是 'g:<组 id>'，与下面 hoverKey 的来源（data-row-key，取自 rowIdentity）
+  // 是同一个字符串，所以这里直接用同一个判据。
+  const hover = rowIsHighlighted(row, hoverKey.value) ? ' cp-row-hover' : ''
+  if (row.__group) return 'cp-group-row' + hover
   const cls = []
   if (store.selectedIds.includes(row.id)) cls.push('cp-row-selected')
   // 正在被拖动的那一行：给个明确的视觉态（背景 + 左侧描边，不做花哨效果）。
   // 【为什么要用**行类名**而不是直接改 DOM】表体每秒都会被 stats 事件重建，
   // 直接改 DOM 的话下一秒就没了；行类名跟着渲染走，重建之后照样在。
   if (nodeDrag.value.id === row.id) cls.push('cp-row-dragging')
+  if (hover) cls.push('cp-row-hover')
   return cls.join(' ')
 }
 
@@ -1102,18 +1210,17 @@ function onRowContextMenu(row, column, ev) {
     return
   }
   store.selectForContext(row)
-  // 菜单贴着鼠标位置，但要防止贴边溢出。
+  // 【这里只负责"菜单弹在指针处"，不负责"别超出窗口"】
   //
-  // 【这两个常数是"估高"而不是实测】菜单高度随内容变化（单/多选、测试中、
-  // 全局节点、现在的「移到分组」各会多出或少掉几项）。刻意**往大了估**：
-  // 估小了会让贴底的菜单伸到窗口外面、最后几项点不到；估大了只是鼠标在低处
-  // 右键时菜单被抬得比必要的高一点，代价小得多。菜单项高 30px、分隔线 11px，
-  // 全展开约 15 项 —— 440 是给它留了余量。
-  const menuW = 216
-  const menuH = 440
-  const x = Math.min(ev.clientX, window.innerWidth - menuW - 8)
-  const y = Math.min(ev.clientY, window.innerHeight - menuH - 8)
-  ui.openContextMenu(Math.max(8, x), Math.max(8, y), row)
+  // 原先这里有一套估高：常数 menuH = 440（早先 396，菜单变长后被人工调过一次），
+  // 用它和鼠标位置比出 top。常数必然会过期 —— 实测真实菜单 543px，贴底右键时
+  // 按 440 算出来的 top 让菜单多伸出 89px，最后三项（分享 / 清零今日统计 /
+  // 移除测试无效项）被窗口下边缘切掉。
+  //
+  // 现在位置一律由 ContextMenu.vue 在**菜单渲染出来之后**用 getBoundingClientRect
+  // 量真实尺寸、再夹进视口（纯函数见 menuplace.js，单测见 tests/menuplace.test.mjs）。
+  // 所以这里只把指针坐标原样传过去，不再有任何高度常数 —— 菜单再加几项也不会复发。
+  ui.openContextMenu(ev.clientX, ev.clientY, row)
 }
 
 function onRowDblClick(row) {
@@ -1185,6 +1292,9 @@ function onScroll() {
     if (colDrag.active) placeDropLine(colDrag.x)
     // 节点行拖动同理：插入横线/组头高亮都是按视口坐标画的
     if (dragState.active) updateDropMarker()
+    // 滚动会让行从指针下面滑过去：悬停高亮跟着重新判定一次，
+    // 否则要等那条 120ms 的兜底才跟上（看起来就是"滚完还亮着上一行"）。
+    resampleHover()
   })
 }
 
@@ -1236,6 +1346,13 @@ onMounted(async () => {
   // **不能带任何条件**，塞进别的分支里迟早会漏清（表现是"拖完一次之后点哪儿都没反应"）。
   wrapRef.value?.addEventListener('pointerdown', onTableAnyPointerDown)
 
+  // 悬停高亮：事件委托在容器上（行是 Element Plus 渲染的、而且每秒会重建，
+  // 逐个 tr 绑监听一定会跟着失效）。见上面"悬停高亮"那段说明。
+  wrapRef.value?.addEventListener('pointerover', onTablePointerOver)
+  wrapRef.value?.addEventListener('pointerleave', onTablePointerLeave)
+  // 兜底重判：与鼠标事件互补 —— 指针不动时事件不会来，但行可能在它下面换了位置。
+  hoverTimer = setInterval(resampleHover, 120)
+
   // 量表格容器：首帧的宽度决定了"首次打开"的列宽（见 applyFit）。
   // 一挂上就先量一次 —— 只在 observer 回调里赋值的话，挂载与第一次回调之间
   // 会隔一帧，那一帧里表格还是按目录里的默认宽度画的，会闪一下。
@@ -1274,6 +1391,10 @@ onBeforeUnmount(() => {
   wrapRef.value?.removeEventListener('pointerdown', onHeaderPress)
   wrapRef.value?.removeEventListener('pointerdown', onHeaderPointerDown)
   wrapRef.value?.removeEventListener('pointerdown', onTableAnyPointerDown)
+  wrapRef.value?.removeEventListener('pointerover', onTablePointerOver)
+  wrapRef.value?.removeEventListener('pointerleave', onTablePointerLeave)
+  if (hoverTimer) clearInterval(hoverTimer)
+  hoverTimer = 0
   resizeObserver?.disconnect()
   resizeObserver = null
   if (layoutRAF) cancelAnimationFrame(layoutRAF)
@@ -1326,7 +1447,12 @@ onBeforeUnmount(() => {
       >
         <template #default="{ row }">
           <!-- 组行：整行横跨，画成组头 -->
-          <div v-if="row.__group" class="cp-group cp-group-cell" @click.stop="store.toggleGroup(row.group.id)">
+          <div
+            v-if="row.__group"
+            class="cp-group cp-group-cell"
+            :data-row-key="rowIdentity(row)"
+            @click.stop="store.toggleGroup(row.group.id)"
+          >
             <!--
               方向标 + 分组名放在固定宽度的 lead 里：名字短的时候也把后面撑到同一条竖线上，
               于是所有分组的「N 个节点 / 流量 / 到期」都从同一个 x 开始，扫一眼就能竖着比。
@@ -1393,6 +1519,7 @@ onBeforeUnmount(() => {
             v-else
             :row="row"
             :col="c.key"
+            :data-row-key="rowIdentity(row)"
             :can-drag="c.key === 'name' && canDrag"
             :dragging="nodeDrag.id === row.id"
             @drag-start="(p) => startNodeDrag(p.id, p.event)"
@@ -1505,8 +1632,65 @@ onBeforeUnmount(() => {
 
 /* 选中行：用品牌色浅底，比 Element 自带的 current-row 更柔和 */
 .cp-table-wrap .el-table__body tr.cp-row-selected > td.el-table__cell,
-.cp-table-wrap .el-table__body tr.cp-row-selected:hover > td.el-table__cell {
+.cp-table-wrap .el-table__body tr.cp-row-selected.cp-row-hover > td.el-table__cell {
   background: var(--cp-brand-soft) !important;
+}
+
+/* ------------------------------------------------------------------
+   悬停高亮：**由行身份驱动**，不交给浏览器的 :hover
+
+   【为什么必须把 Element Plus 那条 :hover 底色压掉】
+   它自己的规则是
+     `.el-table--enable-row-hover .el-table__body tr:hover > td.el-table__cell
+        { background-color: var(--el-table-row-hover-bg-color) }`
+   而 `--el-table-row-hover-bg-color` 在 styles.css 里被我们设成了
+   `var(--cp-brand-soft)` —— 于是"哪一行亮"完全由浏览器的 :hover 命中缓存决定。
+   就是这条规则造成了本次要修的病：鼠标压在「手动节点」上时，隔着分组头的
+   「kc 分组第一个节点」也被算作 :hover，两行同时变成淡蓝底（取证里那一行的
+   classList 干净、没有 hover-row，但 td 计算底色正是 rgba(79,124,255,.1)）。
+
+   【压掉之后靠什么亮】靠上面的 rowClass 按**行身份**加上的 .cp-row-hover
+   （纯函数见 src/rowidentity.js）。状态只有一个字符串，所以"同时亮两行"
+   在结构上不可能发生；比较的又只是身份，分组头夹在中间也不会串行。
+
+   只关掉"行的悬停底色"这一条：行上的其它悬停交互（组头的 .cp-group-row:hover、
+   组头更新按钮、日志区等）各自有自己的规则，一个都不动。
+   ------------------------------------------------------------------ */
+.cp-table-wrap .el-table__body tr:hover > td.el-table__cell {
+  background-color: transparent !important;
+}
+/* 我们按身份点亮的那一行 = Element Plus 原来那条悬停底色 */
+.cp-table-wrap .el-table__body tr.cp-row-hover > td.el-table__cell {
+  background-color: var(--cp-brand-soft) !important;
+}
+
+/* ------------------------------------------------------------------
+   把表体单元格的**背景过渡**关掉 —— 没有这一条，"同时只有一行亮"就守不住
+
+   【为什么】Element Plus 给表体每个单元格挂了
+     `.el-table--enable-row-transition .el-table__body td.el-table__cell
+        { transition: background-color .25s 1ms }`
+   （来自 theme-chalk，真机 `CSS.getMatchedStylesForNode` 取到过原文；
+    computed 上是 `transition=background-color 0.25s 0.001s`，每一格都有）。
+
+   于是**指针从 A 行移到 B 行的头 250ms 里，A 行还在淡出、B 行同时在淡入 ——
+   两行同时有色**。真机逐 20~30ms 读数（在真实 WebView2 页面里合成指针）实测：
+     手动节点 7 → 手动节点 1：t+33ms〔7:a=0.094｜1:a=0.008〕→ t+94ms〔0.04｜0.063〕
+                              → t+186ms〔0.004｜0.098〕→ t+218ms 单行
+     两个 alpha 之和恒 ≈ 0.1，就是交叉淡入淡出的签名；14 次读数里 6 次 ≥2 行。
+   这正是使用者报的"鼠标在手动节点上、另一个节点（他刚离开的那一行）也变色"，
+   也解释了"偶发"——只在 250ms 窗口内看得见，而且**那一行的类名是干净的**
+   （类早就摘掉了，剩下的是过渡的中间态）。
+
+   【为什么必须整个关掉，而不是缩短】任何"淡出"都意味着上一行在过渡期间仍然有色。
+   要满足"任意时刻恰好一行有色"，切换就必须是**一帧完成**。这不是动效取舍，
+   而是那条不变式的前提。
+
+   【为什么限定在 .cp-table-wrap 里】只影响这张表；别的表格/控件该有的过渡不动。
+   特异性 (0,4,1) 高于 EP 那条 (0,3,1)，不需要 !important。
+   ------------------------------------------------------------------ */
+.cp-table-wrap .el-table--enable-row-transition .el-table__body td.el-table__cell {
+  transition: none;
 }
 .cp-empty-title {
   font-size: 14px;
@@ -1523,8 +1707,27 @@ onBeforeUnmount(() => {
   padding-top: 6px;
   padding-bottom: 6px;
 }
-.cp-table-wrap .el-table__body tr.cp-group-row:hover > td.el-table__cell {
-  background: var(--cp-group-bg-hover);
+/* 组头的悬停态同样按行身份点亮（.cp-row-hover 由 rowClass 加，见上面"悬停高亮"）。
+   【为什么这里不再写 :hover 那一条】"哪一行亮"由身份决定；留着伪类那条等于让
+   浏览器也能自己点亮一行 —— 正是这次要摆脱的东西。 */
+.cp-table-wrap .el-table__body tr.cp-group-row.cp-row-hover > td.el-table__cell {
+  background: var(--cp-group-bg-hover) !important;
+}
+/* ------------------------------------------------------------------
+   悬停整行时出现拖拽抓手（⠿，见 NodeCell.vue）
+
+   【为什么不写在 NodeCell.vue 里】它是 scoped 组件，而抓手是
+   `tr > td > div.cell > span.cp-grip` 这条后代链**末端**的元素：scoped 的
+   data-v 属性只能加在链条里的某一个元素上，加在中间就把整条链断掉 ——
+   实测两种写法都命不中（`:global(...) .cp-grip` 生成
+   `...cp-row-hover .cp-grip{opacity:1}` 完全没有 data-v；
+   `:deep(...) .cp-grip` 生成 `[data-v-x] .cp-table-wrap ... .cp-grip`，
+   哈希落在祖先上、要求根元素就带 data-v-x，一样不匹配）。
+   所以它必须是一条**全局**规则；放在这里与"组头悬停底色"同处一地，
+   因为两者都由 .cp-row-hover 这个行类名驱动。
+   ------------------------------------------------------------------ */
+.cp-table-wrap .el-table__body tr.el-table__row.cp-row-hover .cp-grip {
+  opacity: 1;
 }
 /* ------------------------------------------------------------------
    组头文字的垂直居中：与节点行**同一套口径**（单元格内容做成 flex 容器）。

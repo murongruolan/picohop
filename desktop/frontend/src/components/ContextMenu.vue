@@ -7,8 +7,14 @@
  *
  * 两种菜单共用同一份坐标与开关状态（ui.contextMenu）：
  * 节点菜单（node）与订阅组头菜单（group）—— 同时只可能有一个开着。
+ *
+ * 【位置在这里算，不在右键处算】右键处理器只知道"指针在哪"，不知道菜单会渲染多高
+ * （随单/多选、测试中、全局节点、组头菜单变化）。原先是在那边拿一个估高常数算 top，
+ * 菜单一长就被窗口下边缘切掉（实测 543px 的菜单按 440 估，溢出 89px）。
+ * 现在改成：先渲染、再 getBoundingClientRect 量真实尺寸、最后夹进视口
+ * （判定本身是纯函数，见 ../menuplace.js 与 tests/menuplace.test.mjs）。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch, watchEffect } from 'vue'
 import {
   Aim,
   Bottom,
@@ -33,6 +39,7 @@ import { useStore } from '../store'
 import { useUi } from '../ui'
 import { useActions } from '../actions'
 import api, { notify } from '../api'
+import { menuBounds, placeMenu, placeSubmenu, viewportSize } from '../menuplace'
 import { groupOptions as buildGroupOptions, groupValueToField, isSubNode } from '../nodegroup'
 
 const store = useStore()
@@ -42,6 +49,285 @@ const actions = useActions()
 const menu = computed(() => ui.contextMenu)
 const node = computed(() => menu.value.node)
 const count = computed(() => store.selectedIds.length)
+
+/**
+ * 子菜单（移到分组）是不是展开着。
+ *
+ * 【为什么声明在这个位置】下面的定位逻辑要 watch 它（它的展开会改菜单高度）。
+ * 放在后面会踩 const 的暂时性死区（watch 的求值发生在 setup 之后，实际能跑，
+ * 但"用到才声明"会让读的人以为顺序无所谓 —— 这里按依赖顺序排）。
+ */
+const moveOpen = ref(false)
+
+// ------------------------------------------------------------------
+// 定位：量真实尺寸 → 夹进视口
+// ------------------------------------------------------------------
+/** 菜单根节点的元素引用（模板末尾那个 ref="menuEl"）。 */
+const menuEl = ref(null)
+/** 量到的落点。null = 还没量到，此时菜单先不可见（避免"先闪一下错误位置"）。 */
+const box = ref(null)
+
+/**
+ * 子菜单（移到分组）的元素引用，以及它的**自然高度**（没被 max-height 压过的那份）。
+ *
+ * 【为什么高度要专门缓存，而不是现场 subEl.offsetHeight】那会形成一个反馈环：
+ * 算出的 max-height 把元素压矮 → 下一帧量到的"高度"是矮的 → 又算出另一个
+ * top/max-height → 一直抖（严重时 Vue 直接报递归更新）。所以只缓存"变了 >2px"
+ * 的那种变化，把被自己压矮的那次更新忽略掉（offsetHeight 本来就是取整的，
+ * 1px 的来回也不值得重算）。这两个 ref 必须在 onViewportResize 之前声明：
+ * 那个函数会读它们，而它是在 setup 里被注册成监听器的。
+ */
+const subEl = ref(null)
+const subNaturalH = ref(0)
+
+/** 正在右键的那条边上（下沿留白）——判定纯函数用的就是它。 */
+function applyPlacement(width, height) {
+  const vp = viewportSize(document)
+  box.value = placeMenu({
+    x: menu.value.x,
+    y: menu.value.y,
+    width,
+    height,
+    viewportWidth: vp.width,
+    viewportHeight: vp.height,
+  })
+}
+
+/**
+ * 从菜单元素上读宽度。
+ *
+ * 【为什么宽度可以直接读、高度不行】夹取只写 left/top/max-height，不写 width ——
+ * 所以 offsetWidth 任何时候都是自然宽度。高度则会被我们自己写的 max-height 压矮，
+ * 读它就会掉进"越量越矮"的环（真机实测踩过：第二遍量到 404，而真实高度是 536，
+ * 于是 maxHeight 被写成 404 却没有 overflow，菜单照样被切）。
+ */
+function measuredWidth() {
+  const el = menuEl.value
+  return el ? menuBounds(el).width : 0
+}
+
+/**
+ * 量一次并按真实尺寸重算落点。
+ *
+ * 【两遍分别管什么】
+ *   第一遍：菜单刚进 DOM，**还没被任何 max-height 压过** —— 这一刻的 offsetHeight
+ *          就是它的自然高度，这是整个定位唯一的"真值"来源，也是"不再靠估"的关键。
+ *   第二遍：max-height 已经写进去了，宽度/位置若因此变化（例如菜单自己滚起来），
+ *          用同一份自然高度再算一次落点，保证写进 style 的 maxHeight 和实际一致。
+ */
+async function measure() {
+  await nextTick()
+  if (!menu.value.open || !menuEl.value) return
+  const r = menuBounds(menuEl.value)
+  applyPlacement(r.width, r.height)
+  await nextTick()
+  if (!menu.value.open || !menuEl.value) return
+  applyPlacement(measuredWidth(), r.height)
+}
+
+/**
+ * 窗口尺寸变化时重算。
+ *
+ * 【为什么菜单开着时也要监听】窗口能拖、底部面板能拖高（拖动就改视口高度），
+ * 而这期间菜单可能正开着 —— 不重算的话它又会像修之前那样停在旧坐标上越界。
+ * 拖动底部面板会触发非常密集的 resize，所以这里同步量（无 await、无隐藏态）。
+ * 高度用 box 里已经定下来的那份自然高度（此刻元素多半正被 max-height 压着）。
+ * 这两个 ref 必须在 onViewportResize 之前声明：那个函数会读它们，
+ * 而它是在 setup 里被注册成监听器的。
+ */
+function onViewportResize() {
+  if (!menuEl.value) return
+  const el = menuBounds(menuEl.value)
+  // 高度优先用已经量到的自然高度：此刻元素多半正被我们自己写的 max-height 压着，
+  // 现场读只会越读越矮。宽度不受影响，随便读。
+  const natural = box.value?.naturalHeight || el.height
+  applyPlacement(el.width, natural)
+  // 子菜单（若正展开）也要跟着重算：它的可用高度直接由视口高度决定。
+  const s = subEl.value
+  if (s) syncSubNaturalHeight()
+}
+
+/**
+ * 把子菜单的自然高度重新同步一次。
+ *
+ * 【为什么只认变化 >2px】max-height 会把它压矮，压矮之后 offsetHeight 就是小的 ——
+ * 若不加门槛就会"压矮→再记→再算"地抖起来（offsetHeight 本来就取整，1px 不值得重算）。
+ */
+function syncSubNaturalHeight() {
+  const s = subEl.value
+  if (!s) return
+  const natural = s.offsetHeight || 0
+  if (Math.abs(natural - subNaturalH.value) > 2) subNaturalH.value = natural
+}
+
+/**
+ * 【为什么用 watchEffect(flush: post) 而不是 watch 某几个字段】
+ * 会影响菜单尺寸的东西很多而且会继续增加：单/多选（少几项）、是否全局节点、
+ * 测试中（多一项）、子菜单展开（多一组）、后来新加的任何一项。逐个列进 watch 的
+ * 依赖数组，正是"估高常数"那种会过期的写法 —— 漏一个就又是"菜单变高但位置没重算"。
+ * watchEffect 在每次组件更新后重跑，读到的都是刚渲染出来的真实尺寸；
+ * 里面同步读 menuEl / box，不需要再手动管依赖。
+ */
+watchEffect(
+  () => {
+    // 同步读一遍"现在开没开 + 元素在不在"，让 effect 在这两者变化时重跑。
+    if (!menu.value.open || !menuEl.value) return
+    measure()
+  },
+  { flush: 'post' },
+)
+
+// 菜单关掉时把量到的尺寸清掉：留着它会让下次右键先闪一下上一份菜单的落点。
+watch(
+  () => menu.value.open,
+  (open) => {
+    if (open) window.addEventListener('resize', onViewportResize)
+    else {
+      box.value = null
+      window.removeEventListener('resize', onViewportResize)
+    }
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onViewportResize)
+})
+
+/**
+ * 写进 style 的那一份。
+ *
+ * 【box 为 null 时为什么不给 left/top】给了就会先按旧坐标（或 0,0）画一帧，
+ * 用户看到的是"菜单在角落闪一下再跳到鼠标处"。所以没量到之前只给 visibility:hidden；
+ * 量到之后 visibility 恢复默认（不能留 visibility:visible 之外的残留值）。
+ *
+ * 【overflow-y 为什么要行内写】样式表里的 `.cp-menu.is-scrollable{overflow-y:auto}`
+ * 优先级低于任何行内声明；而行内 max-height 在"菜单比视口高"时必然生效。
+ * 若此时 overflow 明显是 visible，超出 max-height 的内容会**画到盒子外面**，
+ * 结果比不设 max-height 还糟（被窗口边缘切掉又滚不到）。所以两者必须成对：
+ * 要么都不设，要么都设。
+ *
+ * 【为什么还要看 scrollHeight】scrollable 是按"自然高度 > 可用高度"判的，
+ * 只要两者算法一致就不会错；但真机上滚动条一旦出现，内容宽度会少十几像素，
+ * 个别超长的菜单项可能在那一刻才换行。所以这里再按真实溢出兜一道：
+ * 只要内容真的比盒子高，就一定要能滚。
+ */
+const menuStyle = computed(() => {
+  if (!box.value) return { visibility: 'hidden' }
+  const el = menuEl.value
+  const reallyOverflows = !!el && el.scrollHeight > el.clientHeight + 1
+  const scrollable = box.value.scrollable || reallyOverflows
+  return {
+    left: `${box.value.left}px`,
+    top: `${box.value.top}px`,
+    maxHeight: `${box.value.maxHeight}px`,
+    overflowY: scrollable ? 'auto' : '',
+  }
+})
+
+/** 定位算完之前先藏起来（模板上用它加 is-measuring 类，便于自测/排障时一眼看出）。 */
+const boxed = computed(() => !!box.value)
+
+/** 菜单比视口高：此时才真的会出现滚动条（只是给模板一个可观察的钩子）。 */
+const scrollable = computed(() => !!box.value?.scrollable)
+
+/**
+ * 菜单里滚轮不该把底下的表格一起滚走（菜单盖在列表上面）。
+ * 只在菜单真的能滚时才吞掉，其它情况保持默认 —— 免得连页面滚动都被挡住。
+ */
+function onWheel(e) {
+  if (scrollable.value) e.stopPropagation()
+}
+
+// ------------------------------------------------------------------
+// 子菜单（移到分组）：只夹纵向
+//
+// 【为什么不像主菜单那样整体算坐标】子菜单相对父项绝对定位、朝左展开
+// （见 styles.css 里那段说明），横向由 CSS 保证不越界；它唯一会越界的是**纵向** ——
+// 原本写死 top:-6px + max-height:60vh，父菜单项自己贴着视口底边时，
+// 子菜单仍按 60vh 撑开，下半截伸到窗口外面（滚不到、点不到）。
+// 判定同样收在纯函数里（placeSubmenu）；元素引用与自然高度见上面声明处。
+// ------------------------------------------------------------------
+
+// 子菜单自己的高度要单独跟着量：它挂在主菜单 watchEffect 的依赖之外，
+// 展开的那一刻只有它变了高度。
+watchEffect(
+  () => {
+    const s = subEl.value
+    if (!s) {
+      subNaturalH.value = 0
+      return
+    }
+    syncSubNaturalHeight()
+  },
+  { flush: 'post' },
+)
+
+/**
+ * 【为什么用 watchEffect(flush: post) 而不是 watch 某几个字段】
+ * 会影响菜单尺寸的东西很多而且会继续增加：单/多选（少几项）、是否全局节点、
+ * 测试中（多一项）、子菜单展开（多一组）、后来新加的任何一项。逐个列进 watch 的
+ * 依赖数组，正是"估高常数"那种会过期的写法 —— 漏一个就又是"菜单变高但位置没重算"。
+ * watchEffect 在每次组件更新后重跑，读到的都是刚渲染出来的真实尺寸。
+ */
+watchEffect(
+  () => {
+    if (!menu.value.open || !menuEl.value) return
+    measure()
+  },
+  { flush: 'post' },
+)
+
+// 子菜单自己的高度要单独跟着量：它 v-if 挂在这个 effect 的依赖之外，
+// 展开的那一刻只有它变了高度。
+watchEffect(
+  () => {
+    const s = subEl.value
+    if (!s) {
+      subNaturalH.value = 0
+      return
+    }
+    const natural = s.offsetHeight || 0
+    if (Math.abs(natural - subNaturalH.value) > 2) subNaturalH.value = natural
+  },
+  { flush: 'post' },
+)
+
+/**
+ * 子菜单的 top / max-height。
+ *
+ * 用 subNaturalH（自然高度）而不是现场量：现场量会掉进"压矮→再量→再算"的反馈环。
+ */
+const subStyle = computed(() => {
+  const s = subEl.value
+  const item = s?.parentElement
+  const ir = item?.getBoundingClientRect?.()
+  if (!ir) return { top: '-6px' }
+  const vp = viewportSize(document)
+  // 【为什么用包含块（.cp-menu 的 padding box）当横向原点】
+  // 绝对定位的包含块是最近**定位祖先的 padding box**，而 .cp-menu 自己就是
+  // position:fixed —— 父项上的 position:relative 不改变这件事。所以子菜单的
+  // left 是相对 .cp-menu 左边缘算的，不是相对父项。真机上按"相对父项"传过一次，
+  // 结果该往右挪的时候没挪（子菜单左半截仍在窗口外）。
+  const cbRect = menuEl.value?.getBoundingClientRect?.()
+  const p = placeSubmenu({
+    itemTop: ir.top,
+    itemLeft: Math.round(ir.left - (cbRect?.left || 0)),
+    width: s?.offsetWidth || 0,
+    height: subNaturalH.value,
+    viewportHeight: vp.height,
+  })
+  const style = { top: `${p.top}px`, maxHeight: `${p.maxHeight}px` }
+  // left 为 null = 仍然按 CSS 朝左展开（正常情况下都走这条）。
+  // 【为什么要同时把 right 收回 auto】styles.css 给 .cp-menu.is-sub 定了
+  // right: calc(100% - 4px)；left 与 right 同时有值时布局被过度约束，浏览器会忽略
+  // right（表现为"设了 left 却没动"）。显式收回最稳。
+  if (p.left !== null) {
+    style.left = `${p.left}px`
+    style.right = 'auto'
+  }
+  return style
+})
 
 const isRunning = computed(() => node.value?.state === 'running')
 const activateLabel = computed(() => {
@@ -144,8 +430,6 @@ const movableNodes = computed(() => menuNodes.value.filter((n) => !isSubNode(n))
 const hasSubNode = computed(() => menuNodes.value.some((n) => isSubNode(n)))
 
 const moving = ref(false)
-/** 子菜单（移到分组）是不是展开着。 */
-const moveOpen = ref(false)
 
 // 菜单一关就把子菜单收掉：它是个"就地展开"的面板，留着展开态会在下次右键
 // 时先闪一下展开的样子。
@@ -362,10 +646,13 @@ const doGroupDelete = (alsoNodes) =>
 <template>
   <div
     v-if="menu.open && node"
+    ref="menuEl"
     class="cp-menu"
-    :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
+    :class="{ 'is-scrollable': scrollable, 'is-measuring': !boxed }"
+    :style="menuStyle"
     @click.stop
     @contextmenu.prevent
+    @wheel="onWheel"
   >
     <div class="cp-menu-title">
       <span class="cp-ellipsis">{{ node.name }}</span>
@@ -417,7 +704,9 @@ const doGroupDelete = (alsoNodes) =>
       <span>移到分组</span>
       <span class="cp-menu-key">›</span>
 
-      <div v-if="moveOpen" class="cp-menu is-sub" @click.stop>
+      <!-- 子菜单的 top / max-height 由 subStyle 按视口夹过（见脚本里 placeSubmenu 那段：
+           否则它会按 60vh 撑开、下半截伸到窗口外面）。 -->
+      <div v-if="moveOpen" ref="subEl" class="cp-menu is-sub" :style="subStyle" @click.stop>
         <div v-if="hasSubNode" class="cp-menu-note">订阅带进来的节点不跟着移动</div>
         <div
           v-for="o in moveTargets"
@@ -480,13 +769,16 @@ const doGroupDelete = (alsoNodes) =>
     </div>
   </div>
 
-  <!-- 组头（订阅）菜单 -->
+  <!-- 组头（订阅）菜单：与节点菜单共用同一套"量真实尺寸 → 夹进视口"的定位 -->
   <div
     v-else-if="menu.open && group"
+    ref="menuEl"
     class="cp-menu"
-    :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
+    :class="{ 'is-scrollable': scrollable, 'is-measuring': !boxed }"
+    :style="menuStyle"
     @click.stop
     @contextmenu.prevent
+    @wheel="onWheel"
   >
     <div class="cp-menu-title">
       <span class="cp-ellipsis">{{ group.name }}</span>

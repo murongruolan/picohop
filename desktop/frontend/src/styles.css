@@ -373,16 +373,33 @@ html.dark .cp-tag {
 
 /* --------------------------------------------------------------------------
  * 右键菜单
+ *
+ * 【尺寸与位置的关系】left/top/max-height 由 ContextMenu.vue 按**渲染后的真实高度**
+ * 算出来写进行内样式（见 src/menuplace.js）：夹进视口、装不下就自己滚。
+ * 这里的 max-width 是同一件事的宽度版兜底 —— 窗口被拖得很窄时，光靠左右夹取
+ * 也放不下，就由它把盒子收窄（菜单项本身是 nowrap，收窄后自动出横向滚动；
+ * 宁可窄一点能滚，也不要从窗口右边伸出去）。
  * ------------------------------------------------------------------------ */
 .cp-menu {
   position: fixed;
   z-index: 4000;
   min-width: 196px;
+  max-width: calc(100vw - 16px);
   padding: 5px;
   background: var(--cp-panel);
   border: 1px solid var(--cp-border);
   border-radius: var(--cp-radius);
   box-shadow: var(--cp-shadow);
+}
+/*
+ * 菜单比视口还高：此时行内 max-height 会真的生效，必须能滚 ——
+ * 溢出到窗口外的部分用户既滚不到也点不到，等于那几个菜单项消失。
+ * 滚动本身由行内 overflow-y 打开（见 ContextMenu 的 menuStyle），
+ * 这条留在样式表里是为了"即使行内样式写错/被改坏"也不溢出。
+ */
+.cp-menu.is-scrollable {
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .cp-menu-item {
   display: flex;
@@ -917,6 +934,12 @@ body.cp-float-window .el-overlay-dialog {
 .cp-logs-box {
   flex: 1 1 auto;
   min-height: 0;
+  /* 【position: relative 不是装饰】右键菜单是它的绝对定位子元素，而绝对定位的
+     包含块是"最近的**定位**祖先"。以前这里没定位，包含块实际落到了 body 上
+     （真机实测：.cp-logs-menu 的 offsetParent 是 body），于是"把菜单夹进日志框"
+     算出来的坐标被当成整页坐标用 —— 菜单会从日志框右下角伸出去。
+     这一行让 offsetParent / 包含块回到 .cp-logs-box，两者口径一致。 */
+  position: relative;
   overflow: auto;
   padding: 6px 8px;
   /* 【必须显式声明可选】桌面程序（以及本项目的浮动窗口标题栏）常用
