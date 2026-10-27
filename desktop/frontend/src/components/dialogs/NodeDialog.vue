@@ -773,8 +773,26 @@ const flowOptions = [
             </el-col>
           </el-row>
           <el-row :gutter="14">
-            <el-col :span="12">
-              <el-form-item label="支持 X25519MLKEM768">
+            <!-- 【这一行做成"整行 + 标签在上、开关在右"】
+                标签是"支持 X25519MLKEM768"，12.5px 下自然宽 141.05px，而表单默认
+                label-width="104px"、标签又自带 12px 右内边距 —— 能放下的只有 92px，
+                于是折成两行；第二行不受盒子约束地溢出到盒子下方 20px，
+                正好压在下一节「其它」的分隔线上（实测：第二行文字矩形 bottom=442，
+                而「其它」节的盒子从 top=440 开始；节盒子体内就是那条 ::after 分隔线）。
+
+                【为什么不是"把 label-width 单独放宽"】试过，两个宽度都量过：
+                放宽到 160px 在默认宽度(820px 窗口)下确实一行放下了，但在浮动窗口
+                的最小宽度(560px)下这一项的可用内宽只有 253px，标签 160px 之后
+                开关（宽 41px）的右边界会越过该项右边界 3px —— 换行修好了，
+                却换来"开关被裁掉一半"。**标签横着放，在窄窗口下必然二选一。**
+                标签放到上方之后这个取舍就消失了：标签宽度不再受"同一行还要放控件"
+                的挤压，窗口再窄也不会折行，控件也始终在自己的行里有完整宽度。 -->
+            <el-col :span="24">
+              <el-form-item
+                class="cp-mlkem-toggle"
+                label="支持 X25519MLKEM768"
+                label-position="top"
+              >
                 <el-tooltip
                   content="打开后握手会带上后量子密钥交换。一部分新版 Xray REALITY 服务端只有收到它才认握手，而关着的时候报的是一句「REALITY authentication failed」。默认关（与 mihomo 一致，对只认旧握手的服务端最安全）：连不上时打开它再测一次，还不行就说明问题在公钥/ShortId/SNI。"
                   placement="top"
@@ -963,4 +981,39 @@ const flowOptions = [
   </el-dialog>
 </template>
 
-
+<style scoped>
+/* ---------------------------------------------------------------------------
+ * 「支持 X25519MLKEM768」这一行：标签在上、开关在右。
+ *
+ * 【为什么必须给工具类，而不是靠 label-position="top" 一个属性】label-position
+ * 只管到"标签变成一行"，两个位置细节还会各自出错：
+ *   1. 开关紧贴左边。EP 的内容区是文档流里的块，开关落在最左端，看起来像"这一行
+ *      什么都没对齐"；用 margin-left:auto（配合 display:block，让 auto 外边距真的
+ *      生效 —— 行内元素上的 auto 外边距会被忽略）把它推到右端，才与上方那些右对齐的
+ *      输入框在同一条视觉竖线上。
+ *   2. 标签的宽度是 fit-content —— 它的上限就是所在行宽。窄窗口下假如它仍被压得
+ *      放不下，就会重新折行，于是又变成"压到下一节"。所以标签这里显式 nowrap：
+ *      放不下时宁可整串溢出，也不再折行压线 —— 「不换行、不压到下一节」是硬要求。
+ * 这两个值都是布局契约，写在组件自己的 scoped 样式里（不进全局 styles.css：
+ * 全局的 .cp-form 是所有对话框共用的，加进去会顺手改到别的对话框）。
+ *
+ * 【为什么不用 flex 居中/靠右】第一版写的是给内容区 display:flex +
+ * justify-content:flex-end。结果 flex 容器的 align-items 默认是 stretch，把标签
+ * 从 fit-content 拉伸成了整行宽（实测 170→804px），标签那一行的高度与间距跟着变。
+ * 块级 + auto 外边距没有这个副作用。
+ * --------------------------------------------------------------------------- */
+.cp-mlkem-toggle :deep(.el-form-item__content) {
+  display: block;
+}
+.cp-mlkem-toggle :deep(.el-switch) {
+  /* 块级 + margin-left:auto 才能把开关推到右端；width:fit-content 是必须的 ——
+     块级化之后 width 默认是 auto（充满整行），开关会被拉成一条横贯整行的控件，
+     既不好看也丢了它原本的 40x20 尺寸。 */
+  display: block;
+  width: fit-content;
+  margin-left: auto;
+}
+.cp-mlkem-toggle :deep(.el-form-item__label) {
+  white-space: nowrap;
+}
+</style>
