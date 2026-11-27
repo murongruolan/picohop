@@ -16,6 +16,7 @@ import api, { notify } from '../api'
 import { formatBytes } from '../columns'
 import { useLogAutoScroll, resetLogScroll } from '../logscroll'
 import { logIndentWidth, splitLogLine } from '../logfmt'
+import { placeMenu, viewportSize } from '../menuplace'
 import TrafficView from './bottom/TrafficView.vue'
 import SiteTestView from './bottom/SiteTestView.vue'
 import ConnectionsView from './bottom/ConnectionsView.vue'
@@ -330,54 +331,82 @@ function copyShown() {
 }
 
 // ---- 日志区右键菜单 ----
-const logMenu = ref({ show: false, x: 0, y: 0 })
+/**
+ * 【T2.6】菜单改成了 Teleport 到 body 的 fixed 浮层，状态里存的是**视口坐标**。
+ * show/left/top/maxHeight/scrollable 全部由 placeMenu 算出来（与节点右键菜单同一套
+ * "优先上翻 → 两侧都不够再夹 → 整屏装不下才压矮+滚"的规则）。
+ */
+const logMenu = ref({ show: false, left: 0, top: 0, maxHeight: 0, scrollable: false })
 /** 菜单自己的盒子（用来量真实尺寸 —— 别再拿 130 / 78 这类常数去估）。 */
 const logMenuEl = ref(null)
+/** 菜单的自然高度缓存：第二遍 measurement 时行内 max-height 可能已经生效，得用这个。 */
+let logMenuNaturalH = 0
+
+const logMenuStyle = computed(() => ({
+  position: 'fixed',
+  left: `${logMenu.value.left}px`,
+  top: `${logMenu.value.top}px`,
+  maxHeight: `${logMenu.value.maxHeight || 0}px`,
+  overflowY: logMenu.value.scrollable ? 'auto' : '',
+}))
 
 /**
- * 菜单**排布后**相对日志内容区的落点。
+ * 按指针的**视口坐标**放菜单（第一遍用已知尺寸，第二遍用真实尺寸纠偏）。
  *
- * 【为什么不能再用常数估】这里原本是 `x ≤ width-130`、`y ≤ height-78`：
- * 130 和 78 是"菜单大概多宽/多高"的估计值。菜单只要多一项（或字号变了一点），
- * 贴右下角右键时它就会从日志框里伸出去 —— 和节点列表那个右键菜单是同一个坑。
- * 现在改成量渲染后的真实尺寸，再把整个盒子夹进日志框。
- *
- * 【为什么不改成 position: fixed】菜单是日志内容区的子元素，而这块是 overflow:auto
- * 的滚动容器；fixed 之后滚动日志时它会脱离内容停在原地，反而更奇怪。这里保持
- * "跟着内容走"的语义，只把溢出这一件事修掉。
+ * 【为什么不再夹进日志框】日志框高度常见只有 120~200px，菜单三项就 ~100px，
+ * 在框里"夹住"的代价是贴着底边右键时整块被截掉一半（用户在矮面板下根本点不到
+ * 「清除所有」）。浮到 body 上按视口放，才有空间向上翻。
  */
-function layoutLogMenu(px, py) {
-  const box = logMenuTarget()?.getBoundingClientRect()
-  if (!box) return
-  const menuW = logMenuEl.value?.offsetWidth || 124
-  const menuH = logMenuEl.value?.offsetHeight || 86
+function layoutLogMenu(px, py, menuW, menuH) {
+  const vp = viewportSize(document)
+  const p = placeMenu({
+    x: px,
+    y: py,
+    width: menuW,
+    height: menuH,
+    viewportWidth: vp.width,
+    viewportHeight: vp.height,
+  })
   logMenu.value = {
     show: true,
-    // 先夹上界，再兜住负数 —— 反过来的话 maxX 为负时会算出负坐标（菜单跑到框外左上）
-    x: Math.max(0, Math.min(px - box.left, box.width - menuW)),
-    y: Math.max(0, Math.min(py - box.top, box.height - menuH)),
+    left: p.left,
+    top: p.top,
+    maxHeight: p.maxHeight,
+    scrollable: p.scrollable,
   }
-}
-
-/** 菜单绝对定位的参考框（它就是 .cp-logs-box 的 padding box）。 */
-function logMenuTarget() {
-  return (logMenuEl.value?.offsetParent) || logBox.value
 }
 
 function openLogMenu(e) {
   // 先把指针位置存下来再用：事件对象不能被异步持有，而第一次量尺寸前菜单还没渲染。
   const px = e.clientX
   const py = e.clientY
-  // 第一遍按缺省尺寸放（此时菜单还没进 DOM），第二遍拿真实尺寸纠偏。
-  layoutLogMenu(px, py)
+  // 第一遍按上次量到的（或退化的）尺寸放，第二遍拿真实尺寸纠偏。
+  layoutLogMenu(px, py, logMenuEl.value?.offsetWidth || 124, logMenuNaturalH || logMenuEl.value?.offsetHeight || 92)
   nextTick(() => {
-    if (logMenu.value.show) layoutLogMenu(px, py)
+    if (!logMenu.value.show) return
+    const el = logMenuEl.value
+    if (el) logMenuNaturalH = el.scrollHeight || el.offsetHeight || logMenuNaturalH
+    layoutLogMenu(px, py, el?.offsetWidth || 124, logMenuNaturalH || 92)
   })
 }
 
 function closeLogMenu() {
   logMenu.value.show = false
 }
+
+/**
+ * 【T2.6】菜单 Teleport 到 body 之后就不在 .cp-logs-box 的子树里了，
+ * 原来靠"点日志框任意处"关菜单的路径失效 —— 这里补一个全局 pointerdown：
+ * 点在菜单外面才关。菜单自己 @click.stop，所以点菜单项不会被这里抢掉。
+ */
+function onLogMenuDocDown(e) {
+  if (!logMenu.value.show) return
+  const el = logMenuEl.value
+  if (el && el.contains(e.target)) return
+  closeLogMenu()
+}
+window.addEventListener('pointerdown', onLogMenuDocDown, true)
+onBeforeUnmount(() => window.removeEventListener('pointerdown', onLogMenuDocDown, true))
 
 // 全选：把日志框的文本整体选上，用户随后 Ctrl+C 即可
 function selectAllLogs() {
@@ -634,19 +663,23 @@ watch(
             ><span v-if="row.ts" class="cp-log-ts">{{ row.ts + ' ' }}</span><span class="cp-log-body">{{ row.body }}</span></div>
 
             <!-- 右键菜单：全选 / 复制所选 / 清除所有。
-                 位置由 layoutLogMenu 按**渲染后的真实尺寸**夹进日志框（不再用 130/78 估）。 -->
-            <div
-              v-if="logMenu.show"
-              ref="logMenuEl"
-              class="cp-logs-menu"
-              :style="{ left: logMenu.x + 'px', top: logMenu.y + 'px' }"
-              @click.stop
-              @contextmenu.prevent
-            >
-              <div class="cp-logs-menu-item" @click="selectAllLogs">全选</div>
-              <div class="cp-logs-menu-item" @click="copySelected">复制所选</div>
-              <div class="cp-logs-menu-item" @click="clearAllLogs">清除所有</div>
-            </div>
+                 【T2.6】改成 Teleport 到 body + position:fixed，用 placeMenu 的
+                 视口坐标放置：日志框本身只有一百多像素高，夹在框里必然被截断
+                 （框是 overflow:auto 的滚动容器，菜单既是子元素又会被它的高度限制）。 -->
+            <Teleport to="body">
+              <div
+                v-if="logMenu.show"
+                ref="logMenuEl"
+                class="cp-logs-menu is-floating"
+                :style="logMenuStyle"
+                @click.stop
+                @contextmenu.prevent
+              >
+                <div class="cp-logs-menu-item" @click="selectAllLogs">全选</div>
+                <div class="cp-logs-menu-item" @click="copySelected">复制所选</div>
+                <div class="cp-logs-menu-item" @click="clearAllLogs">清除所有</div>
+              </div>
+            </Teleport>
           </div>
         </div>
       </div>

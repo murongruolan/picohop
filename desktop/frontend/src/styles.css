@@ -33,6 +33,9 @@
   --cp-radius-sm: 6px;
   --cp-toolbar-h: 52px;
   --cp-filter-h: 46px;
+  /* 菜单/浮层滚动条（浅色主题）：默认细条在这里几乎看不见 */
+  --cp-scroll-thumb: rgba(15, 23, 42, 0.28);
+  --cp-scroll-thumb-hover: rgba(15, 23, 42, 0.45);
 
   /* Element Plus 主色跟着走，避免出现"两套蓝" */
   --el-color-primary: var(--cp-brand);
@@ -57,6 +60,9 @@ html.dark {
   --cp-warning: #e5a53a;
   --cp-danger: #e45c78;
   --cp-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  /* 深色底上滚动条要更亮才看得见（默认细条基本与背景同色） */
+  --cp-scroll-thumb: rgba(255, 255, 255, 0.26);
+  --cp-scroll-thumb-hover: rgba(255, 255, 255, 0.42);
 }
 
 * {
@@ -474,27 +480,104 @@ html.dark .cp-tag {
 }
 
 /*
- * 「移到分组」的子菜单：贴在父项**左侧**展开（父项要 position: relative，
- * 子菜单是绝对定位的；这里的 right 是相对父项，所以它出现在父项左边）。
+ * 「移到分组」的子菜单。
  *
- * 【为什么朝左】父菜单的坐标是按"右边缘离窗口不超过 8px"钳住的
- * （见 NodeTable.onRowContextMenu），也就是它多半待在屏幕右半边 —— 子菜单朝右
- * 展开必然被窗口切掉大半。朝左则是用父菜单自己占掉的那块地方，位置一定够。
- *
- * 【为什么不用 Element Plus 的 el-sub-menu】这一份菜单本来就是手写的
- * （见 ContextMenu.vue 开头：需要"在鼠标位置弹出、贴边不溢出、点任意处即关"），
- * 混进一个组件库的子菜单会让关闭行为出现两套。
+ * 【T2.6：改成"按父项实时矩形 → 视口绝对坐标"的独立浮层】原来它贴在父项左侧、
+ * 用 right: calc(100% - 4px) 紧贴父菜单；父菜单被夹到视口左边缘时，子菜单整块
+ * 会跑到窗口外面。现在坐标由 placeSubmenu 算好写进行内 left/top（见 ContextMenu
+ * 的 subStyle），CSS 只负责尺寸与层级。
  */
 .cp-menu-item.has-sub {
   position: relative;
 }
 .cp-menu.is-sub {
-  right: calc(100% - 4px);
-  top: -6px;
+  z-index: 4010;
   min-width: 190px;
   max-width: 320px;
-  max-height: 60vh;
+  /* top/left/max-height 全部由行内样式给出（见 subStyle）；这里不再写死
+     right / top / max-height，避免行内与样式表互相打架。 */
+}
+
+/* ---- T2.6：菜单浮层外壳 + 滚动可达性 ---- */
+/*
+ * 外壳是"铺满视口的透明层"，菜单本体（wrap）才接收指针事件：
+ * 这样点空白处仍然落在下层元素上，既有点击关闭语义，又不会因为多了一层
+ * 全屏 div 把整页的点击吃掉。
+ */
+.cp-menu-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 4000;
+  pointer-events: none;
+}
+.cp-menu-wrap {
+  position: absolute;
+  z-index: 4000;
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+}
+/* 子菜单的外壳：它自己也是 fixed 浮层（坐标来自 placeSubmenu），层级压在父菜单之上 */
+.cp-menu-wrap.is-sub-wrap {
+  position: fixed;
+  z-index: 4010;
+}
+/*
+ * wrap 负责"定位 + 高度上限 + 裁掉溢出"，内层 .cp-menu 负责滚动。
+ * 这样滚动提示条可以做成 wrap 的绝对定位子元素，不会跟着内容滚走。
+ */
+.cp-menu-wrap > .cp-menu {
+  position: static;
+  z-index: auto;
+  max-height: none;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+}
+/* 自定义滚动条：默认细条在深色底上几乎看不见，用户会以为菜单被截断 */
+.cp-menu-wrap > .cp-menu::-webkit-scrollbar,
+.cp-menu.is-sub::-webkit-scrollbar {
+  width: 10px;
+}
+.cp-menu-wrap > .cp-menu::-webkit-scrollbar-track,
+.cp-menu.is-sub::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cp-menu-wrap > .cp-menu::-webkit-scrollbar-thumb,
+.cp-menu.is-sub::-webkit-scrollbar-thumb {
+  background: var(--cp-scroll-thumb);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 5px;
+}
+.cp-menu-wrap > .cp-menu::-webkit-scrollbar-thumb:hover,
+.cp-menu.is-sub::-webkit-scrollbar-thumb:hover {
+  background: var(--cp-scroll-thumb-hover);
+  background-clip: content-box;
+}
+/* 滚动提示条：上/下沿渐隐 + 一行小箭头，滚到底自动消失（由 scrollHints 驱动） */
+.cp-menu-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  letter-spacing: 0.4px;
+  color: var(--cp-text-2);
+  pointer-events: none;
+}
+.cp-menu-hint.is-top {
+  top: 0;
+  background: linear-gradient(to bottom, var(--cp-panel) 55%, transparent);
+}
+.cp-menu-hint.is-bottom {
+  bottom: 0;
+  background: linear-gradient(to top, var(--cp-panel) 55%, transparent);
 }
 /* 子菜单里的说明行：只解释"为什么有些节点不跟着移动"，不是可点的菜单项 */
 .cp-menu-note {
@@ -954,6 +1037,23 @@ body.cp-float-window .el-overlay-dialog {
   border-radius: var(--cp-radius-sm);
   background: var(--cp-panel);
   box-shadow: var(--cp-shadow);
+}
+/* 【T2.6】日志右键菜单改成 Teleport 到 body 的视口浮层：
+   日志框只有一百多像素高，把菜单"夹进框里"等于贴底右键时整块被裁掉。
+   这里用 fixed + 高 z-index，坐标由 placeMenu 给（与节点右键菜单同一套规则）。 */
+.cp-logs-menu.is-floating {
+  position: fixed;
+  z-index: 4000;
+  overscroll-behavior: contain;
+}
+.cp-logs-menu.is-floating::-webkit-scrollbar {
+  width: 10px;
+}
+.cp-logs-menu.is-floating::-webkit-scrollbar-thumb {
+  background: var(--cp-scroll-thumb);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 5px;
 }
 .cp-logs-menu-item {
   height: 26px;

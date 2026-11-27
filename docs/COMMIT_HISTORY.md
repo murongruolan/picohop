@@ -110,6 +110,7 @@
 | 099 | `feat(lan): 局域网连接指南与端口路由表，分流端口可选鉴权/仅本机` | 2026-11-28 | 分流端口补齐 `ruleListenUsername`/`ruleListenPassword`/`rulePortLocalOnly` 三档（`RulePortHost` 三级优先、`RulePortHasAuth`、digest 纳入账密与 localOnly 触发热重建）；新增 `netutil.LanIPv4s` 多网卡枚举（虚拟网卡识别 + 推荐地址）与 `app.GetLanInfo`（节点/全局/分流三类端点，不返密码）、`LanEndpointURL` 后端拼连接串走敏感复制；前端「局域网怎么连」指南 + 端口路由表 + 一键复制，设置页域名分流区新增三字段。前端 332/332、Go 全绿。**本地提交，未推送** | [详情](#099) |
 | 100 | `refactor(ui): 设置页页签收敛与双向直达，网络设置新增路由总览卡` | 2026-11-28 | 设置页去掉单字段孤岛页签（订阅 UA 并入「运行与界面」，旧名 `subscribe` 经 `overview.settingsTab()` 仍可跳）；「前置与网络」的搬家提示改成局域网/端口/免密状态摘要 + 一键去网络设置；底部栏日志工具栏加「日志策略」、网站测试加「测试参数」、设置页加「查看实时日志」「去网络设置」；`NetworkView` 顶部新增当前路由总览四格（模式/全局节点/前置/活跃端口）与三条快捷直达。新增 `src/overview.mjs` 纯函数与 8 条单测。前端 340/340、Go 全绿。**本地提交，未推送** | [详情](#100) |
 | 101 | `feat(node): 支持端口置为未分配，运行态与链式下游统一确认` | 2026-11-28 | `UnassignNodePorts` 由裸 `srv.Stop()` 改为复用 `Deactivate` 级联停用（修掉"下游仍显示运行中、实际静默断流"的隐患）；`NodeDialog` 端口放开留空/0 并加「置为未分配」与未分配提示，未分配跳过范围与占用校验，运行中节点改未分配前统一确认（列出将连带停用的下游，可取消）；右键「端口置于未分配」同样先确认（全未运行则无打扰）。新增 `src/nodeport.mjs` 纯函数与 6 条前端单测 + 1 条后端级联单测。前端 346/346、Go 全绿。**本地提交，未推送** | [详情](#101) |
+| 102 | `feat(ux): 右键菜单 Teleport 化 + 两段式视口定位，根治被窗口切断` | 2026-11-28 | 右键菜单整体 `<Teleport to="body">`（免疫祖先 transform/filter/contain:paint/overflow 的裁剪与定位劫持）；`menuplace.placeMenu` 改为两段式：装得下正常下弹、下方不够整份上翻、单侧都略超才夹取、整屏装不下才压矮+滚；新增自定义滚动条与上/下渐隐箭头提示（滚到底自动消失、滚轮不穿透）；子菜单按父项实时矩形定位并与父菜单滚动联动；`BottomPanel` 日志右键菜单同样 Teleport + 复用 `placeMenu`。前端 362/362、Go 全绿。**本地提交，未推送** | [详情](#102) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -6027,3 +6028,45 @@ for _, s := range running { _ = s.Stop() }
 
 - 保存成功后 `store.nodes` 由后端 `EventNodes` 刷新，"置为未分配"后的行内端口显示会立刻更新；但若用户在确认框点"取消"，表单与列表都不动（符合预期，未额外做脏标记回滚）。
 - 未分配节点在列表里的"端口"列显示 `—`（沿用既有渲染），本轮未改列样式。
+
+## 102
+
+**commit**: `feat(ux): 右键菜单 Teleport 化 + 两段式视口定位，根治被窗口切断`
+
+### 做了什么
+
+- `desktop/frontend/src/menuplace.js`：重写定位判定
+  - `placeMenu({x,y,width,height,viewportWidth,viewportHeight,margin,anchorTop})` → `{left, top, maxHeight, scrollable, placement:'down'|'up'|'clamped'|'scroll', hPlacement:'right'|'left'|'clamped', shifted, flippedUp, naturalHeight}`；
+  - `placeSubmenu({itemRect,width,height,viewportWidth,viewportHeight,margin,gap})` → 以父项**视口矩形**为锚点，先右后左、先下后上、两侧/上下都不够才夹，整屏装不下给独立 `maxHeight` + `scrollable`；
+  - 新增纯函数 `scrollHints({scrollTop,clientHeight,scrollHeight,tolerance})` → `{canUp,canDown,scrollable}`。
+- `desktop/frontend/src/components/ContextMenu.vue`：`<Teleport to="body">` + `.cp-menu-layer`（`pointer-events:none`）+ `.cp-menu-wrap`（定位/高度上限）+ 内层 `.cp-menu`（滚动层）；`menuStyle` → `wrapStyle`；`hints` 由 `scrollHints` 维护；滚动提示条做 wrap 的绝对定位子元素；`onWheel` 恒 `stopPropagation`；子菜单改 `openMoveSub($event)` + `anchorRect` + `placeSubNow()` + `subHints`；父菜单 `scroll` 时收起子菜单。
+- `desktop/frontend/src/components/BottomPanel.vue`：日志右键菜单状态改视口坐标（`{left,top,maxHeight,scrollable}`），`layoutLogMenu` 改调 `placeMenu`，自然高度用 `logMenuNaturalH` 缓存；模板 Teleport + `is-floating`；补 `window.pointerdown`（捕获）判 `contains` 的外部点击关闭。
+- `desktop/frontend/src/styles.css`：新增 `--cp-scroll-thumb` / `--cp-scroll-thumb-hover`（明暗两套）、`.cp-menu-layer` / `.cp-menu-wrap` / `.cp-menu-wrap > .cp-menu` / `.cp-menu-hint.is-top|is-bottom` / `.cp-menu-wrap.is-sub-wrap` / `.cp-logs-menu.is-floating`；`.cp-menu.is-sub` 收掉 `right: calc(100% - 4px)`、`top:-6px`、`max-height:60vh`。
+- 测试：`tests/menuplace.test.mjs` 按新语义重写（含压矮回环判据、子菜单三档 + 上翻 + 超视口滚、`scrollHints` 四条）；新增 `tests/menu-teleport.test.mjs` 6 条结构判据。
+
+### 为什么这么改
+
+- **根因不是"估高了"，是"根本没在顶层"**：菜单原先挂在表格/日志框内部，祖先的 `transform`、`overflow`、`contain: paint`、`will-change` 任意一个都会裁剪或劫持它的 `fixed` 定位；主窗口与底部面板切换、拖高时层叠上下文变化最明显。`Teleport to body` 是唯一一次性消掉这一类的手段。
+- **"上滑刚好够用"在体感上是错的**：贴底右键时菜单被顶上去一大截，指针落在菜单中下部，既看不出从哪一项开始，也容易误点相邻项。"整份上翻、底边贴指针"让第一项与指针的相对关系稳定。
+- **夹取优先于压矮**：只要视口装得下整份菜单，就绝不压矮——宁可离指针远一点，也不让任何一项被截断。只有"整屏都装不下"（矮窗口/高 DPI）才压矮 + 可滚，并给滚动提示。
+- **可滚 ≠ 用户知道能滚**：深色底上默认细滚动条几乎隐形，必须自带滚动条样式 + 渐隐箭头提示，"滚到底就消失"才不至于变成永久噪声。
+
+### 关键取舍
+
+- **子菜单不跟着父菜单平移**：父菜单一滚，子菜单直接收起。做"跟随重算"在滚动动画里会漂，收起更可预期（也符合原生菜单行为）。
+- **两遍 `measure()` + `naturalHeight` 缓存保留**：第一遍拿未被 `max-height` 压过的真实高度（唯一真值来源），第二遍用同一份高度纠偏宽度变化；`>2px` 阈值专门防"压矮→再量→再算"的递归回环（历史事故 `543→404`）。
+- **提示条放在 wrap、不放进滚动容器**：放进去会随 `scrollTop` 滚走、贴不到可见区边缘。
+- **日志菜单用 `pointerdown` 捕获关闭**：Teleport 之后它不再是日志框子树，旧的"点日志框即关"路径不再生效。
+
+### 验证方式
+
+- `.\scripts\check.ps1` 全绿：gofmt / go vet / vite build / 前端单测 **362/362** / `go test ./...` 15 包全 ok。
+- 关键数字判据（纯函数层面）：`y=645,h=543 → top=102（up）`；`y=400 → top=150（clamped）`；`y=690 → top=147（up）`；`y=100 → top=100（down）`；`h>vh-16 → top=8, maxHeight=685, scrollable`；压矮后的高度再喂回去落点不变。
+- 结构判据：两个组件均 `<Teleport to="body">` 且闭合、坐标来自 `placeMenu`、模板无 `menuStyle` 残留、提示条 DOM 存在。
+- 真实 `data\config.json` 零污染：SHA256 前后一致 `E670B85E…C1F31`。
+- 全仓 `@contextmenu` 普查（`desktop/frontend/src`）：弹出入口只有 `NodeTable.vue:1429`（表格行）与 `BottomPanel.vue:638`（日志框）两处，均已走视口定位；其余为菜单自身的 `@contextmenu.prevent`（`ContextMenu.vue:755/896`、`BottomPanel.vue:662`）与 `App.vue:247/869` 的合成事件转发，无第三处遗漏。
+
+### 已知遗留
+
+- 子菜单"父菜单滚动即收起"是刻意行为；若后续希望"跟随重算"，应在 `onMenuScroll` 里同步 `anchorRect` 后再 `placeSubNow()`，而不是靠 CSS。
+- 滚动提示条当前是纯 CSS 渐隐 + 文字箭头，未做 `ResizeObserver` 级别的"内容高度变化时实时刷新"（现由 `watchEffect(flush:'post')` + `scroll` 事件覆盖，实测够用）。

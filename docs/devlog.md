@@ -321,3 +321,43 @@
   - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **346/346**（新增 6 条），Go 15 包全 ok。
   - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85E…C1F31`。
   - 浮窗兼容：确认框显式 `appendTo: 'body'`（浮窗自身就是独立窗口，挂本窗 body 才不会跑到主窗口去）；取消路径**不触发任何写操作**，所以 `OpenFloatDialog` 的退出唤醒路径不受影响（它只在保存成功/关闭时回传）。
+
+## 2.6 右键菜单被窗口切断：全路径排雷与根治
+
+### 任务 T2.6：让菜单"永远完整露出"，而不是"估一下够不够高"
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28（北京时间）
+- **任务需求**：按 Gemini 拍板的五步根治 ——
+  1. `ContextMenu.vue` 主菜单与子菜单 `<Teleport to="body">`，统一 `position: fixed` + 高 `z-index`，免疫祖先 `transform` / `filter` / `will-change` / `contain: paint` / `overflow` 的裁剪与定位劫持；
+  2. `menuplace.js` 升级为"优先上翻，超视口再压矮"两段式：装得下就往下弹、下方不够就整份翻到指针上方、上下单侧都略超才夹取；整屏装不下才 `top=margin + maxHeight=vh-2margin + 可滚`；
+  3. 滚动态可见性：自定义 `::-webkit-scrollbar`（明暗两套变量）+ 上/下渐隐箭头提示条，滚到底自动消失；滚轮不穿透到底层表格；
+  4. 子菜单以父项实时 `getBoundingClientRect()` 为锚点，超视口同样独立 `maxHeight` + 滚动提示，父菜单滚动即关闭/重算，避免悬空错位；
+  5. 全仓 `@contextmenu` 普查：`BottomPanel.vue` 日志右键菜单也从"夹在矮日志框里"升级为 `Teleport to body` + 复用 `placeMenu`。
+- **执行过程**：
+  1. **重写 `src/menuplace.js`**：`placeMenu` 输入 `{x,y,width,height,viewportWidth,viewportHeight,margin,anchorTop}`，返回 `{left, top, maxHeight, scrollable, placement:'down'|'up'|'clamped'|'scroll', hPlacement:'right'|'left'|'clamped', shifted, flippedUp, naturalHeight}`；横向同样"右展不够则左翻，两侧都不够则夹"；`placeSubmenu` 改为接收父项**视口矩形** `itemRect`，返回 `{left, top, maxHeight, scrollable, placement, side, flipped}`；新增纯函数 `scrollHints`（`scrollTop/clientHeight/scrollHeight` + 1px 容差）给出 `{canUp, canDown, scrollable}`。
+  2. **`ContextMenu.vue` 结构性改造**：整份菜单进 `<Teleport to="body">`，外面套 `.cp-menu-layer`（铺满视口、`pointer-events:none`）+ `.cp-menu-wrap`（承接 `left/top/max-height` 与 `pointer-events:auto`），内层 `.cp-menu` 才是滚动层（`@scroll.passive` 驱动提示条）；`menuStyle` 拆成 `wrapStyle`；`hints` 由 `scrollHints` 维护；提示条做 wrap 的绝对定位子元素（不能放进滚动容器，否则跟着内容滚走）；`onWheel` 恒 `stopPropagation`。
+  3. **子菜单独立化**：`openMoveSub($event)` 现场取父项 `getBoundingClientRect()` 存 `anchorRect`，`placeSubNow()` + `watchEffect(flush:'post')` 重算；子菜单也变成 `.cp-menu-wrap.is-sub-wrap` + 内层滚动 + 自己的 `subHints`；父菜单滚动时子菜单直接收起（`refreshHints` 里 `moveOpen=false`），不做"跟着父项平移"这种会漂的补偿。
+  4. **`styles.css`**：新增 `--cp-scroll-thumb` / `--cp-scroll-thumb-hover`（`:root` 与 `html.dark` 两套）、`.cp-menu-layer` / `.cp-menu-wrap` / `.cp-menu-wrap > .cp-menu`（`static`、`flex:1`、`min-height:0`、`overflow-y:auto`）、`.cp-menu-hint.is-top|is-bottom`（渐隐背景 + `pointer-events:none`）、`.cp-logs-menu.is-floating`（`fixed` + `z-index:4000`）；`.cp-menu.is-sub` 收掉老的 `right: calc(100% - 4px)` / `top:-6px` / `max-height:60vh`（全部交给行内 + `placeSubmenu`）。
+  5. **`BottomPanel.vue` 日志菜单**：`logMenu` 状态改为视口坐标 `{left, top, maxHeight, scrollable}`，`layoutLogMenu` 改调 `placeMenu`，两遍测量用 `logMenuNaturalH` 缓存自然高度（第二遍不再读被压矮的 `offsetHeight`）；模板 Teleport + `is-floating`；另补 `pointerdown` 捕获监听——Teleport 出去后它不再是日志框子树，"点日志框即关"的旧路径失效。
+  6. **测试**：`tests/menuplace.test.mjs` 按新语义重写（`y=645,h=543 → top=102/up`、`y=400 → top=150/clamped`、`y=690 → top=147/up`、`y=100 → top=100/down`、`h>vh-16 → top=8,maxHeight=685,scroll`、压矮回环判据、子菜单右/左/夹三档 + 上翻 + 超视口滚 + 缺锚点退化、`scrollHints` 四条）；新增 `tests/menu-teleport.test.mjs` 6 条结构判据（Teleport 存在且闭合、坐标来自 `placeMenu`、无 `menuStyle` 残留、提示条 DOM 与 `scrollHints` 绑定、`onWheel` 无条件吞事件、`openMoveSub` 取实时矩形、日志菜单 Teleport + `is-floating` + 外部点击关闭）。
+- **踩过的坑**：
+  1. **模板改到一半会"结构不闭合"**：外层 Teleport + wrap 插入后，组头菜单的旧 `<div :style="menuStyle">` 与两处 `</div>` 必须同步改，否则 vite build 直接报未闭合——先跑一次 `npm run build` 再往下改样式，比改完才发现省事。
+  2. **滚动容器与提示条的层级反了**：提示条若放进 `.cp-menu`（滚动层）里，会随 `scrollTop` 一起滚走、贴不到边。必须"外层定位+裁切、内层滚动、提示条做外层的绝对定位子元素"三层结构。
+  3. **子菜单的自然高度不能用 `offsetHeight`**：它被 `max-height` 压矮后 `offsetHeight` 就是小的，读它会掉进"压矮→再记→再算"的环。改用 `scrollHeight`（不受 `max-height` 影响）+ `>2px` 阈值双保险。
+  4. **Teleport 之后"点外部关闭"失效**：日志菜单原来靠 `.cp-logs-box` 的 `@click` 关掉，浮到 body 上就不再冒泡到那个容器了。补 `window.pointerdown`（捕获阶段）判 `contains`。
+  5. **测试里两个同样的 `watchEffect(measure)`**：重构时新旧各留了一份，每次渲染量两遍布局。删掉后保留唯一入口，注释里写明"此处不再重复挂第二个 effect"。
+  6. **单测与 `npm run build` 同一条命令行跑会偶红**：`dist/.keep` 用例自己会删 `dist/.keep` 再构建，与外层 build 抢同一目录。分开跑即绿（门禁里本来就是串行的）。
+- **备注**：
+  - 关联提交：`feat(ux): 右键菜单 Teleport 化 + 两段式视口定位，根治被窗口切断`（COMMIT_HISTORY 第 102 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **362/362**（新增/重写 16 条），Go 15 包全 ok。
+  - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85E…C1F31`。
+  - 浮窗兼容：提示条与菜单都在 body 上（浮窗本身是独立窗口，body 即本窗），不触碰 `OpenFloatDialog` 的退出唤醒路径（本轮无新增写操作）。
+  - 全仓 `@contextmenu` 扫描结果（`desktop/frontend/src` 共 7 处命中，其中 4 处是可拦截入口/3 处是菜单自身的 prevent）：
+    1. `components/NodeTable.vue:1429` `@row-contextmenu="onRowContextMenu"`（表格行，入口；菜单由 `ui.contextMenu` 打开）；
+    2. `components/BottomPanel.vue:638` `@contextmenu.prevent="openLogMenu"`（日志框，入口，本轮改 Teleport + `placeMenu`）；
+    3. `components/ContextMenu.vue:755 / 896`（两份菜单根节点自身的 `@contextmenu.prevent`，防止在菜单上再弹一层）；
+    4. `components/BottomPanel.vue:662`（日志菜单自身 `@contextmenu.prevent`）；
+    5. `App.vue:247 / 869`（`case 'contextmenu'`：键盘/脚本合成 `MouseEvent('contextmenu')` 的转发路径，不是独立菜单）；
+    6. `ui.js:123 closeContextMenu` / `NodeTable.vue:1199`（关闭路径，非入口）。
+   结论：真正会"弹出菜单"的入口只有 2 个（表格行、日志框），两者现在都走视口定位；无第三处遗漏。
