@@ -24,6 +24,7 @@ import {
   ruleDropZone,
   stripRuleIds,
 } from '../../ruledrag'
+import { settingsTab } from '../../overview.mjs'
 
 const store = useStore()
 const ui = useUi()
@@ -36,8 +37,27 @@ const visible = computed({
 })
 
 // 打开时停在哪一页：自测用 ui.settingsInitialTab 指定（-open shortcuts 用）
-const tab = ref(ui.settingsInitialTab || 'front')
+const tab = ref(settingsTab(ui.settingsInitialTab))
 const saving = ref(false)
+
+/**
+ * 从设置页"跳到底部栏某个视图"。
+ *
+ * 必须先关设置弹窗：它是 append-to-body 的模态浮层，留着会把底部栏整块盖住 ——
+ * 用户点了"去网络设置"却看不见目标页面，比没这个按钮更糟。
+ * 关掉之后走 ui.bottomPanelView 的**幂等**意向（BottomPanel 用 show() 消费），
+ * 所以即使底部栏本来就停在那页也不会被收起。
+ */
+function jumpToPanel(view) {
+  ui.settingsDialog = false
+  ui.bottomPanelView = view
+}
+function openNetworkTab() {
+  jumpToPanel('network')
+}
+function openLiveLogs() {
+  jumpToPanel('logs')
+}
 const testingFront = ref(false)
 const frontTest = ref(null)
 
@@ -176,7 +196,11 @@ function blankSettings() {
   return {
     defaultListenHost: '127.0.0.1',
     allowLan: false,
+    // 「前置与网络」页的本地监听摘要要读这几项，缺省补上（不补会显示成空白）
+    allowLanAnonymous: false,
+    lanAuthExemptLoopback: false,
     portStart: 10810,
+    globalNodePort: 0,
     idleTimeoutSec: 300,
     autoActivateOnLaunch: true,
     tcpTestTimeoutMs: 5000,
@@ -490,7 +514,7 @@ watch(visible, async (v) => {
   // 每次打开都从第一页开始（或自测指定的那一页）。
   // 不能只在 setup 里初始化：组件在应用启动时就创建了，那时自测入口还没跑，
   // 设置不进去 —— 踩过一次，截图里看到的仍然是第一页。
-  tab.value = ui.settingsInitialTab || 'front'
+  tab.value = settingsTab(ui.settingsInitialTab)
   ui.settingsInitialTab = ''
   frontTest.value = null
   // 【每次打开都回到默认位置 —— 靠 destroy-on-close，不要自己清 transform】
@@ -704,9 +728,17 @@ const meta = computed(() => store.meta || {})
         </el-form>
 
         <div class="cp-section">本地监听</div>
-        <div class="cp-moved">
-          允许局域网、起始端口、空闲自动断开已移到
-          <a @click="ui.bottomPanelView = 'network'">底部栏 → 网络设置</a>
+        <div class="cp-moved cp-moved-status">
+          <div class="cp-moved-line">
+            局域网：<b>{{ form.allowLan ? '已开启' : '仅本机' }}</b>
+            <span class="cp-moved-sep">·</span>
+            起始端口：<b>{{ form.portStart }}</b>
+            <span class="cp-moved-sep">·</span>
+            全局节点端口：<b>{{ form.globalNodePort || '未启用' }}</b>
+            <span class="cp-moved-sep">·</span>
+            本机回环免密：<b>{{ form.lanAuthExemptLoopback ? '已开' : '关' }}</b>
+          </div>
+          <el-button size="small" type="primary" plain @click="openNetworkTab">去网络设置改这几项</el-button>
         </div>
       </el-tab-pane>
 
@@ -759,22 +791,9 @@ const meta = computed(() => store.meta || {})
       </el-tab-pane>
 
       <!-- ------------------------------------------------------------ -->
-      <el-tab-pane label="订阅" name="subscribe">
-        <div class="cp-section">机场订阅</div>
-        <el-form class="cp-form" label-width="140px">
-          <el-form-item label="下载 User-Agent">
-            <el-input v-model="form.subscriptionUserAgent" placeholder="clash.meta/mihomo-1.19.32" />
-            <el-tooltip
-              content="机场按它决定给你什么格式、甚至给哪些节点：同一家机场，clash 系 UA 拿到的是含 hysteria2 的超集，v2ray 系 UA 只给一部分；UA 里含 clash 还是拿到流量/到期响应头的前提。导入后发现节点明显偏少时，换成别家客户端在用的 UA（例如 clash-verge/v1.6.0）通常就正常了"
-              placement="top"
-              :show-after="400"
-            ><span class="cp-tip-icon">?</span></el-tooltip>
-          </el-form-item>
-        </el-form>
-        <div class="cp-hint" style="margin-top: 6px">
-          导入、更新、分组与流量到期都在节点列表里：组头右键菜单。每条订阅还可以单独覆盖 UA。
-        </div>
-      </el-tab-pane>
+      <!-- 「订阅」页签在 T2.4 并进了「运行与界面」：那里原本只有一项下载 UA，
+           单独占一个页签等于让"改个 UA"要翻两次。旧名 'subscribe' 仍走
+           overview.settingsTab() 映射到 appearance，自测入口与旧调用点不会落空。 -->
 
       <!-- ------------------------------------------------------------ -->
       <el-tab-pane label="域名分流" name="rules">
@@ -959,6 +978,22 @@ const meta = computed(() => store.meta || {})
                docs/MIHOMO_MIGRATION.md 的结项报告）。 -->
         </el-form>
 
+        <!-- 订阅下载 UA：从被合并掉的「订阅」页签搬过来，跟"怎么下载订阅"放在一起 -->
+        <div class="cp-section">订阅下载</div>
+        <el-form class="cp-form" label-width="140px">
+          <el-form-item label="下载 User-Agent">
+            <el-input v-model="form.subscriptionUserAgent" placeholder="clash.meta/mihomo-1.19.32" />
+            <el-tooltip
+              content="机场按它决定给你什么格式、甚至给哪些节点：同一家机场，clash 系 UA 拿到的是含 hysteria2 的超集，v2ray 系 UA 只给一部分；UA 里含 clash 还是拿到流量/到期响应头的前提。导入后发现节点明显偏少时，换成别家客户端在用的 UA（例如 clash-verge/v1.6.0）通常就正常了"
+              placement="top"
+              :show-after="400"
+            ><span class="cp-tip-icon">?</span></el-tooltip>
+          </el-form-item>
+        </el-form>
+        <div class="cp-hint">
+          这是全局默认值；每条订阅还可以在「订阅管理」里单独覆盖。
+        </div>
+
         <div class="cp-section">界面</div>
         <el-form class="cp-form" label-width="140px">
           <el-form-item label="主题">
@@ -990,9 +1025,13 @@ const meta = computed(() => store.meta || {})
           </el-form-item>
           <!-- 日志文件就在数据目录里，所以复用 openDataDir，不为这一件事新开一个后端方法 -->
           <el-form-item label=" ">
-            <el-button :icon="Folder" @click="openPath(api.openDataDir, '日志所在目录')">
-              打开日志所在目录
-            </el-button>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap">
+              <el-button :icon="Folder" @click="openPath(api.openDataDir, '日志所在目录')">
+                打开日志所在目录
+              </el-button>
+              <!-- 改完行数/上限想马上看效果，不该再让用户去底部栏找一遍 -->
+              <el-button :icon="RefreshRight" @click="openLiveLogs">查看实时日志</el-button>
+            </div>
           </el-form-item>
         </el-form>
       </el-tab-pane>
@@ -1182,6 +1221,29 @@ const meta = computed(() => store.meta || {})
   color: var(--cp-text-3);
   font-size: 11.5px;
   line-height: 1.6;
+}
+/* 「本地监听已搬家」那条：不再是冷冰冰一句跳转，而是"当前是什么状态 + 一键过去"。
+   b 用等宽数字与正文同色，避免看起来像可点链接（可点的是右边那颗按钮）。 */
+.cp-moved-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cp-moved-line {
+  font-size: 12px;
+  color: var(--cp-text-2);
+  line-height: 1.7;
+}
+.cp-moved-line b {
+  color: var(--cp-text-1, var(--cp-text-2));
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.cp-moved-sep {
+  color: var(--cp-text-3);
+  margin: 0 4px;
 }
 </style>
 

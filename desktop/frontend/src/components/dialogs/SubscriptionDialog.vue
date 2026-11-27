@@ -197,7 +197,7 @@ const uaChanged = computed(
       </el-row>
     </el-form>
     <div v-if="uaChanged" class="cp-hint" style="margin: -6px 0 8px 120px">
-      User-Agent 改了：预览/导入时会用它，并同步到「设置 → 订阅」
+      User-Agent 改了：预览/导入时会用它，并同步到「设置 → 运行与界面」
     </div>
 
     <!-- 预览结果：把"会导入什么"摆出来，确认之后再写配置 -->

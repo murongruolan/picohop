@@ -226,6 +226,7 @@ function openLogs() {
  * 失败时给提示而不是静默：用户点了没反应会以为是程序卡了。
  */
 async function openDataDir() {
+
   try {
     await api.openDataDir()
   } catch (e) {
@@ -233,7 +234,18 @@ async function openDataDir() {
   }
 }
 
+/**
+ * 「日志策略」快捷按钮：直达设置页里那段"日志保留行数 / 日志文件上限"。
+ *
+ * 它落在「运行与界面」（T2.4 把日志相关配置统一归到那里）。
+ */
+function openLogPolicy() {
+  ui.settingsInitialTab = 'appearance'
+  ui.settingsDialog = true
+}
+
 function copyPorts() {
+
   const ps = activePorts.value
   if (!ps.length) return
   // 一行一个可粘贴的地址：本项目其它地方（托盘"复制本地代理地址"）已经是这个格式，
@@ -594,6 +606,10 @@ watch(
             <!-- 日志文件就在数据目录里，直接复用 openDataDir（不为这一件事新开后端方法） -->
             <el-tooltip content="打开日志所在目录" placement="top" :show-after="400">
               <el-button size="small" :icon="FolderOpened" @click="openDataDir" />
+            </el-tooltip>
+            <!-- 「日志策略」：保留行数/文件上限在设置页，原先要用户自己翻两层面板（T2.4） -->
+            <el-tooltip content="日志保留行数与文件总量上限" placement="top" :show-after="400">
+              <el-button size="small" @click="openLogPolicy">日志策略</el-button>
             </el-tooltip>
             <el-tooltip content="自动滚动到末尾" placement="top" :show-after="400">
               <el-switch v-model="autoScroll" size="small" active-text="自动滚动" />

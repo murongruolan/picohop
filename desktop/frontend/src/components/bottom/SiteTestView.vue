@@ -12,10 +12,18 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useStore } from '../../store'
+import { useUi } from '../../ui'
 import api, { notify } from '../../api'
 import { pollIntervalMs, shouldPollIPInfo, skeletonRowIds, IPINFO_SKELETON_ROWS } from '../../ipinfo.js'
 
 const store = useStore()
+const ui = useUi()
+
+/** 直达设置页「测试」：测速/超时/并发这些参数都长在那里。 */
+function openTestSettings() {
+  ui.settingsInitialTab = 'test'
+  ui.settingsDialog = true
+}
 
 const DEFAULT_SITES = [
   { name: 'Apple', url: 'https://www.apple.com' },
@@ -210,6 +218,8 @@ onBeforeUnmount(() => clearInterval(tick))
         </el-select>
         <el-switch v-model="matrix" size="small" active-text="矩阵" />
         <el-button size="small" type="primary" plain :loading="testing" @click="run()">全部测试</el-button>
+        <!-- 测得不满意想调超时/并发/测速闸门时，不必再自己去找设置入口（T2.4） -->
+        <el-button size="small" @click="openTestSettings">测试参数</el-button>
         <span class="cp-dim">{{ results.length ? `${results.length} 条结果` : '' }}</span>
       </div>
 

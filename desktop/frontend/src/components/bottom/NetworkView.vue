@@ -17,8 +17,10 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useStore } from '../../store'
+import { useUi } from '../../ui'
 import api, { notify } from '../../api'
-import { GLOBAL_NODE_PORT_OFF, normalizeGlobalNodePort } from '../../netport'
+import { normalizeGlobalNodePort } from '../../netport'
+import { quickLinks as buildQuickLinks, routeOverview, rulesPortSummary } from '../../overview.mjs'
 import {
   endpointBadge,
   endpointCopyItems,
@@ -34,9 +36,14 @@ import {
 } from '../../lanview.mjs'
 
 const store = useStore()
+const ui = useUi()
 
 const form = ref(formFromSettings({}, normalizeGlobalNodePort))
 const saving = ref(false)
+
+// 全局前置的当前值（只知道"有没有配"，不重复展示密码）
+const front = ref({})
+const frontOk = computed(() => !!store.summary?.frontOk)
 
 // 三个监听口的运行状态（后端算好，前端只显示）。
 const gpStatus = ref(null)
@@ -105,6 +112,36 @@ const endpoints = computed(() => visibleEndpoints((lanInfo.value && lanInfo.valu
 const addresses = computed(() => (lanInfo.value && lanInfo.value.addresses) || [])
 const hasLanAddr = computed(() => addresses.value.some((a) => !a.isVirtual))
 
+/** 「当前路由总览」四格（纯函数在 overview.mjs，组件只管渲染与点击）。 */
+const overview = computed(() =>
+  routeOverview({
+    settings: store.settings || {},
+    nodes: store.nodes || [],
+    summary: store.summary || {},
+    lanInfo: lanInfo.value,
+  }),
+)
+
+/** 顶部快捷直达栏（与总览卡的分工：卡说"现在什么样"，栏说"去哪儿改"）。 */
+const quickLinks = computed(() =>
+  buildQuickLinks({
+    front: front.value,
+    frontOk: frontOk.value,
+    settings: store.settings || {},
+    rulesStatus: rpStatus.value,
+    ports: [
+      Number(form.value.globalNodePort) || 0,
+      Number((store.settings || {}).rulePort) || 0,
+    ],
+  }),
+)
+
+const rulesSummary = computed(() =>
+  rulesPortSummary({ settings: store.settings || {}, status: rpStatus.value }),
+)
+
+const portsRef = ref(null)
+
 /** 有节点配了账密、又没开回环免密时给一句提示：Windows 系统代理填不了账密。 */
 const showLoopbackHint = computed(() =>
   loopbackHintVisible({
@@ -149,6 +186,7 @@ async function refreshLanInfo() {
 onMounted(() => {
   refreshPortStatuses()
   refreshLanInfo()
+  loadFront()
 })
 
 // 节点停启/换端口之后，端口路由表就过期了 —— store.nodes 变一次拉一次
@@ -184,6 +222,74 @@ async function copyHost() {
     notify('success', '已复制', lanHost.value)
   } catch (e) {
     notify('error', '复制失败', String(e?.message || e))
+  }
+}
+
+// ---- T2.4：总览卡与快捷直达 ----
+
+/** 打开设置弹窗并停在指定页签（页签名由 overview.settingsTab 归一化）。 */
+function openSettingsTab(tab) {
+  ui.settingsInitialTab = tab
+  ui.settingsDialog = true
+}
+
+/** 「系统代理」那格：点一下就是开关（这是总览卡上唯一有副作用的格子）。 */
+async function toggleSystemProxy() {
+  const on = !(store.settings || {}).systemProxy
+  try {
+    await api.setSystemProxyMode(on)
+    store.settings = { ...(store.settings || {}), systemProxy: on }
+    notify('success', on ? '全局代理已开启' : '全局代理已关闭', '')
+    refreshLanInfo()
+  } catch (e) {
+    notify('error', '切换系统代理失败', String(e?.message || e))
+  }
+}
+
+/** 「全局节点」那格：在节点列表里选中它（换/取消要走列表右键，那里才有入口）。 */
+function selectGlobalNodeRow() {
+  const id = (store.settings || {}).globalNodeId
+  if (!id) {
+    notify('info', '还没有全局节点', '在节点列表右键「设为全局节点」')
+    return
+  }
+  // 单选它：与用户在列表里手点一次等价（store 里没有 selectOnly，只有 selectRow，
+  // 而 selectRow 的第二参是"有没有按 Ctrl/Shift"，不传就是纯单选）
+  const node = (store.nodes || []).find((n) => n.id === id)
+  if (node) store.selectRow(node, null)
+  notify('info', '已选中全局节点', '在列表里右键可更换或取消')
+}
+
+function scrollPorts() {
+  const el = portsRef.value
+  if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
+/** 总览卡四格的点击分发（纯函数只给 action 名字）。 */
+function onOverviewClick(row) {
+  switch (row.action) {
+    case 'toggleSysProxy':
+      toggleSystemProxy()
+      break
+    case 'selectNode':
+      selectGlobalNodeRow()
+      break
+    case 'openFront':
+      openSettingsTab('front')
+      break
+    case 'scrollPorts':
+      scrollPorts()
+      break
+    default:
+      break
+  }
+}
+
+async function loadFront() {
+  try {
+    front.value = (await api.getFront()) || {}
+  } catch {
+    front.value = {}
   }
 }
 
@@ -231,7 +337,30 @@ async function save() {
 
 <template>
   <div class="cp-net">
-    <!-- ① 怎么连：一句话讲清架构 + 选中地址 + 端口路由表 -->
+    <!-- ① 当前路由总览：四格一眼看清"现在出口是什么"（T2.4） -->
+    <div class="cp-overview">
+      <div
+        v-for="row in overview"
+        :key="row.key"
+        class="cp-ov-cell"
+        :class="`is-${row.action}`"
+        :title="row.hint"
+        @click="onOverviewClick(row)"
+      >
+        <div class="cp-ov-label">{{ row.label }}</div>
+        <div class="cp-ov-value">{{ row.value }}</div>
+      </div>
+    </div>
+
+    <!-- ② 快捷直达：去哪儿改（与上面的总览卡分工） -->
+    <div class="cp-quick">
+      <button v-for="q in quickLinks" :key="q.key" class="cp-quick-btn" @click="openSettingsTab(q.tab)">
+        <span class="cp-quick-label">{{ q.label }}</span>
+        <span class="cp-quick-text" :class="`is-${q.kind || 'off'}`">{{ q.text }}</span>
+      </button>
+    </div>
+
+    <!-- ③ 怎么连：一句话讲清架构 + 选中地址 + 端口路由表 -->
     <div v-if="lanInfo" class="cp-net-guide">
       <div class="cp-guide-title">局域网怎么连</div>
       <div class="cp-guide-lean">
@@ -258,7 +387,7 @@ async function save() {
         若局域网设备连不上，请检查 Windows 防火墙是否放行本程序入站端口。
       </div>
 
-      <div class="cp-guide-table">
+      <div ref="portsRef" class="cp-guide-table">
         <div class="cp-guide-th">
           <span class="cp-col-port">端口</span>
           <span class="cp-col-use">用途 / 出口</span>
@@ -417,6 +546,75 @@ async function save() {
   min-height: 0;
   padding: 8px 10px;
   overflow: auto;
+}
+/* ---- 当前路由总览（T2.4） ---- */
+.cp-overview {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cp-ov-cell {
+  flex: 1 1 150px;
+  min-width: 140px;
+  border: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
+  border-radius: 6px;
+  padding: 5px 9px;
+  background: rgb(255 255 255 / 2%);
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+.cp-ov-cell:hover {
+  border-color: var(--cp-brand, rgb(255 255 255 / 24%));
+}
+.cp-ov-label {
+  font-size: 11.5px;
+  color: var(--cp-text-3);
+}
+.cp-ov-value {
+  font-size: 12.5px;
+  color: var(--cp-text-1, var(--cp-text-2));
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* ---- 快捷直达栏 ---- */
+.cp-quick {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cp-quick-btn {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  border: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
+  background: transparent;
+  border-radius: 5px;
+  padding: 3px 8px;
+  cursor: pointer;
+  color: var(--cp-text-2);
+  font-size: 12px;
+}
+.cp-quick-btn:hover {
+  border-color: var(--cp-brand, rgb(255 255 255 / 24%));
+}
+.cp-quick-label {
+  color: var(--cp-text-2);
+}
+.cp-quick-text {
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-quick-text.is-ok {
+  color: var(--cp-success);
+}
+.cp-quick-text.is-warn {
+  color: var(--cp-danger);
 }
 /* ---- 「怎么连」指南（T2.3） ---- */
 .cp-net-guide {

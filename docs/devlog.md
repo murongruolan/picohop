@@ -263,3 +263,32 @@
   - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **332/332**（新增 7 条），Go 15 包全 ok。
   - 真实 `data\config.json` 零改动：SHA256 前后一致 `E670B85E…C1F31`（本轮只跑只读用例与构造层断言，不落盘）。
   - 分流端口的完整四象限：仅回环+免密（默认，安全）／仅回环+账密（可选）／局域网+账密（需两项配齐）／局域网免密（需全局开匿名）。全局未开 `AllowLan` 时恒绑 `127.0.0.1`。
+
+## 2.4 设置页与折叠区信息架构收敛 + 双向直达 + 当前路由总览
+
+### 任务 T2.4：消灭"两头跑"，把"现在什么样"和"去哪儿改"摆到同一屏
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28（北京时间）
+- **任务需求**：
+  1. 设置页去掉单字段孤岛页签（「订阅」只剩下载 UA），并入「运行与界面」；旧名 `subscribe` 仍可跳转。
+  2. 打通双向直达：底部栏三个视图 ↔ 设置页对应 Tab（网络设置→前置/分流/更多、日志→日志策略、网站测试→测试参数；设置页→网络设置、设置页→实时日志）。
+  3. 「前置与网络」里那句冷冰冰的"已移到底部栏"改成"当前状态摘要 + 一键过去"。
+  4. 底部栏「网络设置」新增「当前路由总览卡」（系统代理模式 / 全局节点 / 全局前置 / 活跃端口），各格可点。
+- **执行过程**：
+  1. 新增 `src/overview.mjs`：`settingsTab()`（旧页签名映射，`subscribe → appearance`）、`frontProxyText()`、`rulesPortSummary()`、`globalNodeName()`、`routeOverview()`（四格 + action）、`quickLinks()`。全部纯函数，组件只渲染。
+  2. `SettingsDialog.vue`：删掉 `subscribe` 页签，在「运行与界面」下新增「订阅下载 → 下载 User-Agent」分区（提示"每条订阅可在订阅管理里单独覆盖"）；打开时 `tab = settingsTab(ui.settingsInitialTab)`（两处）；「前置与网络」的搬家提示改成状态摘要条（局域网 / 起始端口 / 全局节点端口 / 本机回环免密）+「去网络设置改这几项」按钮；日志区加「查看实时日志」按钮；`blankSettings()` 补 `allowLanAnonymous` / `lanAuthExemptLoopback` / `globalNodePort` 默认值（摘要条要用）。
+  3. `jumpToPanel(view)`：先 `ui.settingsDialog = false` 再置 `ui.bottomPanelView` —— 设置弹窗是 `append-to-body` 模态浮层，不关掉就会把底部栏整块盖住。
+  4. `NetworkView.vue`：顶部加「当前路由总览」四格（模式格点击=开关系统代理、全局节点格点击=在列表里选中它、前置格=打开设置前置页、端口格=滚到端口路由表）+「快捷直达」三枚按钮（前置代理摘要 / 域名分流状态 / 更多设置）；`front` 通过 `api.getFront()` 拉一次。
+  5. `BottomPanel.vue`：日志工具栏加「日志策略」按钮（→ 设置 `appearance`）；`SiteTestView.vue` 工具栏加「测试参数」按钮（→ 设置 `test`）。
+  6. 测试：`tests/overview.test.mjs` 8 条（页签映射、前置摘要四态、分流摘要四态、全局节点名、总览四格取值与动作、分流模式、空态、快捷栏摘要）。
+- **踩过的坑**：
+  1. **`store.selectOnly` 不存在**：store 只有 `selectRow(node, ev)`（第二个参数是 Ctrl/Shift 修饰），传 `null` 就是纯单选 —— 不能凭印象调用不存在的 action，否则点"全局节点"那格静默无反应。
+  2. **`settingsInitialTab` 是"一次性意向"**：打开时读完立刻清空；`subscribe` 若不做映射，合并页签后会落到第一页（用户看到的是前置代理），所以映射必须放在**读的那一刻**而不是保存时。
+  3. **摘要条读 `form.*`**：`blankSettings()` 原本没有 `globalNodePort` 与两个免密开关，摘要会显示空白 —— 补默认值而不是在模板里写 `||` 兜底（后者会让"真的是 0"也变成占位文案）。
+  4. **`GLOBAL_NODE_PORT_OFF` 变成僵尸导入**：上一轮改过取值来源后它就不再被用，留着会误导后来者以为还有一处"0 等于关闭"的判据。
+- **备注**：
+  - 关联提交：`refactor(ui): 设置页页签收敛与双向直达，网络设置新增路由总览卡`（COMMIT_HISTORY 第 100 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **340/340**（新增 8 条），Go 15 包全 ok。
+  - 真实 `data\config.json` 零改动：SHA256 仍为 `E670B85E…C1F31`。
+  - 为 T2.5 铺路的关键结论：后端**允许** `listenPort == 0`（`Validate` 对"未分配且未激活"直接跳过端口校验，`UpdateNode` 走同一条校验），唯一挡路的是 `NodeDialog` 的 `required` 与"激活时未分配"的报错文案。
