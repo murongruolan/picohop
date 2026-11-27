@@ -46,8 +46,22 @@ if (-not (Test-Path 'dist/.keep' -PathType Leaf)) {
     Write-Warning 'vite 构建收尾没有留下 dist/.keep（keepDistPlaceholder 插件没生效？）；本次由 check.ps1 兜底补回，插件应当自己完成这件事'
 }
 New-Item -ItemType File -Force (Join-Path $PSScriptRoot '..\desktop\frontend\dist\.keep') | Out-Null
+Write-Host '[check] 前端单测（vitest，npm test）…'
+# 【为什么必须并入这道门禁】`npm test` 一直是"手动跑"的既有缺口：314 条前端单测
+# （覆盖菜单定位纯函数、底栏状态机、夹具契约等）不在 check.ps1 里，谁忘了跑谁就可能
+# 带着红提交。与 go test 同一条纪律：**先取退出码，再看输出**（管道会吞掉退出码）。
+#
+# 顺序放在 vite build 之后：单测里有夹具契约（tests/fixtures/*.mjs）与构建产物断言，
+# 构建先过能让失败原因更干净（"构建就坏了"与"单测逻辑坏了"不会混在一起）。
+#
+# 【为什么用 & 调 npm 而不是 npm.cmd】pwsh 下 npm 是 npm.cmd 的 shim，`& npm test`
+# 走 PATHEXT 解析，和终端里手敲完全一致；写死 npm.cmd 会让"终端能跑、脚本跑不了"
+# 这类环境差异重新出现。
+& npm test 2>&1 | Select-Object -Last 8 | Out-Host
+$feTestCode = $LASTEXITCODE
 Pop-Location
 if ($feCode -ne 0) { $failed += '前端构建失败' }
+if ($feTestCode -ne 0) { $failed += '前端单测未全绿（npm test，见上方 vitest 输出）' }
 
 Write-Host '[check] go test（全部包）…'
 # 不再带 with_utls / with_quic：那是内嵌 sing-box 的标签，已随 sing-box 摘除
@@ -62,4 +76,4 @@ if ($failed.Count) {
   exit 1
 }
 Write-Host ''
-Write-Host '[check] ✅ 全部通过（gofmt / 前端构建 / go vet / go test）' -ForegroundColor Green
+Write-Host '[check] ✅ 全部通过（gofmt / 前端构建 / 前端单测 / go vet / go test）' -ForegroundColor Green

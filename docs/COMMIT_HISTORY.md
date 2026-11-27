@@ -105,6 +105,7 @@
 | 094 | `docs(devlog): 建立开发日志规范并补记 T1.1.1 接手基线分析` | 2026-11-28 | 接手开发者（豆包-DeepSeek-V4.1-Flash）新增 `docs/devlog.md`：三级结构（大阶段/小阶段/具体任务）+ 每任务六项（执行人/时间/任务需求/执行过程/踩过的坑/备注），并把"每个任务独立提交、提交与文档双向登记"写进规范；同时补记 T1.1.1 接手基线分析（go build 通过、npm test 290 条中 4 条因夹具误删失败）。**本地提交，未推送** | [详情](#094) |
 | 095 | `chore(branch): 建立开发分支 feat/ux-refine，主分支只读待验收` | 2026-11-28 | 按主人要求两位开发者不在 `main` 直接改：从 `ec1c8de` 切出 `feat/ux-refine`，全部任务完成后由主人验收再合并。同时把 `docs/devlog.md`、`docs/COMMIT_HISTORY.md` 用 `git add -f` 强制纳入跟踪（`docs/` 原本被 gitignore 排除），以便回滚与追溯；未改 gitignore 规则。**本地提交，未推送** | [详情](#095) |
 | 096 | `docs(survey): 基线恢复并完成 5 项完善与 LAN Bug 的只读源码摸底` | 2026-11-28 | 恢复 4 个被误删的前端测试夹具，建立全绿基线（`npm test` 314/314、`check.ps1` exit 0，UDP 用例取证为环境偶发）；只读定位 allowLan fail-closed 唯一拦截点、本机亦需账密的双路径证据、超长节点列表根因（`noAuthNames` 无 active 过滤）、全局/分流端口静默失败、右键菜单既有夹取实现、端口未分配唯一缺口（对话框强制 required）、局域网 IP 接口缺失；产出摸底报告交 Gemini。**无业务代码改动，本地提交，未推送** | [详情](#096) |
+| 097 | `chore(ci): 前端单测并入 check.ps1 门禁` | 2026-11-28 | `scripts/check.ps1` 在 vite 构建之后新增 `npm test`（先取退出码再 Pop-Location，失败即进 `$failed`），把 314 条前端单测正式纳入红绿门禁；同步 README 两处门禁说明。实跑 vitest 314/314、go test 15 包全绿。**本地提交，未推送** | [详情](#097) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -5754,3 +5755,40 @@ Element Plus 会给**第一个自定义列**的 `.cell` 里塞 `el-table__indent
   后续可考虑给该用例加重试或独立超时标记。
 - 摸底报告里的 5 个待拍板项（右键复现三要素、匿名方案 A/B、回环是否豁免、置未分配时是否自动停用、
   `npm test` 是否进门禁）尚未与主人/Gemini 对齐。
+
+## 097
+
+**commit**: `chore(ci): 前端单测并入 check.ps1 门禁`
+
+### 做了什么
+
+1. `scripts/check.ps1`：在 `Push-Location 'desktop/frontend'` 段内、`npm run build` 之后执行
+   `& npm test`，**先取 `$LASTEXITCODE` 再 `Pop-Location`**，失败追加
+   `'前端单测未全绿（npm test，见上方 vitest 输出）'`。
+2. 成功末行改为 `gofmt / 前端构建 / 前端单测 / go vet / go test`。
+3. `README.md`：环境段与测试段两处门禁描述同步（`npm run build` + `npm test`）。
+
+### 为什么这么改
+
+314 条前端单测长期是"手动跑"的缺口——覆盖 `menuplace.js` 定位纯函数、底栏状态机、
+夹具契约这类**后端测试碰不到**的纯前端逻辑。不进红绿门禁，就等于"谁忘了跑谁带红提交"，
+而这轮要连续改 `NetworkView.vue`、`Notifications.vue`、`NodeDialog.vue`，恰好全是前端。
+
+### 关键取舍
+
+- **`& npm test` 而非 `npm.cmd`**：走 PATHEXT，和终端手敲一致。
+- **放在 vite build 之后**：单测里有构建产物相关断言，构建先坏就不会混成"单测逻辑坏了"。
+- **打印只取最后 8 行**：`npm test` 的 TAP 输出很长，门禁里要的是结论（`# pass/# fail`）。
+
+### 验证方式
+
+- `.\scripts\check.ps1`：vitest `# tests 314 / # pass 314 / # fail 0`；go test
+  `cmd/picohop`、`desktop`、`internal/{app,config,engine,ports,proxy,qrscan,share,subscribe,tester,wgproxy}` 全 ok；
+  末行 `[check] ✅ 全部通过`，退出码 0。
+- 故意制造失败路径未实跑（会污染门禁记录）；逻辑与既有 `go test` 分支同构（先取码后判）。
+
+### 已知遗留
+
+- 主人新下的"`go test -c -o .cache\picohop_test.exe` 固定产物"纪律，**未套用到门禁的
+  `go test ./...`**。逐包改造有"复用同一路径导致跑到陈旧二进制"的假绿风险（必须先删再编译），
+  需要单独评估；本轮只保证手动网络取证（udpprobe 之类）走固定产物。

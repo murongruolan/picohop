@@ -93,7 +93,7 @@ PicoHop 的做法是：一个出口一个本地端口，也可配置进走一个
 - Windows 10 / 11 x64。界面是 Wails + Vue，依赖系统里的 **WebView2** 运行时
   （Win11 自带；Win10 可能需要装一次）。
 - Go **1.25**（`go.mod` 里写的是 `go 1.25.5`）。
-- Node + pnpm/npm，只有构建前端时需要。`scripts/check.ps1` 里调的是 `npm run build`。
+- Node + pnpm/npm，只有构建前端时需要。`scripts/check.ps1` 里调的是 `npm run build` 与 `npm test`。
 
 ## 构建
 
@@ -131,7 +131,7 @@ picohop wgkey               # 生成 WireGuard 密钥对
 ## 测试
 
 ```powershell
-.\scripts\check.ps1         # 门禁：gofmt + go vet + 前端构建 + go test ./...
+.\scripts\check.ps1         # 门禁：gofmt + go vet + 前端构建 + 前端单测(npm test) + go test ./...
 .\scripts\lint.ps1          # gofmt + go vet + 配置校验 + 内核自检
 .\scripts\test_e2e.ps1      # 端到端：经本地端口用 SOCKS5 / HTTP 取出口 IP，和前置对比
 .\scripts\test_wg.ps1       # WireGuard 出口专项

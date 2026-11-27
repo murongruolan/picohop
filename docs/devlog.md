@@ -157,3 +157,38 @@
   - 摸底结论对主人的 5 项有两条"预期修正"：完善 2 已有成熟实现（需复现而非重写）；
     完善 3 后端与右键都已支持，只差对话框放开 0。这两条能省掉一整轮无效改动。
 
+# 阶段二：UX 完善与 LAN 修复（T2.x）
+
+## 2.1 门禁加固
+
+### 任务 T2.1 将前端单测并入 `scripts/check.ps1`
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28 04:05（北京时间）
+- **任务需求**：猫猫（Gemini）拍板"立即把 314 条前端单测并入红绿门禁，彻底封死历史缺口"。
+  要求：在 `check.ps1` 的前端检查段加 `npm test`，注意切目录/还原目录与 `$LASTEXITCODE`
+  失败即退出；跑通并打印 314/314；同步更新涉及门禁说明的文档；原子提交 + 双文档登记。
+- **执行过程**：
+  1. 在 `scripts/check.ps1` 的 `Push-Location 'desktop/frontend'` 段内、`npm run build` 之后
+     插入 `& npm test 2>&1 | Select-Object -Last 8 | Out-Host`，**先取 `$LASTEXITCODE`
+     再 `Pop-Location`**（管道会吞退出码，这是本文件头注释里记过的老坑）。
+  2. 失败清单新增 `'前端单测未全绿（npm test，见上方 vitest 输出）'`；成功行改成
+     `gofmt / 前端构建 / 前端单测 / go vet / go test`。
+  3. 同步 `README.md` 两处：环境段（"调的是 `npm run build` 与 `npm test`"）与测试段门禁说明。
+  4. 实跑 `.\scripts\check.ps1`：vitest `# pass 314 / # fail 0`，随后 go test 15 个包全 ok，
+     末行 `[check] ✅ 全部通过（gofmt / 前端构建 / 前端单测 / go vet / go test）`，exit 0。
+- **踩过的坑**：
+  1. **`npm test` 的输出是 TAP 风格（`# pass 314`），不是 vite 的 `Tests 314 passed`**：
+     判据只能是退出码 + `# fail 0`，别去 grep "passed"，否则永远匹配不上。
+  2. **顺序放在 vite build 之后**：前端单测里有夹具契约与 `dist/.keep` 相关断言，
+     构建先过能把"构建坏"与"单测逻辑坏"两类失败分开。
+  3. **`& npm test` 而不是 `npm.cmd`**：pwsh 下 npm 是 shim，`&` 走 PATHEXT 与手敲一致；
+     写死 `.cmd` 会引入"终端能跑、脚本跑不了"的环境差异。
+- **备注**：
+  - **关联提交**：`chore(ci): 前端单测并入 check.ps1 门禁`（COMMIT_HISTORY 第 097 条）。
+  - 主人的防弹窗纪律（`go test -c -o .cache\picohop_test.exe`）本轮**未套用到 check.ps1 的
+    `go test ./...`**：那需要逐包编译到固定路径 + 逐包切目录执行，且同一路径复用存在
+    "上一条包没产出 exe、跑到上上个包的陈旧二进制"的假绿风险（需先删文件再编译）。
+    本轮先记进口径，取证类单跑（udpprobe 等）已按纪律改为固定产物，门禁改造待单独评估。
+  - 现在"忘了跑前端单测"不再可能：门禁不绿就不许提交。
+
