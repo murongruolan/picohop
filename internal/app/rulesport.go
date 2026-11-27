@@ -422,12 +422,14 @@ func (a *App) reconcileRulesPortOnce() (retry bool) {
 	// 【为什么空闲超时直接读 a.cfg.Settings 而不是调 a.Settings()】此刻持有的是
 	// **写锁**，再进去拿一次读锁虽然 Go 允许，但"在写锁里又拿一次同一把锁"是
 	// 一类将来很容易演变成自锁死的写法。已经有这份配置在手，就直接用它。
-	srv, err := proxy.NewRoutedServer(
+	srv, err := proxy.NewRoutedServerWithOptions(
 		node,
 		config.Front{Type: config.FrontTypeDirect},
 		a.cfg.Settings.IdleTimeout(),
 		a,
 		a.logfFor(rulePortName),
+		// 此刻持有写锁：直接用手里这份配置换算，别调 a.proxyOptions()（那会再拿一次锁）。
+		proxyOptionsFrom(a.cfg.Settings),
 	)
 	if err != nil {
 		a.Logf("⚠️ 分流端口 %d 启动失败：%v", spec.Port, err)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,16 @@ type Handler struct {
 	AllowUDP bool
 	Stats    *Stats
 	Logf     func(format string, args ...any)
+
+	// ExemptLoopback 为真时，来自回环（127.0.0.1/::1）的连接跳过账密校验。
+	//
+	// 【为什么要这个开关】Windows 系统代理写在注册表里，只有 host:port，
+	// **没有地方放账号密码**：节点一旦配了本地端口鉴权，本机系统代理立刻不可用，
+	// 而且不是"用户忘了填"，是根本填不了。这个开关就是给这种场景的出口，
+	// 由用户在界面显式打开（默认关）。
+	//
+	// 【只影响回环】判断在每条连接上做（isLoopbackConn），非回环来源永远照旧校验。
+	ExemptLoopback bool
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -134,10 +145,47 @@ func (h *Handler) ServeClient(client net.Conn) {
 	h.serveHTTP(client, br)
 }
 
+// hasSocksMethod 判断客户端的 greeting 方法列表里有没有某一种。
+func hasSocksMethod(methods []byte, want byte) bool {
+	for _, m := range methods {
+		if m == want {
+			return true
+		}
+	}
+	return false
+}
+
+// isLoopbackConn 判断这条**已建立的连接**是不是来自本机回环。
+//
+// 【为什么按 RemoteAddr 判，而不是按监听地址】"监听在 0.0.0.0"不等于"这条连接
+// 来自局域网"：同一次监听既服务本机软件/系统代理，也服务局域网设备。免密必须
+// 落在"来源"上，落错到"监听地址"上就等于整个局域网免密。
+//
+// 【为什么用 netip 而不是 net.IP.IsLoopback】net.IP 的 16 字节表示有 v4-in-v6
+// 两种写法（::ffff:127.0.0.1），而 netip.Addr.IsLoopback 对 127.0.0.0/8 与 ::1
+// 的判定是明确的；解析失败一律按"不是回环"处理（fail-closed）。
+func isLoopbackConn(c net.Conn) bool {
+	if c == nil {
+		return false
+	}
+	ra := c.RemoteAddr()
+	if ra == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(ra.String())
+	if err != nil {
+		host = ra.String()
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return false
+	}
+	return addr.IsLoopback()
+}
+
 // ------------------------------------------------------------------
 // SOCKS5 服务端
 // ------------------------------------------------------------------
-
 func (h *Handler) serveSOCKS5(client net.Conn, br *bufio.Reader) {
 	// --- 方法协商 ---
 	head := make([]byte, 2)
@@ -157,7 +205,25 @@ func (h *Handler) serveSOCKS5(client net.Conn, br *bufio.Reader) {
 	}
 
 	want := byte(authNone)
-	if h.Listen != nil {
+	switch {
+	case h.Listen == nil:
+		// 没配账密：无论开关如何都是 NoAuth（行为与改动前一致）。
+		want = authNone
+	case h.ExemptLoopback && isLoopbackConn(client):
+		// 【本机免密，但不能误伤已经填了账密的客户端】
+		// 常见客户端（curl、浏览器扩展、系统代理）在 greeting 里会同时发 0x00 与 0x02；
+		// 只认 0x00 的那部分客户端本来就能连；只发 0x02 的老客户端仍然按它自己选的走
+		// RFC1929 校验 —— 它既然带了账密，就继续校，不会因为"本机免密"反而连不上。
+		switch {
+		case hasSocksMethod(methods, authNone):
+			want = authNone
+		case hasSocksMethod(methods, authUserPass):
+			want = authUserPass
+		default:
+			// 两个都没有：保持 authNone，下面 supported 判定会回 0xFF。
+			want = authNone
+		}
+	default:
 		want = authUserPass
 	}
 	supported := false
@@ -573,10 +639,19 @@ func (h *Handler) serveHTTP(client net.Conn, br *bufio.Reader) {
 		h.fail("HTTP 请求头解析失败: %v", err)
 		return
 	}
-	if h.Listen != nil && !h.checkProxyAuth(head) {
-		h.fail("HTTP 客户端鉴权失败")
-		writeHTTPStatus(client, 407, "Proxy Authentication Required")
-		return
+	if h.Listen != nil {
+		if h.ExemptLoopback && isLoopbackConn(client) {
+			// 【回环免密放行，但先把凭据头剥掉】免密意味着这条连接没有被验证过，
+			// 它带来的 Proxy-Authorization 可能是任意伪造值；原样转发给上游就是
+			// 把本机可能存在的凭据/伪造串漏出去。httpForward 的逐跳清理里本来就
+			// 会丢这个头，这里显式再删一次，是为了让"免密"这条路径独立成立，
+			// 不依赖下游另一个函数有没有记得清。
+			head.Del("Proxy-Authorization")
+		} else if !h.checkProxyAuth(head) {
+			h.fail("HTTP 客户端鉴权失败")
+			writeHTTPStatus(client, 407, "Proxy Authentication Required")
+			return
+		}
 	}
 
 	if strings.EqualFold(head.method, "CONNECT") {

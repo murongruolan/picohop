@@ -501,6 +501,24 @@ func (a *App) SetSettings(s config.Settings) error {
 	return nil
 }
 
+// proxyOptions 把全局设置里的两个"运行时安全策略"换算成 proxy.Options。
+//
+// 【为什么不把这两项塞进 config.Node】Node 是用户的持久化资产（会写进
+// data\config.json、会随分享链接导入导出），而这两个开关是"这台机器上这一轮
+// 进程怎么放行"的策略，与节点本身无关。所以只在构造监听器时传进去。
+func (a *App) proxyOptions() proxy.Options {
+	return proxyOptionsFrom(a.Settings())
+}
+
+// proxyOptionsFrom 是给"已经持有配置、不能再拿锁"的调用点用的纯函数版本
+// （例如 rulesport 的 reconcile：那里持有写锁）。
+func proxyOptionsFrom(s config.Settings) proxy.Options {
+	return proxy.Options{
+		AllowLanAnonymous: s.AllowLanAnonymous,
+		ExemptLoopback:    s.LanAuthExemptLoopback,
+	}
+}
+
 // syncGlobalNodePort 是「全局节点端口」在**后台**做一次状态对齐（见 globalport.go）。
 //
 // 【为什么放到 goroutine 里】起一个监听器要建出口链路（重协议节点会在这里握手、

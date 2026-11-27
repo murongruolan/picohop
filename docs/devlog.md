@@ -192,3 +192,44 @@
     本轮先记进口径，取证类单跑（udpprobe 等）已按纪律改为固定产物，门禁改造待单独评估。
   - 现在"忘了跑前端单测"不再可能：门禁不绿就不许提交。
 
+## 2.2 LAN 核心 Bug 根治
+
+### 任务 T2.2 告警口径/端口诊断 + 允许局域网免密 + 本机回环免密
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28 06:40（北京时间）
+- **任务需求**（猫猫拍板，主人授权）：
+  1. 核心 Bug：告警只点名"已激活且缺鉴权"的节点；全局节点端口 / 分流端口的启动失败纳入同一诊断区，不再静默；告警与通知正文加 `max-height` + 滚动，杜绝撑爆面板；
+  2. 完善 4：新增 `AllowLanAnonymous`（默认 false，显式打开才允许"非回环 + 无鉴权"构造），已配账密节点仍照旧鉴权；
+  3. 回环免密：新增 `LanAuthExemptLoopback`（默认 false），开启后 SOCKS5 优先选 0x00、只发 0x02 的客户端仍走账密、HTTP 跳过 407 并剥掉 `Proxy-Authorization`；
+  4. 两个开关必须通过**运行时 Options** 贯通到节点端口 / 全局端口 / 分流端口三处构造点，不污染 `config.Node`；
+  5. 前端：两个新开关（免密要二次确认 + 常驻警示）、三行监听诊断、新开关参与脏检测与保存；单测覆盖。
+- **执行过程**：
+  1. `internal/config`：`Settings` 增 `AllowLanAnonymous`、`LanAuthExemptLoopback`（均 `omitempty`，默认 false）。
+  2. `internal/proxy`：
+     - 新增 `Options{AllowLanAnonymous, ExemptLoopback}`；`NewServer` 保留为 `Options{}` 的薄包装（既有调用点/测试零改动），新增 `NewServerWithOptions`；
+     - 拦截判据改为 `!IsLoopbackListenHost(host) && !node.HasListenAuth() && !opts.AllowLanAnonymous`，报错文案补上"或在「网络设置」里显式打开「允许局域网免密访问」"；
+     - `Handler` 增 `ExemptLoopback bool`；新增 `isLoopbackConn(conn)`（`net.SplitHostPort` + `netip.ParseAddr.IsLoopback`，解析失败一律按非回环）；
+     - SOCKS5 方法协商：`Listen != nil && ExemptLoopback && isLoopbackConn` 时优先 0x00，客户端只发 0x02 则仍走 RFC1929；HTTP：免密时跳过 407 且 `head.Del("Proxy-Authorization")`；
+     - `NewRoutedServer` 同样保留包装版，新增 `NewRoutedServerWithOptions`。
+  3. `internal/app`：`proxyOptions()` / `proxyOptionsFrom(settings)` 两个换算函数；`nodes.go`、`globalport.go`、`rulesport.go` 三处构造点全部改走 WithOptions。`rulesport` 里持有写锁，用 `proxyOptionsFrom(a.cfg.Settings)`（不重新拿锁）。
+  4. 前端：新增 `src/lanview.mjs`（blockedNames / inactiveUnauthCount / lanAlert / portDiagnostics / formFromSettings / isDirty / settingsFromForm / loopbackHintVisible），组件 `NetworkView.vue` 只渲染；
+     - 两个新开关：免密走 `ElMessageBox.confirm` 二次确认（取消即保持关闭），开启态由 `lanAlert` 直接转成红色安全降级提示；
+     - 「监听状态」三行诊断（节点端口 / 全局节点端口 / 分流端口），显示 `running` 或后端 `error`；
+     - 告警正文 `max-height:150px; overflow-y:auto`；`Notifications.vue` 正文 `max-height:180px; overflow-y:auto`。
+  5. 测试：`internal/proxy/lan_auth_options_test.go`（构造放行/拒绝、isLoopbackConn 表驱动、SOCKS5 免密三态、HTTP 407/非 407）、`internal/app/lan_auth_options_test.go`（设置→Options 接线、匿名是 opt-in）、`internal/config/lan_auth_options_test.go`（默认 false + JSON omitempty + 老配置回读）、前端 `tests/lanview.test.mjs`（11 条）。
+- **踩过的坑**：
+  1. **`Nice` 包装不能反着来**：必须"旧签名 = 新签名的薄包装"，否则 20 多个既有 `NewServer` 测试与 3 个调用点全要改签名，改动面翻几倍且容易漏。
+  2. **`rulesport` 持有写锁**：那里若调 `a.proxyOptions()`（内部 `Settings()` 再拿读锁），就是"写锁里再拿同一把锁" —— 现写法在 Go 里不一定立刻死锁，但属于将来必炸的形态，所以单独给了 `proxyOptionsFrom(settings)` 纯函数版。
+  3. **SOCKS5 免密不能简单"有 0x00 就选 0x00"**：只发 0x02 的老客户端（已经填了账密的系统代理/浏览器扩展）会因此被拒绝（0xFF），从"本机不通"变成"本机更不通"；所以只发 0x02 时仍按它选的走 RFC1929。
+  4. **分流端口的真实现状（要报给猫猫做 T2.3 决策）**：`rulesport.go` 的虚拟节点（`rulePortVirtualNodeID`）**没有任何鉴权字段**，`ListenUsername/Password` 恒为空 → `Handler.Listen == nil` → SOCKS5 永远协商 0x00、HTTP 从不看 `Proxy-Authorization`。也就是说：
+     - 局域网关着时它只听 127.0.0.1，匿名无害；
+     - **局域网打开且没开匿名时，它一定被 `NewServer` 的审查 #22 拦下**（这就是之前"静默起不来"的那一半）；开了匿名才能起来，但起来就是**整段匿名**，没有"只回环"或"可选账密"的中间档。
+  5. **没有真绑 0.0.0.0 做用例**：那会弹 Windows 防火墙授权窗（主人明令避免）。判据在构造层（放行/拒绝）与连接层（回环来源）已完全可证，三条 WithOptions 构造点由 `proxyOptions` 单测 + 代码路径覆盖。
+- **备注**：
+  - **关联提交**：`fix(lan): 告警口径与端口诊断收敛，新增允许匿名与回环免密`（COMMIT_HISTORY 第 098 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **325/325**（新增 11 条），Go 15 个包全 ok（`internal/app` 44s、`internal/proxy` 12.7s）。
+  - 语义边界：`AllowLanAnonymous` 只放开"拦截"，**不取消鉴权**（有账密的节点仍校验）；`LanAuthExemptLoopback` 只影响来源为回环的连接，局域网设备永远要账密。
+  - 未做（按猫猫的拆分留给后续）：`GetLanInfo` / 连接指南（T2.3）、设置页收敛（T2.4）、NodeDialog 端口 0（T2.5）、右键菜单排雷（T2.6）。
+  - 已知遗留：`rulesport` 的"无鉴权"现状需要 T2.3 决定是否加"可选账密 / 仅回环"档；`npm test` 已进门禁，但 `go test ./...` 仍走随机临时产物（防弹窗纪律的逐包改造待评估）。
+

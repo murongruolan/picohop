@@ -87,6 +87,14 @@ const icons = {
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
+  /* 【为什么要 max-height + 滚动】批量激活失败这类通知会把几十个节点名
+     拼成一条多行正文（internal/app/nodes.go 的 "部分节点激活失败"），
+     而通知栈固定在 top:60px、没有高度约束 —— 正文一长就向下溢出窗口
+     下缘被切成半截（主人报的"提醒内容太长看不到"）。这里让单条正文自己滚，
+     标题与关闭按钮始终可见。 */
+  max-height: 180px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 .cp-notify-close {
   flex: 0 0 auto;

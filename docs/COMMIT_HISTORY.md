@@ -106,6 +106,7 @@
 | 095 | `chore(branch): 建立开发分支 feat/ux-refine，主分支只读待验收` | 2026-11-28 | 按主人要求两位开发者不在 `main` 直接改：从 `ec1c8de` 切出 `feat/ux-refine`，全部任务完成后由主人验收再合并。同时把 `docs/devlog.md`、`docs/COMMIT_HISTORY.md` 用 `git add -f` 强制纳入跟踪（`docs/` 原本被 gitignore 排除），以便回滚与追溯；未改 gitignore 规则。**本地提交，未推送** | [详情](#095) |
 | 096 | `docs(survey): 基线恢复并完成 5 项完善与 LAN Bug 的只读源码摸底` | 2026-11-28 | 恢复 4 个被误删的前端测试夹具，建立全绿基线（`npm test` 314/314、`check.ps1` exit 0，UDP 用例取证为环境偶发）；只读定位 allowLan fail-closed 唯一拦截点、本机亦需账密的双路径证据、超长节点列表根因（`noAuthNames` 无 active 过滤）、全局/分流端口静默失败、右键菜单既有夹取实现、端口未分配唯一缺口（对话框强制 required）、局域网 IP 接口缺失；产出摸底报告交 Gemini。**无业务代码改动，本地提交，未推送** | [详情](#096) |
 | 097 | `chore(ci): 前端单测并入 check.ps1 门禁` | 2026-11-28 | `scripts/check.ps1` 在 vite 构建之后新增 `npm test`（先取退出码再 Pop-Location，失败即进 `$failed`），把 314 条前端单测正式纳入红绿门禁；同步 README 两处门禁说明。实跑 vitest 314/314、go test 15 包全绿。**本地提交，未推送** | [详情](#097) |
+| 098 | `fix(lan): 告警口径与端口诊断收敛，新增允许匿名与回环免密` | 2026-11-28 | LAN 核心 Bug 收口：`Settings` 新增 `AllowLanAnonymous` / `LanAuthExemptLoopback`（默认 false、omitempty），`proxy.Options` 贯通节点/全局/分流三个构造点；`Handler` 回环免密（SOCKS5 优先 0x00、仅 0x02 仍校验、HTTP 跳 407 并剥凭据头）；前端告警只点名已激活阻塞节点、未激活折叠、新增三行监听诊断与两个开关（免密二次确认），告警与通知正文加滚动上限。前端 325/325、Go 全绿。**本地提交，未推送** | [详情](#098) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -5792,3 +5793,64 @@ Element Plus 会给**第一个自定义列**的 `.cell` 里塞 `el-table__indent
 - 主人新下的"`go test -c -o .cache\picohop_test.exe` 固定产物"纪律，**未套用到门禁的
   `go test ./...`**。逐包改造有"复用同一路径导致跑到陈旧二进制"的假绿风险（必须先删再编译），
   需要单独评估；本轮只保证手动网络取证（udpprobe 之类）走固定产物。
+
+## 098
+
+**commit**: `fix(lan): 告警口径与端口诊断收敛，新增允许匿名与回环免密`
+
+### 做了什么
+
+1. **config**：`Settings` 增 `AllowLanAnonymous`（`allowLanAnonymous,omitempty`）与
+   `LanAuthExemptLoopback`（`lanAuthExemptLoopback,omitempty`），默认 false。
+2. **proxy**：
+   - 新增 `Options{AllowLanAnonymous, ExemptLoopback}` 与 `NewServerWithOptions`；
+     `NewServer` 变成 `Options{}` 的薄包装（既有调用点与 20+ 测试零改动）。
+   - 拦截判据：`!IsLoopbackListenHost(host) && !node.HasListenAuth() && !opts.AllowLanAnonymous`。
+   - `Handler.ExemptLoopback` + `isLoopbackConn()`（netip，解析失败按非回环）。
+   - SOCKS5：免密时**优先 0x00**；客户端只发 0x02 时仍走 RFC1929（不误伤已填账密的老客户端）。
+   - HTTP：免密时跳 407，并 `head.Del("Proxy-Authorization")`（防止伪造/本机凭据外泄）。
+   - `NewRoutedServer` 同样保留包装，新增 `NewRoutedServerWithOptions`。
+3. **app**：`proxyOptions()` / `proxyOptionsFrom(settings)`；`nodes.go`、`globalport.go`、
+   `rulesport.go` 三处构造点全部改走 WithOptions（`rulesport` 持写锁，用纯函数版）。
+4. **前端**：新增 `src/lanview.mjs`（8 个纯函数）；`NetworkView.vue` 重写为
+   「三行监听诊断 + 两个新开关 + 可滚动告警」；`Notifications.vue` 正文加滚动上限。
+5. **测试**：proxy 4 组（构造放行/拒绝、来源判定表、SOCKS5 三态、HTTP 407/非 407）、
+   app 2 条（设置→Options 接线、匿名是 opt-in）、config 1 条（默认 false + JSON + 老配置回读）、
+   前端 11 条（lanview）。
+
+### 为什么这么改
+
+主人报的两件事其实是**三条**叠加：
+- 告警把**全部**未配鉴权节点（含几百个未激活订阅节点）点名 → 正文超长被截断；
+- `globalport.go` / `rulesport.go` 在 AllowLan 下缺鉴权时**静默起不来**，只写日志与 status，
+  不进任何面向用户的提示 → 用户以为"开不了局域网"，真正坏的是别的口；
+- 节点配了账密后本机（含 Windows 系统代理）也必须带账密，而系统代理**根本填不了**账密
+  → "本机也不通"。
+
+所以分别用"口径收紧 + 诊断合并 + 两个显式开关"治，而不是放宽审查 #22 的默认。
+
+### 关键取舍
+
+- **匿名是 opt-in，不是默认**：`AllowLanAnonymous=false` 时行为与改动前逐字节一致；
+  打开后也只放开拦截，有账密的节点仍校验（两种用法可混用）。
+- **回环免密按"连接来源"判，不按"监听地址"判**：0.0.0.0 上的连接可能来自本机也可能来自
+  邻居，按监听地址判会把整个局域网免密。
+- **只发 0x02 的客户端仍校验**：否则"本机免密"会把已经填了账密的软件从"能连"变成"连不上"。
+- **不在测试里真绑 0.0.0.0**：会弹 Windows 防火墙窗（主人明令避免）；判据在构造层与连接层已可证。
+
+### 验证方式
+
+- `.\scripts\check.ps1`：gofmt / vet / vite build / **npm test 325/325** / `go test ./...` 全 ok，
+  末行 `[check] ✅ 全部通过`，exit 0。
+- `go test -run 'TestNewServerAllowLanAnonymous|TestIsLoopbackConn|TestSocksLoopbackExempt|TestHTTPLoopbackExempt' ./internal/proxy`：通过。
+- `TestProxyOptionsFollowSettings` / `TestAllowLanAnonymousIsOptIn`（app）、
+  `TestLanAuthOptionsDefaultsAndJSON`（config）：通过。
+
+### 已知遗留（给 T2.3 决策）
+
+- **分流端口本身没有鉴权字段**：`rulesport.go` 用虚拟节点（`rulePortVirtualNodeID`），
+  `ListenUsername/Password` 恒为空 → `Handler.Listen == nil` → SOCKS5 恒 0x00、HTTP 不看
+  `Proxy-Authorization`。现状是"要么只听回环（安全），要么开匿名才起得来（整段匿名）"，
+  没有"仅回环 / 可选账密"的中间档 —— 需要 T2.3 决定是否补。
+- 全局节点端口沿用全局节点的账密：节点没配就同样被拦（现在会显示在诊断区，不再静默）。
+- `go test` 仍是临时产物；防弹窗纪律的逐包固定路径改造待评估。

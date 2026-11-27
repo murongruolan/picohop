@@ -183,6 +183,31 @@ type Settings struct {
 	// 默认 false：只监听回环，既安全，又不会每次启动都弹 Windows 防火墙提示。
 	AllowLan bool `json:"allowLan"`
 
+	// AllowLanAnonymous 为真时，允许「允许局域网」下的节点**不配鉴权**也能启动。
+	//
+	// 【为什么默认 false】审查 #22 的结论是"宁可不启动，也不在局域网上开匿名代理"。
+	// 打开局域网 = 0.0.0.0 = 同网段任何人都能借这台机器出去，流量与额度全算用户的。
+	// 所以默认保持 fail-closed；这一位是用户**显式点开**之后才生效的例外。
+	//
+	// 【它只放开"拦截"，不改变"鉴权"】已配齐账密的节点仍然照旧校验；
+	// 没配的节点变成免密。两者可以共存 —— 这正是"可选是否设账密"的落点。
+	//
+	// omitempty：为假时不写进 config.json，老配置与他人机器上都不会多出这个键。
+	AllowLanAnonymous bool `json:"allowLanAnonymous,omitempty"`
+
+	// LanAuthExemptLoopback 为真时，来自 127.0.0.1/::1 的连接**跳过**账号密码校验。
+	//
+	// 【为什么需要它】Windows 的"系统代理"存在注册表里，格式只有 host:port，
+	// **没有地方填账号密码**。节点一旦配了本地端口鉴权，本机系统代理就直接不可用：
+	// 它不是"用户忘了填"，而是根本没法填。结果就是"开了局域网鉴权，本机反而断流"。
+	//
+	// 【默认 false 的理由】既有语义是"配了账密就一律要认证"，改成默认免密会让
+	// 所有老配置的安全预期悄悄变化（本机上的其它用户/恶意程序也能直接借用）。
+	// 所以做成显式开关，由用户在界面里自己点。
+	//
+	// 非回环来源（真正的局域网设备）**永远**照旧校验，这一位不影响它们。
+	LanAuthExemptLoopback bool `json:"lanAuthExemptLoopback,omitempty"`
+
 	// PortStart 是新增节点时的本地端口起始值。
 	PortStart int `json:"portStart"`
 

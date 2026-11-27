@@ -30,7 +30,28 @@ type Server struct {
 	started  atomic.Bool
 }
 
+// Options 是构造监听器时的**运行时开关**（来自全局 Settings，不进 config.Node）。
+//
+// 【为什么不往 config.Node 里加字段】Node 是用户的持久化资产（会写进
+// data\config.json、会被分享链接导入导出）。把"这一轮进程的安全策略"塞进去，
+// 等于每台机器的 config 里都多出几个与节点本身无关的键，且老配置迁移时
+// 还要判断"这个键是用户设的、还是程序写进去的"。运行时开关只活在这个进程里。
+type Options struct {
+	// AllowLanAnonymous：允许非回环监听 + 无鉴权（用户在界面里显式点开）。
+	AllowLanAnonymous bool
+	// ExemptLoopback：来自回环的连接跳过账号密码校验（本机系统代理没法填账密）。
+	ExemptLoopback bool
+}
+
 // NewServer 构造监听服务（此时尚未绑定端口）。
+//
+// 等价于 NewServerWithOptions(..., Options{}) —— 两个开关都为假时，
+// 行为与加 Options 之前**逐字节一致**（既有调用点与测试不必改）。
+func NewServer(node config.Node, frontCfg config.Front, idle time.Duration, logf func(string, ...any)) (*Server, error) {
+	return NewServerWithOptions(node, frontCfg, idle, logf, Options{})
+}
+
+// NewServerWithOptions 是同名构造函数带运行时开关的版本。
 //
 // idle 是"链路空闲多久自动断开"，由调用方从全局设置
 // Settings.IdleTimeoutSec 换算后传进来（见 config.Settings.IdleTimeout）。
@@ -49,7 +70,7 @@ type Server struct {
 //
 // 唯一的例外是下面那条与 AllowLan 无关的兜底：地址**非回环** = 对局域网开放，
 // 此时必须有本地端口鉴权，否则拒绝构造（审查 #22）。
-func NewServer(node config.Node, frontCfg config.Front, idle time.Duration, logf func(string, ...any)) (*Server, error) {
+func NewServerWithOptions(node config.Node, frontCfg config.Front, idle time.Duration, logf func(string, ...any), opts Options) (*Server, error) {
 	// 【审查 #22：对局域网开放的监听必须配齐鉴权，否则拒绝构造】
 	// 不鉴权（ListenUsername/ListenPassword 都为空 → Handler.Listen == nil）
 	// 的含义是"完全不校验"：SOCKS5 会协商成 0x00（无需认证），HTTP 那条路径
@@ -65,12 +86,16 @@ func NewServer(node config.Node, frontCfg config.Front, idle time.Duration, logf
 	// 理由见那个方法的注释。空 ListenHost 按 Start() 的规则回落到回环，
 	// 所以老调用方（含测试）不受影响。
 	//
+	// opts.AllowLanAnonymous（默认 false）是用户**显式**打开的例外：他自己选了
+	// "允许匿名"，那就放行 —— 但已配齐账密的节点仍然照旧鉴权（下面 auth 那一段
+	// 不受这个开关影响），两种用法可以混在同一份配置里。
+	//
 	// 别再改成"静默拉回回环"或"只在日志里警告"：前者让用户以为局域网已经通了
 	// （比报错更难查），后者等于没修。
-	if host := listenHost(node.ListenHost); !config.IsLoopbackListenHost(host) && !node.HasListenAuth() {
+	if host := listenHost(node.ListenHost); !config.IsLoopbackListenHost(host) && !node.HasListenAuth() && !opts.AllowLanAnonymous {
 		return nil, fmt.Errorf(
 			"监听地址 %s 对局域网开放，但该节点没有配齐本地端口鉴权：局域网内任何人都能匿名借用这台机器上网。"+
-				"请在「编辑节点 → 高级 → 本地端口鉴权」填写用户名和密码，或关闭设置里的「允许局域网」",
+				"请在「编辑节点 → 高级 → 本地端口鉴权」填写用户名和密码，或在「网络设置」里显式打开「允许局域网免密访问」",
 			host)
 	}
 
@@ -104,6 +129,9 @@ func NewServer(node config.Node, frontCfg config.Front, idle time.Duration, logf
 		AllowUDP: true,
 		Stats:    s.stats,
 		Logf:     logf,
+		// 回环免密是"连接级"的判断（见 handler.go 的 isLoopbackConn），
+		// 在构造期只把这个开关搬进 handler，不预判任何来源。
+		ExemptLoopback: opts.ExemptLoopback,
 	}
 	return s, nil
 }
@@ -130,7 +158,17 @@ func idleTimeoutOrDefault(idle time.Duration) time.Duration {
 //
 // router 为 nil 时等价于 NewServer（调用方不必自己判）。
 func NewRoutedServer(node config.Node, frontCfg config.Front, idle time.Duration, router Router, logf func(string, ...any)) (*Server, error) {
-	s, err := NewServer(node, frontCfg, idle, logf)
+	return NewRoutedServerWithOptions(node, frontCfg, idle, router, logf, Options{})
+}
+
+// NewRoutedServerWithOptions 是分流端口带运行时开关的版本（匿名/回环免密）。
+//
+// 【为什么分流端口也要这两个开关】分流端口是一个**独立的监听口**：
+// 打开「允许局域网」后它同样绑 0.0.0.0、同样匿名（虚拟节点没有鉴权字段，
+// 见 rulesport.go）。不给它传开关，就会出现"节点端口能开、分流端口被拒"的
+// 半截状态；反过来，用户显式选了匿名，分流端口也必须跟着放行。
+func NewRoutedServerWithOptions(node config.Node, frontCfg config.Front, idle time.Duration, router Router, logf func(string, ...any), opts Options) (*Server, error) {
+	s, err := NewServerWithOptions(node, frontCfg, idle, logf, opts)
 	if err != nil {
 		return nil, err
 	}

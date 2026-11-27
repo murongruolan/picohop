@@ -417,7 +417,7 @@ func (a *App) newGlobalPortServer(spec globalPortSpec) (*proxy.Server, error) {
 		return nil, err
 	}
 	idle := a.Settings().IdleTimeout()
-	return proxy.NewServer(n, frontCfg, idle, a.logfFor(n.Name))
+	return proxy.NewServerWithOptions(n, frontCfg, idle, a.logfFor(n.Name), a.proxyOptions())
 }
 
 // closeGlobalNodePort 关闭全局节点端口（程序退出时调用）。

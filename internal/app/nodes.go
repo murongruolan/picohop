@@ -1192,7 +1192,7 @@ func (a *App) startNode(id string) error {
 		return fmt.Errorf("%s", st.Message)
 	}
 
-	srv, err := proxy.NewServer(n, frontCfg, idle, a.logfFor(n.Name))
+	srv, err := proxy.NewServerWithOptions(n, frontCfg, idle, a.logfFor(n.Name), a.proxyOptions())
 	if err != nil {
 		a.mu.Lock()
 		a.setErrLocked(id, err.Error())
