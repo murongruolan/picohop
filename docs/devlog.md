@@ -233,3 +233,33 @@
   - 未做（按猫猫的拆分留给后续）：`GetLanInfo` / 连接指南（T2.3）、设置页收敛（T2.4）、NodeDialog 端口 0（T2.5）、右键菜单排雷（T2.6）。
   - 已知遗留：`rulesport` 的"无鉴权"现状需要 T2.3 决定是否加"可选账密 / 仅回环"档；`npm test` 已进门禁，但 `go test ./...` 仍走随机临时产物（防弹窗纪律的逐包改造待评估）。
 
+
+## 2.3 局域网连接指南 + 分流端口可选鉴权 / 仅本机
+
+### 任务 T2.3：`GetLanInfo` + 局域网连接指南 + 分流端口三档补齐
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28（北京时间）
+- **任务需求**：
+  1. 分流端口不再是"要么匿名、要么被拦死"的两极：支持可选账密（`ruleListenUsername` / `ruleListenPassword`）与「仅本机监听」（`rulePortLocalOnly`）。
+  2. 新增 `GetLanInfo()`：多网卡 IPv4 枚举（标出虚拟网卡、推荐一条）+ 三类端口（节点 / 全局 / 分流）的路由与鉴权明细，**不返回明文密码**。
+  3. 前端「网络设置」加"局域网怎么连"指南：一句话讲清"端口 = 出口"、地址条（多网卡下拉 + 一键复制）、端口路由表（端口 / 用途与出口 / 可达范围与鉴权 / 一键复制三段），无端口时空态引导。
+- **执行过程**：
+  1. `internal/config`：`Settings` 增 `RuleListenUsername`、`RuleListenPassword`、`RulePortLocalOnly`（均 `omitempty`）；`Validate` 拦住"账密只填一边"。
+  2. `internal/config/rule.go`：`RulePortHost()` 改为 `LocalOnly > AllowLan > 127.0.0.1` 三级优先；新增 `RulePortHasAuth()`（用户名密码都非空白才算配齐）。
+  3. `internal/app/rulesport.go`：虚拟节点透传 `ListenUsername/Password`；`rulePortDigest` 纳入 `localOnly` 与 `auth=true|user|sha256(password)` —— 改账密或勾「仅本机」都会触发热重建。
+  4. `internal/netutil`：`LanAddress{Iface,IP,IsVirtual,Recommended}`、`virtualIfaceKeywords`（vethernet/hyper-v/wsl/vmware/virtualbox/docker/tailscale/wireguard/zerotier/clash/meta/mihomo/utun/tap/tun/npcap/vpn/bluetooth/bridge 等）、`LanIPv4s()`（FlagUp、排除 loopback 与 169.254/unspecified）排序：推荐 > 物理 > IP 字典序。
+  5. `internal/app/laninfo.go`：`LanEndpoint` / `LanInfo` / `GetLanInfo()`（只列 Active 节点、全局端口若 Enabled、分流端口若 Enabled）；`LanEndpointURL(kind,id,host,scheme)` 由**后端**拼带凭据的连接串（`url.UserPassword`），密码不出快照；`desktop/api_lan.go` 两个包装。
+  6. 前端：`api.js` 加 `getLanInfo` / `lanEndpointURL`；`lanview.mjs` 加 `pickAddress` / `visibleEndpoints` / `endpointBadge` / `hostPortText` / `endpointCopyItems` / `endpointPurpose`，并把 `portDiagnostics` 的第三行扩展为"可为分流端口设置账密，或勾选「仅本机监听」"；`NetworkView.vue` 新增指南块（含空态、防火墙提示、虚拟网卡灰标、复制按钮 loading）；`SettingsDialog.vue` 域名分流区加「仅本机监听」开关 + 用户名/密码（未启用端口或勾了仅本机时禁用输入）。
+  7. 测试：`internal/app/laninfo_test.go`、`internal/netutil/lanaddr_test.go`、`internal/config/ruleport_auth_test.go`；前端 `tests/lanview.test.mjs` 新增 7 条（诊断两条出路、pickAddress、visibleEndpoints、endpointBadge 四象限、连接串拼装、purpose、三字段不被吞）。
+- **踩过的坑**：
+  1. **`a.cfg.NodeByID` 不存在**：配置层只有 `Index(id)`，必须先查下标再取 `Nodes[idx]`（拿不到下标就不能读，避免 `idx=-1` 越界）。
+  2. **密码不能进 `GetLanInfo`**：它整份 JSON 会到 WebView（顺手就能在 DevTools 里看到）。所以带账密的串单独走 `LanEndpointURL` → 前端立刻 `copySensitiveText`（TTL 自动清理），界面只显示用户名与占位。
+  3. **`desktop` 层没有 `errAppNotReady`**：那个 sentinel 在 `api_subscribe.go` 是私有的 `errNoApp`，跨文件用不了；改用 `fmt.Errorf("应用尚未就绪")`，与其余 API 一致。
+  4. **`url.UserPassword` 会替你转义**：用户名/密码里有 `@`、`:`、`/` 时不要自己拼字符串，否则粘贴进客户端会被截断。
+  5. **`HostPortText` 要处理 IPv6**：`::1` 必须加方括号，否则 `::1:10811` 会被解析成别的地址。
+- **备注**：
+  - 关联提交：`feat(lan): 局域网连接指南与端口路由表，分流端口可选鉴权/仅本机`（COMMIT_HISTORY 第 099 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **332/332**（新增 7 条），Go 15 包全 ok。
+  - 真实 `data\config.json` 零改动：SHA256 前后一致 `E670B85E…C1F31`（本轮只跑只读用例与构造层断言，不落盘）。
+  - 分流端口的完整四象限：仅回环+免密（默认，安全）／仅回环+账密（可选）／局域网+账密（需两项配齐）／局域网免密（需全局开匿名）。全局未开 `AllowLan` 时恒绑 `127.0.0.1`。

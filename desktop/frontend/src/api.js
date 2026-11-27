@@ -126,6 +126,10 @@ export const api = {
   getGlobalNodePortStatus: () => call('GetGlobalNodePortStatus'),
   // 「分流端口」（域名分流的规则入口）的运行状态，同样是"没在监听就给出原因"
   getRulesPortStatus: () => call('GetRulesPortStatus'),
+  // 「局域网怎么连」的一次性快照：网卡 IPv4 列表 + 当前可用端口路由表（不含明文密码）
+  getLanInfo: () => call('GetLanInfo'),
+  // 拼一条带凭据的连接串（密码只在后端拼，前端立刻交给 copySensitiveText 写剪贴板）
+  lanEndpointURL: (kind, id, host, scheme) => call('LanEndpointURL', kind, id, host, scheme),
   // 开/关"全局代理模式"（=改 Windows 系统代理）。后端内核已在 02a56b1 就位。
   setSystemProxyMode: (on) => call('SetSystemProxyMode', on),
   closeAllConnections: () => call('CloseAllConnections'),

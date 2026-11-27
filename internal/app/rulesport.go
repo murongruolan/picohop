@@ -147,7 +147,11 @@ func resolveRulePortSpec(s config.Settings, digest string) rulePortSpec {
 func rulePortDigest(s config.Settings, lookup func(id string) (config.Node, bool)) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "port=%d\n", s.RulePort)
+	fmt.Fprintf(h, "localOnly=%v\n", s.RulePortLocalOnly)
 	fmt.Fprintf(h, "default=%s\n", s.RuleDefaultAction())
+	// 账密也要进指纹：改密码不会改变监听地址，但必须重建监听器才能让新凭据生效
+	// （Handler 的 Auth 是构造期定死的）。密码只进哈希，不落日志、不进状态。
+	fmt.Fprintf(h, "auth=%v|%s|%x\n", s.RulePortHasAuth(), s.RuleListenUsername, sha256.Sum256([]byte(s.RuleListenPassword)))
 	// 规则表按**顺序**进指纹（顺序敏感，只是重排也是一次真的变更）。
 	for _, r := range s.Rules {
 		fmt.Fprintf(h, "rule=%v|%s|%s|%s\n", r.Enabled, r.Type, config.NormalizeRuleValue(r.Value), config.NormalizeRuleAction(r.Action))
@@ -410,6 +414,11 @@ func (a *App) reconcileRulesPortOnce() (retry bool) {
 		Protocol:   config.ProtocolSOCKS5,
 		ListenHost: spec.Host,
 		ListenPort: spec.Port,
+		// 分流端口以前没有鉴权字段，打开「允许局域网」时必然被审查 #22 拦住。
+		// T2.3 补上可选账密：配齐了就与节点端口同款校验，没配就仍然匿名
+		// （此时要靠 RulePortLocalOnly 或 AllowLanAnonymous 才不会暴露到局域网）。
+		ListenUsername: a.cfg.Settings.RuleListenUsername,
+		ListenPassword: a.cfg.Settings.RuleListenPassword,
 	}
 	// 【前置传直连只是占位】规则入口的出口由规则表逐条决定（见 proxy.Handler.exitFor），
 	// 这个 Front 只用于"路由器没有做决定"的兜底路径。它会随 spec 变化一起重建，

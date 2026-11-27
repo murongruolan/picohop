@@ -92,6 +92,8 @@ export function portDiagnostics({
   globalStatus = null,
   rulesPort = 0,
   rulesStatus = null,
+  rulesAuth = false,
+  rulesLocalOnly = false,
 } = {}) {
   const rows = []
 
@@ -127,10 +129,24 @@ export function portDiagnostics({
   }))
 
   // 3. 分流端口
-  rows.push(portRow('rules', '分流端口', rulesPort, rulesStatus, {
+  const rulesRow = portRow('rules', '分流端口', rulesPort, rulesStatus, {
     off: '未启用（0 = 关闭）',
     waiting: '已启用，等待后台启动',
-  }))
+  })
+  // 【T2.3 的关键补齐】分流端口以前既没有账密字段、也强制绑 0.0.0.0：
+  // 开局域网（非免密）后它必然被"非回环必须鉴权"拦死。现在它有两档出路，
+  // 所以诊断要在它没起来时直接点明这两条 —— 否则用户只会看到"起不来"。
+  if (
+    rulesPort > 0 &&
+    rulesRow.kind !== 'ok' &&
+    allowLan &&
+    !allowLanAnonymous &&
+    !rulesAuth &&
+    !rulesLocalOnly
+  ) {
+    rulesRow.text += ' —— 可为分流端口设置账密，或勾选「仅本机监听」'
+  }
+  rows.push(rulesRow)
 
   return rows
 }
@@ -190,4 +206,77 @@ export function settingsFromForm(form = {}, settings = {}, normalizeGlobalNodePo
 export function loopbackHintVisible({ allowLan = false, lanAuthExemptLoopback = false, nodes = [] } = {}) {
   if (!allowLan || lanAuthExemptLoopback) return false
   return (nodes || []).some((n) => n.listenAuth)
+}
+
+// ---------------------------------------------------------------------------
+// T2.3：局域网连接指南（纯逻辑）
+// ---------------------------------------------------------------------------
+
+/**
+ * 从网卡列表里挑一条"默认展示"的地址。
+ *
+ * 优先级：后端标的 recommended → 第一条物理网卡 → 第一条（全部是虚拟也只能给一条）
+ * → null（没有可用地址，界面给空态）。
+ */
+export function pickAddress(addresses = []) {
+  const list = addresses || []
+  if (!list.length) return null
+  return list.find((a) => a.recommended) || list.find((a) => !a.isVirtual) || list[0]
+}
+
+/** 一条端点该不该出现在"怎么连"表里：只有正在跑（或激活了但报错）的才有意义。 */
+export function visibleEndpoints(endpoints = []) {
+  return (endpoints || []).filter((e) => e && e.port > 0)
+}
+
+/**
+ * 端点的"可达范围与鉴权"标签。
+ *
+ * 返回 { kind, text }，kind 用于上色（ok / warn / off）。
+ * 文案必须让用户一眼看出"我这台设备要不要填账密"—— 这是本项需求的核心。
+ */
+export function endpointBadge(ep = {}, info = {}) {
+  if (!ep.running) {
+    return { kind: 'off', text: ep.error ? `未启动：${ep.error}` : '未启动' }
+  }
+  const localOnly = ep.listenHost === '127.0.0.1' || ep.listenHost === 'localhost'
+  if (localOnly) {
+    return ep.hasAuth
+      ? { kind: 'ok', text: '仅本机 · 需账密' }
+      : { kind: 'ok', text: '仅本机 · 免密' }
+  }
+  if (!ep.hasAuth) {
+    // 对局域网开放且不要账密 —— 这是危险状态，红色
+    return { kind: 'warn', text: '局域网免密' }
+  }
+  return info.lanAuthExemptLoopback
+    ? { kind: 'ok', text: '需账密（本机免密）' }
+    : { kind: 'ok', text: '需账密（含本机）' }
+}
+
+/** "host:port" 文本（IPv6 用方括号，避免粘贴到客户端里解析错）。 */
+export function hostPortText(host, port) {
+  const h = String(host || '').trim() || '127.0.0.1'
+  const withBrackets = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h
+  return `${withBrackets}:${port}`
+}
+
+/**
+ * 端点的复制项（按钮文案 + 怎么拿值）。
+ *
+ * hostPort 永远可直接 copyText；url 需要走后端拼（可能含账密，交给敏感复制）。
+ */
+export function endpointCopyItems(ep = {}, host) {
+  const hp = hostPortText(host, ep.port)
+  return [
+    { key: 'socks5', label: 'SOCKS5', scheme: 'socks5', needsBackend: true, text: `socks5://${hp}` },
+    { key: 'http', label: 'HTTP', scheme: 'http', needsBackend: true, text: `http://${hp}` },
+    { key: 'hostport', label: 'IP:端口', scheme: '', needsBackend: false, text: hp },
+  ]
+}
+
+/** 端点表里"用途"那一列：名字 + 出口说明。 */
+export function endpointPurpose(ep = {}) {
+  const name = ep.name || (ep.kind === 'rules' ? '域名分流端口' : ep.kind === 'global' ? '全局节点端口' : '节点端口')
+  return ep.routeDesc ? `${name} · ${ep.routeDesc}` : name
 }

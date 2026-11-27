@@ -9,13 +9,19 @@ import assert from 'node:assert/strict'
 
 import {
   blockedNames,
+  endpointBadge,
+  endpointCopyItems,
+  endpointPurpose,
   formFromSettings,
+  hostPortText,
   inactiveUnauthCount,
   isDirty,
   lanAlert,
   loopbackHintVisible,
+  pickAddress,
   portDiagnostics,
   settingsFromForm,
+  visibleEndpoints,
 } from '../src/lanview.mjs'
 
 const norm = (v) => Number(v) || 0
@@ -131,4 +137,100 @@ test('loopbackHintVisible：只有"已开局域网 + 有账密节点 + 免密没
     loopbackHintVisible({ allowLan: true, nodes: [{ id: 'x', name: 'x', active: true, listenAuth: false }] }),
     false,
   )
+})
+
+// ---------------------------------------------------------------------------
+// T2.3：分流端口可选账密 / 仅本机 + 局域网友好标签
+// ---------------------------------------------------------------------------
+
+test('portDiagnostics 对分流端口缺鉴权且非仅本机时给出两条出路', () => {
+  const base = {
+    allowLan: true,
+    allowLanAnonymous: false,
+    rulesPort: 10820,
+    rulesStatus: { running: false, error: '本地端口鉴权未配置' },
+  }
+  const row = portDiagnostics(base).find((r) => r.key === 'rules')
+  assert.equal(row.kind === 'ok', false)
+  assert.match(row.text, /仅本机监听/)
+
+  // 任一档补上之后不再提示
+  const withAuth = portDiagnostics({ ...base, rulesAuth: true }).find((r) => r.key === 'rules')
+  assert.doesNotMatch(withAuth.text, /仅本机监听/)
+  const localOnly = portDiagnostics({ ...base, rulesLocalOnly: true }).find((r) => r.key === 'rules')
+  assert.doesNotMatch(localOnly.text, /仅本机监听/)
+  // 未开局域网时本来就不需要账密
+  const lanOff = portDiagnostics({ ...base, allowLan: false }).find((r) => r.key === 'rules')
+  assert.doesNotMatch(lanOff.text, /仅本机监听/)
+})
+
+test('pickAddress 优先 recommended，其次物理网卡', () => {
+  assert.equal(pickAddress([]), null)
+  const list = [
+    { iface: 'vEthernet (WSL)', ip: '172.20.16.1', isVirtual: true, recommended: false },
+    { iface: 'WLAN', ip: '192.168.1.5', isVirtual: false, recommended: true },
+  ]
+  assert.equal(pickAddress(list).ip, '192.168.1.5')
+  assert.equal(pickAddress([list[0], { iface: 'Ethernet', ip: '10.0.0.7', isVirtual: false }]).ip, '10.0.0.7')
+  // 全是虚拟网卡也要有一条（不能让界面变空白），且优先非 recommended 的物理已不存在
+  assert.equal(pickAddress([list[0]]).ip, '172.20.16.1')
+})
+
+test('visibleEndpoints 只留端口不为 0 的行', () => {
+  const eps = [{ port: 10811 }, { port: 0 }, { port: 10820 }]
+  assert.deepEqual(visibleEndpoints(eps).map((e) => e.port), [10811, 10820])
+  assert.deepEqual(visibleEndpoints(undefined), [])
+})
+
+test('endpointBadge 按监听地址与鉴权给出四种可达范围', () => {
+  const local = { port: 1, running: true, listenHost: '127.0.0.1', hasAuth: false }
+  assert.deepEqual(endpointBadge(local, {}), { kind: 'ok', text: '仅本机 · 免密' })
+  assert.deepEqual(endpointBadge({ ...local, hasAuth: true }, {}), { kind: 'ok', text: '仅本机 · 需账密' })
+
+  const lan = { ...local, listenHost: '0.0.0.0' }
+  assert.deepEqual(endpointBadge(lan, {}), { kind: 'warn', text: '局域网免密' })
+  assert.deepEqual(endpointBadge({ ...lan, hasAuth: true }, { lanAuthExemptLoopback: false }), {
+    kind: 'ok',
+    text: '需账密（含本机）',
+  })
+  assert.deepEqual(endpointBadge({ ...lan, hasAuth: true }, { lanAuthExemptLoopback: true }), {
+    kind: 'ok',
+    text: '需账密（本机免密）',
+  })
+  // 没起来就直说原因，不要伪装成可用
+  assert.deepEqual(endpointBadge({ port: 1, running: false, error: '本地端口鉴权未配置' }), {
+    kind: 'off',
+    text: '未启动：本地端口鉴权未配置',
+  })
+})
+
+test('hostPortText 与 endpointCopyItems 拼出可粘贴的三档', () => {
+  assert.equal(hostPortText('192.168.1.5', 10811), '192.168.1.5:10811')
+  assert.equal(hostPortText('::1', 10811), '[::1]:10811')
+  assert.equal(hostPortText('', 10811), '127.0.0.1:10811')
+  const items = endpointCopyItems({ port: 10811 }, '192.168.1.5')
+  assert.deepEqual(items.map((i) => i.key), ['socks5', 'http', 'hostport'])
+  assert.equal(items[0].text, 'socks5://192.168.1.5:10811')
+  assert.equal(items[1].text, 'http://192.168.1.5:10811')
+  assert.equal(items[2].needsBackend, false)
+  assert.equal(items[2].text, '192.168.1.5:10811')
+})
+
+test('endpointPurpose 带上出口说明', () => {
+  assert.equal(endpointPurpose({ kind: 'node', name: 'HK-01', routeDesc: '直连' }), 'HK-01 · 直连')
+  assert.equal(endpointPurpose({ kind: 'global', port: 1 }), '全局节点端口')
+  assert.equal(endpointPurpose({ kind: 'rules', routeDesc: '3 条分流规则' }), '域名分流端口 · 3 条分流规则')
+})
+
+test('formFromSettings / settingsFromForm 不吞掉分流端口三字段', () => {
+  const s = {
+    rulePort: 10820,
+    ruleListenUsername: 'u',
+    ruleListenPassword: 'p',
+    rulePortLocalOnly: true,
+  }
+  const next = settingsFromForm(formFromSettings(s, norm), s, norm)
+  assert.equal(next.ruleListenUsername, 'u')
+  assert.equal(next.ruleListenPassword, 'p')
+  assert.equal(next.rulePortLocalOnly, true)
 })

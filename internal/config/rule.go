@@ -178,11 +178,28 @@ func (s Settings) RulePortEnabled() bool { return s.RulePort > 0 }
 // 对局域网的暴露程度必须与节点端口一致：打开「允许局域网」时一起开放，
 // 关着时一起只监听回环。规则只能有一份，否则就会出现"节点拉回了回环、
 // 分流口却还开在 0.0.0.0 上"的缝（与 Settings.GlobalNodePortHost 同一个理由）。
+//
+// 【RulePortLocalOnly 的优先级**高于** AllowLan】用户勾了"仅本机监听"就是
+// 明确不想让分流口对局域网开放：哪怕他已经打开「允许局域网」共享别的节点，
+// 这个口也必须留在回环上。否则"开局域网共享一个节点"会顺带把本机分流口
+// 炸停（缺鉴权时被审查 #22 拒绝），这正是 T2.3 要修的那条。
 func (s Settings) RulePortHost() string {
+	if s.RulePortLocalOnly {
+		return "127.0.0.1"
+	}
 	if s.AllowLan {
 		return "0.0.0.0"
 	}
 	return "127.0.0.1"
+}
+
+// RulePortHasAuth 说明分流端口是否**配齐**了本地端口鉴权。
+//
+// 判据与 config.Node.HasListenAuth 完全一致：用户名与密码都非空白才算配齐。
+// 半套凭据（只填用户名或只填密码）不算 —— 否则局域网里任何人猜到用户名
+// 就能用（与节点端口那条注释同一个理由）。
+func (s Settings) RulePortHasAuth() bool {
+	return strings.TrimSpace(s.RuleListenUsername) != "" && strings.TrimSpace(s.RuleListenPassword) != ""
 }
 
 // ------------------------------------------------------------------

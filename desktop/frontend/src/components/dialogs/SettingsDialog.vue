@@ -201,6 +201,11 @@ function blankSettings() {
     // 分流端口：0 = 关闭（默认）。它**只**影响从这个口进来的连接，
     // 每节点端口与「全局节点端口」的语义一个字都不变。
     rulePort: 0,
+    // 分流端口的本地监听鉴权（两者都非空才算配齐）。留空 = 免密。
+    ruleListenUsername: '',
+    ruleListenPassword: '',
+    // 仅本机监听：勾上后无论「允许局域网」开不开，分流端口恒定绑 127.0.0.1。
+    rulePortLocalOnly: false,
     // 全不命中的动作：空串 = 直连。界面上写清楚它是什么（见那一行的 tooltip）。
     ruleDefaultAction: '',
     rules: [],
@@ -808,6 +813,47 @@ const meta = computed(() => store.meta || {})
                 >
                   <span class="cp-tip-icon">?</span>
                 </el-tooltip>
+              </el-form-item>
+            </el-col>
+          </el-row>
+          <el-row :gutter="14">
+            <el-col :span="9">
+              <el-form-item label="仅本机监听">
+                <el-switch v-model="form.rulePortLocalOnly" :disabled="!form.rulePort" />
+                <el-tooltip
+                  content="勾上后分流端口只绑 127.0.0.1：不管「允许局域网」开不开，局域网设备都连不上它，也就永远不需要给它配账密。适合「只在本机给浏览器/命令行用分流」的场景。"
+                  placement="top"
+                  :show-after="400"
+                >
+                  <span class="cp-tip-icon">?</span>
+                </el-tooltip>
+              </el-form-item>
+            </el-col>
+            <el-col :span="15">
+              <div class="cp-hint" style="padding-top: 4px">
+                开启「允许局域网」且未开免密、又想让别的设备用分流口时，才需要下面两项。
+              </div>
+            </el-col>
+          </el-row>
+          <el-row :gutter="14">
+            <el-col :span="9">
+              <el-form-item label="用户名">
+                <el-input
+                  v-model="form.ruleListenUsername"
+                  :disabled="!form.rulePort || form.rulePortLocalOnly"
+                  placeholder="留空 = 免密"
+                />
+              </el-form-item>
+            </el-col>
+            <el-col :span="15">
+              <el-form-item label="密码" label-width="82px">
+                <el-input
+                  v-model="form.ruleListenPassword"
+                  type="password"
+                  show-password
+                  :disabled="!form.rulePort || form.rulePortLocalOnly"
+                  placeholder="两项都填才算配齐"
+                />
               </el-form-item>
             </el-col>
           </el-row>

@@ -107,6 +107,7 @@
 | 096 | `docs(survey): 基线恢复并完成 5 项完善与 LAN Bug 的只读源码摸底` | 2026-11-28 | 恢复 4 个被误删的前端测试夹具，建立全绿基线（`npm test` 314/314、`check.ps1` exit 0，UDP 用例取证为环境偶发）；只读定位 allowLan fail-closed 唯一拦截点、本机亦需账密的双路径证据、超长节点列表根因（`noAuthNames` 无 active 过滤）、全局/分流端口静默失败、右键菜单既有夹取实现、端口未分配唯一缺口（对话框强制 required）、局域网 IP 接口缺失；产出摸底报告交 Gemini。**无业务代码改动，本地提交，未推送** | [详情](#096) |
 | 097 | `chore(ci): 前端单测并入 check.ps1 门禁` | 2026-11-28 | `scripts/check.ps1` 在 vite 构建之后新增 `npm test`（先取退出码再 Pop-Location，失败即进 `$failed`），把 314 条前端单测正式纳入红绿门禁；同步 README 两处门禁说明。实跑 vitest 314/314、go test 15 包全绿。**本地提交，未推送** | [详情](#097) |
 | 098 | `fix(lan): 告警口径与端口诊断收敛，新增允许匿名与回环免密` | 2026-11-28 | LAN 核心 Bug 收口：`Settings` 新增 `AllowLanAnonymous` / `LanAuthExemptLoopback`（默认 false、omitempty），`proxy.Options` 贯通节点/全局/分流三个构造点；`Handler` 回环免密（SOCKS5 优先 0x00、仅 0x02 仍校验、HTTP 跳 407 并剥凭据头）；前端告警只点名已激活阻塞节点、未激活折叠、新增三行监听诊断与两个开关（免密二次确认），告警与通知正文加滚动上限。前端 325/325、Go 全绿。**本地提交，未推送** | [详情](#098) |
+| 099 | `feat(lan): 局域网连接指南与端口路由表，分流端口可选鉴权/仅本机` | 2026-11-28 | 分流端口补齐 `ruleListenUsername`/`ruleListenPassword`/`rulePortLocalOnly` 三档（`RulePortHost` 三级优先、`RulePortHasAuth`、digest 纳入账密与 localOnly 触发热重建）；新增 `netutil.LanIPv4s` 多网卡枚举（虚拟网卡识别 + 推荐地址）与 `app.GetLanInfo`（节点/全局/分流三类端点，不返密码）、`LanEndpointURL` 后端拼连接串走敏感复制；前端「局域网怎么连」指南 + 端口路由表 + 一键复制，设置页域名分流区新增三字段。前端 332/332、Go 全绿。**本地提交，未推送** | [详情](#099) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -5854,3 +5855,55 @@ Element Plus 会给**第一个自定义列**的 `.cell` 里塞 `el-table__indent
   没有"仅回环 / 可选账密"的中间档 —— 需要 T2.3 决定是否补。
 - 全局节点端口沿用全局节点的账密：节点没配就同样被拦（现在会显示在诊断区，不再静默）。
 - `go test` 仍是临时产物；防弹窗纪律的逐包固定路径改造待评估。
+
+## 099
+
+**commit**: `feat(lan): 局域网连接指南与端口路由表，分流端口可选鉴权/仅本机`
+
+### 做了什么
+
+**分流端口从"两极"补成"四象限"**（`internal/config` + `internal/app/rulesport.go`）：
+
+| 配置 | 监听地址 | 鉴权 | 适用 |
+| --- | --- | --- | --- |
+| `rulePortLocalOnly=true` | 恒 `127.0.0.1` | 可配可不配 | 只在本机用分流（推荐默认思路） |
+| 未开 `allowLan` | `127.0.0.1` | 可配可不配 | 与旧行为一致 |
+| `allowLan + 账密齐` | `0.0.0.0` | 校验账密 | 局域网共享分流，安全 |
+| `allowLan + 匿名` | `0.0.0.0` | 免密 | 显式安全降级 |
+
+- `Settings` 新增 `ruleListenUsername` / `ruleListenPassword` / `rulePortLocalOnly`（`omitempty`，默认空/false → 旧 `config.json` 语义不变）；`Validate` 拦住"只填用户名或只填密码"（这才是"配了但用不了"的真坑）。
+- `RulePortHost()` 改为 `LocalOnly > AllowLan > 127.0.0.1`；新增 `RulePortHasAuth()`（与 `HasListenAuth()` 同款"两者都非空"口径）。
+- `rulesport.go` 虚拟节点透传账密 —— 这一步同时修好了"分流口永远是匿名"的旧缺口；`rulePortDigest` 纳入 `localOnly` 与 `auth=1|user|sha256(pass)`，改账密/勾仅本机即热重建（不必重启软件）。
+
+**新增 `GetLanInfo()`（局域网信息枚举 + 端口路由表）**：
+
+- `internal/netutil.LanIPv4s()`：`net.Interfaces()` 过滤 `FlagUp`、排除 loopback 与 `169.254.x.x`，按关键字识别虚拟网卡（vEthernet / WSL / Hyper-V / VMware / VirtualBox / Docker / Tailscale / WireGuard / ZeroTier / Clash / Meta / mihomo / utun / tap / tun / npcap / VPN / Bluetooth / bridge）；排序"推荐 > 物理 > IP 字典序"。
+- `internal/app.LanInfo`：三类端点统一结构（`kind: node|global|rules` + `port/listenHost/running/routeDesc/hasAuth/username/localOnly/error`），**不含密码**。
+- `LanEndpointURL(kind,id,host,scheme)`：带凭据的串由后端用 `url.UserPassword` 拼（自动转义），前端拿到后立刻 `copySensitiveText`（TTL 清理），密码既不进 DOM 也不进快照。
+
+**前端**：`NetworkView.vue` 顶部新增「局域网怎么连」——一句话讲透"端口即出口"、地址条（多网卡下拉/虚拟网卡灰标/推荐直达/一键复制 IP/开局域网时提示查防火墙）、端口路由表（端口｜用途与出口｜可达范围与鉴权徽标｜SOCKS5·HTTP·IP:端口 三段复制）、无端口空态；`SettingsDialog.vue` 域名分流区加「仅本机监听」+ 用户名/密码（端口为 0 或勾了仅本机时禁用输入）。
+
+### 为什么这么改
+
+主人开「允许局域网」只想共享某一个节点，结果**本机分流口顺带挂掉** —— 因为分流口既无鉴权字段又强制绑 `0.0.0.0`，必然被"非回环必须鉴权"拦死。与其让它跟着全局开关一起死，不如给它自己的两个出口：**要安全就绑回环**，**要共享就配账密**。同时把"哪个端口走哪个出口、别人该填什么地址"讲清楚，省掉用户自己拼连接串的功夫（这也是完善 5 的原始诉求）。
+
+### 关键取舍
+
+- **`LocalOnly` 优先于 `AllowLan`**：勾了它就是用户明确说"别给我开到网外"，不该被全局开关覆盖。
+- **账密必须成对**：只填一边在运行时等于"半个鉴权"，会在 SOCKS5 协商阶段变成难查的失败；在校验层直接拒。
+- **连接串由后端拼**：前端拼就得把密码放进 props/state，等于把密码摊在 DevTools 里；后端拼 + 敏感复制是唯一不泄露的路子。
+- **虚拟网卡只标记不隐藏**：Tailscale / Clash 的虚拟网卡有时恰恰是用户想给局域网用的那条（比如同机容器访问），所以灰标 + 置后，而不是删掉。
+- **不改 `NodeDialog` / `ContextMenu`**：按猫猫的分期，留给 T2.5 / T2.6。
+
+### 验证方式
+
+- `.\scripts\check.ps1`：gofmt / `go vet` / vite build / **npm test 332/332** / `go test ./...` 全 ok，末行 `[check] ✅ 全部通过`，exit 0。
+- `go test -run 'TestRulePort|TestGetLanInfo|TestIsVirtual' ./internal/config ./internal/netutil ./internal/app`：三包全 ok。
+- 新增用例：`internal/config/ruleport_auth_test.go`（四象限表驱动 + HasAuth）、`internal/netutil/lanaddr_test.go`（虚拟网卡识别）、`internal/app/laninfo_test.go`（`LocalOnly` 在 `allowLan` 下仍绑回环、非匿名+缺账密被拒且报错含"本地端口鉴权"、digest 随账密/`localOnly` 变化、`GetLanInfo` 端点字段与停用后清空）、前端 `tests/lanview.test.mjs` +7。
+- `data\config.json` 零污染：SHA256 前后一致 `E670B85E…C1F31`。
+
+### 已知遗留
+
+- 分流口的账密目前只在设置页可改（节点级的在 `NodeDialog`）；「释放端口」联动整块要等 T2.5。
+- `GetLanInfo` 每次调用都重扫网卡（毫秒级，且只在打开网络面板/保存后拉一次），暂不做缓存。
+- 局域网可达性只做到"提示查防火墙"，不做自动放行（要管理员权限，且属于用户环境决策）。

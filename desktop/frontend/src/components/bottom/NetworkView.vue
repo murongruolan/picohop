@@ -20,12 +20,17 @@ import { useStore } from '../../store'
 import api, { notify } from '../../api'
 import { GLOBAL_NODE_PORT_OFF, normalizeGlobalNodePort } from '../../netport'
 import {
+  endpointBadge,
+  endpointCopyItems,
+  endpointPurpose,
   formFromSettings,
   isDirty,
   lanAlert as buildLanAlert,
   loopbackHintVisible,
+  pickAddress,
   portDiagnostics as buildPortDiagnostics,
   settingsFromForm,
+  visibleEndpoints,
 } from '../../lanview.mjs'
 
 const store = useStore()
@@ -36,6 +41,11 @@ const saving = ref(false)
 // 三个监听口的运行状态（后端算好，前端只显示）。
 const gpStatus = ref(null)
 const rpStatus = ref(null)
+
+// 「怎么连」的快照（网卡 + 端口路由表）。拿不到就整块隐藏（不显示半截假信息）。
+const lanInfo = ref(null)
+const lanHost = ref('') // 当前选中的地址（IP 或主机名）
+const copying = ref('')
 
 function reset() {
   form.value = formFromSettings(store.settings || {}, normalizeGlobalNodePort)
@@ -82,8 +92,18 @@ const diagnostics = computed(() =>
     globalStatus: gpStatus.value,
     rulesPort: Number((store.settings || {}).rulePort) || 0,
     rulesStatus: rpStatus.value,
+    rulesAuth: Boolean(
+      ((store.settings || {}).ruleListenUsername || '').trim() &&
+        ((store.settings || {}).ruleListenPassword || '').trim(),
+    ),
+    rulesLocalOnly: Boolean((store.settings || {}).rulePortLocalOnly),
   }),
 )
+
+/** 「怎么连」表里真正有意义的行（端口为 0 的不占位置）。 */
+const endpoints = computed(() => visibleEndpoints((lanInfo.value && lanInfo.value.endpoints) || []))
+const addresses = computed(() => (lanInfo.value && lanInfo.value.addresses) || [])
+const hasLanAddr = computed(() => addresses.value.some((a) => !a.isVirtual))
 
 /** 有节点配了账密、又没开回环免密时给一句提示：Windows 系统代理填不了账密。 */
 const showLoopbackHint = computed(() =>
@@ -105,7 +125,67 @@ async function refreshPortStatuses() {
   gpStatus.value = gp.status === 'fulfilled' ? gp.value : null
   rpStatus.value = rp.status === 'fulfilled' ? rp.value : null
 }
-onMounted(refreshPortStatuses)
+
+/**
+ * 拉「怎么连」快照。
+ *
+ * 选中地址要保留（换节点不该把用户手选的网卡跳回去）；只有当前值不在新列表里
+ * 或者还是空的时候，才回落到推荐地址。
+ */
+async function refreshLanInfo() {
+  try {
+    const info = await api.getLanInfo()
+    lanInfo.value = info
+    const list = (info && info.addresses) || []
+    if (!lanHost.value || !list.some((a) => a.ip === lanHost.value)) {
+      const pick = pickAddress(list)
+      lanHost.value = pick ? pick.ip : '127.0.0.1'
+    }
+  } catch {
+    lanInfo.value = null
+  }
+}
+
+onMounted(() => {
+  refreshPortStatuses()
+  refreshLanInfo()
+})
+
+// 节点停启/换端口之后，端口路由表就过期了 —— store.nodes 变一次拉一次
+watch(() => (store.nodes || []).length, refreshLanInfo)
+watch(() => store.nodes, refreshLanInfo, { deep: true })
+
+/** 复制：纯文本走 copyText；带凭据的串让后端拼好再走敏感复制（密码不落 DOM）。 */
+async function copyEndpoint(ep, item) {
+  const key = `${ep.kind}:${ep.id || ep.port}:${item.key}`
+  copying.value = key
+  try {
+    let text = item.text
+    if (item.needsBackend) {
+      text = await api.lanEndpointURL(ep.kind, ep.id || '', lanHost.value, item.scheme)
+    }
+    if (ep.hasAuth && item.needsBackend) {
+      await api.copySensitiveText(text)
+      notify('success', '已复制', '含账密的连接串，60 秒后自动清除剪贴板')
+    } else {
+      await api.copyText(text)
+      notify('success', '已复制', text)
+    }
+  } catch (e) {
+    notify('error', '复制失败', String(e?.message || e))
+  } finally {
+    copying.value = ''
+  }
+}
+
+async function copyHost() {
+  try {
+    await api.copyText(lanHost.value)
+    notify('success', '已复制', lanHost.value)
+  } catch (e) {
+    notify('error', '复制失败', String(e?.message || e))
+  }
+}
 
 /**
  * 「允许局域网免密访问」是一次**安全降级**，必须让用户看见代价再点。
@@ -137,7 +217,10 @@ async function save() {
     notify('success', '网络设置已保存', '')
     // 状态机是异步对齐的（起监听要建链路），稍等一下再问它的结论。
     // 不这样做的话，刚点完保存就会看到上一轮的结论（例如"还没开始监听"）。
-    setTimeout(refreshPortStatuses, 400)
+    setTimeout(() => {
+      refreshPortStatuses()
+      refreshLanInfo()
+    }, 400)
   } catch (e) {
     notify('error', '保存失败', String(e?.message || e), 0)
   } finally {
@@ -148,6 +231,69 @@ async function save() {
 
 <template>
   <div class="cp-net">
+    <!-- ① 怎么连：一句话讲清架构 + 选中地址 + 端口路由表 -->
+    <div v-if="lanInfo" class="cp-net-guide">
+      <div class="cp-guide-title">局域网怎么连</div>
+      <div class="cp-guide-lean">
+        本软件每个端口都是 SOCKS5 / HTTP 混合入口；局域网设备填哪个端口，流量就走对应的节点或分流规则。
+      </div>
+
+      <div class="cp-guide-addr">
+        <span class="cp-guide-addr-label">填这个地址</span>
+        <el-select v-model="lanHost" size="small" class="cp-guide-addr-pick" filterable>
+          <el-option
+            v-for="a in addresses"
+            :key="a.ip"
+            :label="`${a.ip}（${a.iface}${a.isVirtual ? ' · 虚拟网卡' : ''}${a.recommended ? ' · 推荐' : ''}）`"
+            :value="a.ip"
+          >
+            <span :class="{ 'is-dim': a.isVirtual }">{{ a.ip }}</span>
+            <span class="cp-opt-tail">{{ a.iface }}{{ a.isVirtual ? ' · 虚拟' : '' }}</span>
+          </el-option>
+        </el-select>
+        <el-button size="small" plain @click="copyHost">复制 IP</el-button>
+        <span v-if="!hasLanAddr" class="cp-guide-warn">未检测到物理局域网地址（只找到虚拟网卡）</span>
+      </div>
+      <div v-if="form.allowLan" class="cp-guide-tip">
+        若局域网设备连不上，请检查 Windows 防火墙是否放行本程序入站端口。
+      </div>
+
+      <div class="cp-guide-table">
+        <div class="cp-guide-th">
+          <span class="cp-col-port">端口</span>
+          <span class="cp-col-use">用途 / 出口</span>
+          <span class="cp-col-scope">可达范围与鉴权</span>
+          <span class="cp-col-act">复制</span>
+        </div>
+        <div v-if="!endpoints.length" class="cp-guide-empty">
+          还没有可用端口：请先在上方列表激活节点，或启用全局节点端口 / 分流端口。
+        </div>
+        <div v-for="ep in endpoints" :key="`${ep.kind}:${ep.id || ep.port}`" class="cp-guide-tr">
+          <span class="cp-col-port">{{ ep.port }}</span>
+          <span class="cp-col-use" :title="endpointPurpose(ep)">{{ endpointPurpose(ep) }}</span>
+          <span class="cp-col-scope">
+            <span class="cp-badge" :class="`is-${endpointBadge(ep, lanInfo).kind}`">
+              {{ endpointBadge(ep, lanInfo).text }}
+            </span>
+          </span>
+          <span class="cp-col-act">
+            <el-button
+              v-for="item in endpointCopyItems(ep, lanHost)"
+              :key="item.key"
+              size="small"
+              link
+              type="primary"
+              :loading="copying === `${ep.kind}:${ep.id || ep.port}:${item.key}`"
+              :disabled="!ep.running"
+              @click="copyEndpoint(ep, item)"
+            >
+              {{ item.label }}
+            </el-button>
+          </span>
+        </div>
+      </div>
+    </div>
+
     <div class="cp-net-form">
       <div class="cp-net-row">
         <span class="cp-net-label">允许局域网</span>
@@ -266,9 +412,136 @@ async function save() {
 .cp-net {
   height: 100%;
   display: flex;
+  flex-direction: column;
+  gap: 10px;
   min-height: 0;
   padding: 8px 10px;
   overflow: auto;
+}
+/* ---- 「怎么连」指南（T2.3） ---- */
+.cp-net-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: rgb(255 255 255 / 2%);
+  max-width: 720px;
+}
+.cp-guide-title {
+  font-size: 12.5px;
+  color: var(--cp-text-1, var(--cp-text-2));
+  font-weight: 500;
+}
+.cp-guide-lean {
+  font-size: 12px;
+  color: var(--cp-text-3);
+  line-height: 1.6;
+}
+.cp-guide-addr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cp-guide-addr-label {
+  flex: 0 0 60px;
+  font-size: 12px;
+  color: var(--cp-text-2);
+}
+.cp-guide-addr-pick {
+  width: 320px;
+}
+.cp-guide-tip,
+.cp-guide-warn {
+  font-size: 11.5px;
+  color: var(--cp-text-3);
+}
+.cp-guide-warn {
+  color: var(--cp-danger);
+}
+.cp-opt-tail {
+  float: right;
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+}
+.cp-opt-tail.is-dim,
+.is-dim {
+  color: var(--cp-text-3);
+}
+.cp-guide-table {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+}
+.cp-guide-th,
+.cp-guide-tr {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.cp-guide-th {
+  color: var(--cp-text-3);
+  border-bottom: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
+  padding-bottom: 3px;
+}
+.cp-guide-tr {
+  padding: 3px 0;
+  border-bottom: 1px dashed rgb(255 255 255 / 5%);
+}
+.cp-guide-empty {
+  font-size: 12px;
+  color: var(--cp-text-3);
+  padding: 6px 0;
+}
+.cp-col-port {
+  flex: 0 0 52px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cp-text-1, var(--cp-text-2));
+}
+.cp-col-use {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cp-text-2);
+}
+.cp-col-scope {
+  flex: 0 0 150px;
+}
+.cp-col-act {
+  flex: 0 0 150px;
+  display: flex;
+  gap: 2px;
+  justify-content: flex-end;
+}
+.cp-badge {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 18px;
+  border: 1px solid rgb(255 255 255 / 12%);
+  color: var(--cp-text-3);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-badge.is-ok {
+  color: var(--cp-success);
+  border-color: rgb(103 194 58 / 40%);
+}
+.cp-badge.is-warn {
+  color: var(--cp-danger);
+  border-color: rgb(245 108 108 / 45%);
+}
+.cp-badge.is-off {
+  color: var(--cp-text-3);
+  border-style: dashed;
 }
 .cp-net-form {
   display: flex;

@@ -375,6 +375,26 @@ type Settings struct {
 	// 再去判一遍空串。字段名带 Raw 是为了不与那个方法重名。
 	RuleDefaultActionRaw string `json:"ruleDefaultAction"`
 
+	// RuleListenUsername / RuleListenPassword 是分流端口的**可选**本地端口鉴权。
+	//
+	// 【为什么必须有】分流端口以前是"虚拟节点、没有鉴权字段"：打开「允许局域网」
+	// 之后它就既无凭据、又被强制绑 0.0.0.0，于是被审查 #22 直接拦下 ——
+	// 用户只是想共享一个节点，本机原本好好的分流端口却跟着挂掉。
+	// 补上这两个字段之后，它才和节点端口一样能"要么配账密、要么显式匿名"。
+	//
+	// 判据与节点完全同款：**用户名与密码都非空才算配齐**（见 RulePortHasAuth）。
+	// omitempty：没配时不写进 config.json。
+	RuleListenUsername string `json:"ruleListenUsername,omitempty"`
+	RuleListenPassword string `json:"ruleListenPassword,omitempty"`
+
+	// RulePortLocalOnly 为真时，分流端口**永远只监听 127.0.0.1**，
+	// 与全局的「允许局域网」无关。
+	//
+	// 【为什么需要这一档】"我只想给局域网共享某个节点，但分流端口只想本机用"
+	// 是一个非常自然的需求。没有这一位时，用户只能在"开局域网 → 分流口被拦"
+	// 与"开局域网免密 → 分流口整段匿名"之间二选一。默认 false 保持旧配置语义。
+	RulePortLocalOnly bool `json:"rulePortLocalOnly,omitempty"`
+
 	// ---- 底部栏目 ----
 	//
 	// 这三项是界面的布局偏好，跟着配置一起走：
@@ -843,6 +863,14 @@ func (c *Config) Validate() []Issue {
 			add("设置", "rulePort", "分流端口 %d 非法：应为 1-65535，或填 0 关闭", p)
 		} else if owner, dup := c.validListenOwner(p, portOwnerRulePort); dup {
 			add("设置", "rulePort", "分流端口 %d 已被「%s」占用，请换一个端口或把那个端口改掉", p, owner)
+		}
+		// 分流端口的账密：**要么都填、要么都不填**。半套凭据在运行期等于"没配齐"，
+		// 会被当成无鉴权 —— 用户以为配了密码，实际局域网里猜到用户名就能用。
+		// 与其在运行期静默降级，不如在配置校验里直接报出来。
+		userOnly := strings.TrimSpace(c.Settings.RuleListenUsername) != ""
+		passOnly := strings.TrimSpace(c.Settings.RuleListenPassword) != ""
+		if userOnly != passOnly {
+			add("设置", "ruleListenPassword", "分流端口的本地端口鉴权只填了一边：用户名与密码必须同时填写，或都不填（= 无鉴权）")
 		}
 	}
 	// 域名分流规则表：类型、取值、动作三样都要能指出**是第几条**
