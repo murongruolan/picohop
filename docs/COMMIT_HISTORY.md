@@ -104,6 +104,7 @@
 | 048 | `ci: 加构建与发布工作流（推 main 只构建，推 v* 标签出 Release）` | 2026-10-16 | 一次触发两用；按"额度紧张"写：不上传 artifact、不缓存 Go/前端依赖、二进制只作 Release 附件（一次标签构建往 Actions 存储里写 0）。构建调用仓库自己的 scripts/build.ps1，并校验 exe 图标仍是仓库里那份。**本地提交，未推送** | [详情](#048) |
 | 094 | `docs(devlog): 建立开发日志规范并补记 T1.1.1 接手基线分析` | 2026-11-28 | 接手开发者（豆包-DeepSeek-V4.1-Flash）新增 `docs/devlog.md`：三级结构（大阶段/小阶段/具体任务）+ 每任务六项（执行人/时间/任务需求/执行过程/踩过的坑/备注），并把"每个任务独立提交、提交与文档双向登记"写进规范；同时补记 T1.1.1 接手基线分析（go build 通过、npm test 290 条中 4 条因夹具误删失败）。**本地提交，未推送** | [详情](#094) |
 | 095 | `chore(branch): 建立开发分支 feat/ux-refine，主分支只读待验收` | 2026-11-28 | 按主人要求两位开发者不在 `main` 直接改：从 `ec1c8de` 切出 `feat/ux-refine`，全部任务完成后由主人验收再合并。同时把 `docs/devlog.md`、`docs/COMMIT_HISTORY.md` 用 `git add -f` 强制纳入跟踪（`docs/` 原本被 gitignore 排除），以便回滚与追溯；未改 gitignore 规则。**本地提交，未推送** | [详情](#095) |
+| 096 | `docs(survey): 基线恢复并完成 5 项完善与 LAN Bug 的只读源码摸底` | 2026-11-28 | 恢复 4 个被误删的前端测试夹具，建立全绿基线（`npm test` 314/314、`check.ps1` exit 0，UDP 用例取证为环境偶发）；只读定位 allowLan fail-closed 唯一拦截点、本机亦需账密的双路径证据、超长节点列表根因（`noAuthNames` 无 active 过滤）、全局/分流端口静默失败、右键菜单既有夹取实现、端口未分配唯一缺口（对话框强制 required）、局域网 IP 接口缺失；产出摸底报告交 Gemini。**无业务代码改动，本地提交，未推送** | [详情](#096) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -5701,3 +5702,55 @@ Element Plus 会给**第一个自定义列**的 `.cell` 里塞 `el-table__indent
 
 - 那 4 个夹具仍未恢复（`npm test` 仍有 4 条红），恢复与否待主人确认。
 - 分支合并回 `main` 的时机由主人决定，本次不做任何合并动作。
+
+## 096
+
+**commit**: `docs(survey): 基线恢复并完成 5 项完善与 LAN Bug 的只读源码摸底`
+
+### 做了什么
+
+1. `git checkout --` 恢复 4 个被误删的前端测试夹具（`desktop/frontend/tests/fixtures/api.mjs`、
+   `element-plus.mjs`、`wails-recorder.mjs`、`wails-stub.mjs`），工作区回到干净。
+2. 实跑基线：`npm test` **314/314**；`.\scripts\check.ps1` **exit 0 全绿**。
+3. 只读摸底（**未改任何业务代码**），把 5 项完善 + 1 个 LAN Bug 的落点定位到"文件:行号"，
+   产出 `PicoHop_源码摸底报告_T1.3.1.md`（会话目录 `chats\2026-11-26\new-chat\`）交给 Gemini。
+4. 本文件新增索引 096 + 本章节；`docs/devlog.md` 新增 `阶段一 1.3 / 任务 T1.3.1`。
+
+### 摸底的关键结论（决定后面几轮怎么改）
+
+- **LAN 拦截点只有一处**：`internal/proxy/server.go:52-75`（`!IsLoopbackListenHost(host) && !node.HasListenAuth()` → 拒绝构造）。
+  它只校验"要被启动的那一个监听器"，而前端 `NetworkView.vue:87-107` 的 `noAuthNames`
+  **没有 active 过滤**，把所有未配鉴权的订阅节点都 join 进 `el-alert` 描述 → 列表必然超长。
+- **本机也要账密是既定语义**：`proxy/handler.go:160`（SOCKS5 RFC1929）与 `576-578`（HTTP 407）
+  都没有回环例外。按主人口径属"用户侧"，不算 bug；但体验上必须补说明与一键带凭据。
+- **"本机也不通"最可能的真实链路**：`internal/app/globalport.go:408-421` 与分流端口同样走
+  `proxy.NewServer`，AllowLan 下渲染节点缺鉴权时**静默起不来**（只进日志/status，不进那条红告警）。
+- **保存设置是会重建监听器的**（`internal/app/app.go:482-502` 的 `RestartAll` + `syncGlobalNodePort` + `syncRulesPort`），
+  所以"端口假死=没重建"这条假设不成立，不用往那个方向修。
+- **右键菜单已有成熟实现**（`menuplace.js` + `ContextMenu.vue:118-126 / 215-232` 两遍量真实高度、
+  夹视口、超限给 `maxHeight` + 滚动），完善 2 需要复现条件而不是重写。
+- **端口未分配只差对话框**：后端 `PortPending()==0`、`UnassignNodePorts`、右键"释放端口"链路齐全，
+  唯独 `NodeDialog.vue:272-286 / 408 / 516-530` 强制 required、不允许留空/0。
+- **局域网 IP 能力缺失**：`netutil.LocalIP()` 只有单值且全仓零调用点，无"列全部网卡 IPv4"接口，
+  完善 5 必须先加后端接口（建议 `GetLanInfo`）。
+
+### 为什么这么改
+
+猫猫（Gemini）本轮明确限定"只做基线恢复 + 只读摸底，不改业务代码"，它需要一份**能落到行号**的
+源码地图才能出根因与分步计划；而主人在此之前要的是"先分析、先给报告，再开工"。
+把摸底单独提交（而不是混进后面的功能改动），回滚时能干净地只丢"分析"，不连带代码。
+
+### 验证方式
+
+- `git status --short`：仅 `docs/devlog.md`、`docs/COMMIT_HISTORY.md` 两处改动（`git add -f`）。
+- `npm test`：314 条全过（Vitest 输出 `Tests 314 passed`）。
+- `.\scripts\check.ps1`：`[check] ✅ 全部通过`，`exit 0`。
+- `.\scripts\check_history.ps1`：最近提交均在索引中（见提交后实测）。
+
+### 已知遗留
+
+- 首跑 `check.ps1` 红过一次（`TestSocksUDPAssociateThroughFront`，用户机前置 xray 的 UDP 偶发抽风）；
+  单跑 + `cmd/udpprobe` 探针 + 复跑全量三步取证后全绿，**未改测试代码**，但这类偶发红会持续干扰门禁，
+  后续可考虑给该用例加重试或独立超时标记。
+- 摸底报告里的 5 个待拍板项（右键复现三要素、匿名方案 A/B、回环是否豁免、置未分配时是否自动停用、
+  `npm test` 是否进门禁）尚未与主人/Gemini 对齐。

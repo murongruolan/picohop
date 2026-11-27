@@ -100,3 +100,60 @@
   - 约定：全部任务完成后停在 `feat/ux-refine`，由主人验收再合并；期间 `main` 不再有任何新提交。
   - 主人授权：除已列出的 5 项完善 + 1 项 bug 外，两位开发者可自行决策更优方案（只对结果与体验负责）。
 
+## 1.3 基线恢复与源码摸底
+
+### 任务 T1.3.1 恢复全绿基线并完成只读源码摸底
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28 03:10（北京时间）
+- **任务需求**：按猫猫（Gemini）本轮指派，**只做基线恢复 + 只读摸底，不改业务代码**。
+  第一步：确认分支与基准 commit、恢复 4 个被误删的前端测试夹具、跑 `npm test` 与 `.\scripts\check.ps1`
+  建立全绿基线、盘点 `docs/` 现有文档与 devlog / COMMIT_HISTORY 的格式要求；
+  第二步：针对主人 5 项完善 + 1 个 LAN 核心 Bug，把相关源码定位到**文件:行号**，
+  打包成一份 `.md` 报告回传给 Gemini（它网页端读不到仓库，只能靠文件）。
+- **执行过程**：
+  1. 基线确认：分支 `feat/ux-refine`，HEAD `6e4b305`（父 `ec1c8de`）；`git status --short` 无输出。
+  2. 恢复夹具：`git checkout -- desktop/frontend/tests/fixtures/{api,element-plus,wails-recorder,wails-stub}.mjs`，
+     4 个文件回到跟踪版本，工作区保持干净且**没有产生任何改动提交**。
+  3. `cd desktop\frontend; npm test` → **314/314 全过**（预期是 290，实际套件已增长到 314）。
+  4. `.\scripts\check.ps1` 首跑：gofmt / go vet / vite build 通过，`go test ./...` 红在
+     `internal/wgproxy` 的 `TestSocksUDPAssociateThroughFront`（8s 内三个公网 DNS 目标全无应答）。
+     取证：单跑该用例 0.01s 通过；`go run ./cmd/udpprobe 127.0.0.1:10808 "223.5.5.5:53,1.1.1.1:53,8.8.8.8:53" 12`
+     输出 "UDP OK: 会话内 3 个目标全部拿到应答，总耗时 720ms"（回包实际来自 `172.66.147.243`）；
+     复跑 `go test -count=1 ./...` 与 `check.ps1` 全绿（`exit 0`）。定性为并发/环境偶发，非产品缺陷。
+  5. 源码摸底（全部只读，逐条落到行号）：
+     - `proxy/server.go:52-75` 是**唯一**的 allowLan fail-closed 拦截点（`!IsLoopback && !HasListenAuth` 直接拒绝构造）；
+     - `proxy/handler.go:160`（SOCKS5 RFC1929）与 `576-578`（HTTP 407）**都没有回环例外**，
+       即"节点配了账密后本机也必须带账密"是既定语义（主人所说"第一项"，不算 bug）；
+     - 超长列表真凶：`NetworkView.vue:87-107` 的 `noAuthNames` 过滤条件只有 `!listenAuth`，
+       **没有 active 判定**，把全部未配鉴权的订阅节点 join 进 `el-alert` 描述（148-156），
+       无 `max-height`，把下方表单项挤出可视区；另有一条 `nodes.go:966` 的"部分节点激活失败"
+       多行通知，配 `Notifications.vue` 固定 340px 宽、无 overflow 的通知栈；
+     - 监听器重建链：`app.go:482-502`（`RestartAll` + `syncGlobalNodePort` + `syncRulesPort`），
+       **保存路径是会重建的**；但 `globalport.go:408-421` 与分流端口同样走 `proxy.NewServer`，
+       AllowLan 下缺鉴权时**静默起不来**（只进日志/status，不进那条红告警）——这是"本机也不通"最可能的真实链路；
+     - 设置页 7 页签 vs 折叠区 5 页签的完整配置清单、重复项清单（前置 / 日志 / 测试参数 / 分流 / 订阅 UA / 主题通知 / 全局节点）；
+     - 右键菜单：主列表已有 `menuplace.js` 的"量真实尺寸 + 夹视口 + 超限滚动"实现（`ContextMenu.vue:118-126 / 215-232`），
+       日志菜单另有自建 `layoutLogMenu`（`BottomPanel.vue:321-362`）——故该项需复现条件，不能盲改；
+     - 端口未分配：后端 `PortPending()==0`（`model.go:348`）、`UnassignNodePorts`（`nodeports.go:16-70`）、
+       右键"释放端口"链路齐全，**唯一缺口是编辑对话框强制 required、不允许留空/0**（`NodeDialog.vue:272-286 / 408 / 516-530`）；
+     - 局域网 IP：只有 `netutil.LocalIP()` 单值且**全仓零调用点**，无"列出全部网卡 IPv4"接口，
+       完善 5 必须先新增后端接口（建议 `GetLanInfo`）。
+  6. 产出报告：`PicoHop_源码摸底报告_T1.3.1.md`（放在主人会话目录 `chats\2026-11-26\new-chat\`，
+     通过 present_files 交付，主人转给 Gemini）。
+- **踩过的坑**：
+  1. **`Measure-Object -Line` 的行号口径与 `Grep -n` 不同**（同一文件前者约 1026、后者到 1379），
+     凡是引用"第 N 行"必须用 `Select-String` / `Grep -n` 的真实行号，否则报告里的定位全是错的。
+  2. **`check.ps1` 的 UDP 用例会被用户机前置 xray 的偶发抽风带红**：判据不是"红一次就修代码"，
+     而是"单跑 + `cmd/udpprobe` 独立探针 + 复跑全量"三步取证。本次三步都过，故不动代码。
+  3. **`npm test` 的条数不能引用历史结论**：文档里写 290，实际已是 314；每次都要实跑再报数。
+  4. **只读摸底也不能"顺手修"**：`docs/` 下没有任何业务代码改动，`git status` 只有本任务新增的两条文档记录，
+     避免把"基线恢复"和"功能开发"混进同一个提交。
+- **备注**：
+  - **关联提交**：`docs(survey): 基线恢复并完成 5 项完善与 LAN Bug 的只读源码摸底`（COMMIT_HISTORY 第 096 条）。
+  - 本轮**未改任何业务代码 / 测试 / 配置**，`main` 无新提交，未推送。
+  - 遗留待拍板（已写进报告第 6 节）：右键菜单复现三要素、完善 4 的 `AllowLanAnonymous` vs `AllowLanAuthMode`、
+    回环是否豁免鉴权、对话框置未分配时"先停用"是拦住还是自动停、`npm test` 是否并入 `check.ps1`。
+  - 摸底结论对主人的 5 项有两条"预期修正"：完善 2 已有成熟实现（需复现而非重写）；
+    完善 3 后端与右键都已支持，只差对话框放开 0。这两条能省掉一整轮无效改动。
+
