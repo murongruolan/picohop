@@ -75,3 +75,28 @@
     这也是 4 条红能一直躺在工作区里的原因。建议把 `npm test` 并入 `check.ps1`（待批准后做）。
   - `go test ./...` 本次未跑（文档记录全量约 49s 全绿），开工第一步应自行跑一遍建立可信基线，
     不要引用历史结论当现状。
+
+## 1.2 开发分支与协作方式
+
+### 任务 T1.2.1 建立开发分支 `feat/ux-refine`
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28 01:35（北京时间）
+- **任务需求**：主人要求"两位开发者不许在 `main` 上直接开发，先复制一个分支，
+  等全部做完、停桥之后由主人验收，再合并回 `main`"。本轮只做"建分支"这一件事。
+- **执行过程**：
+  1. 确认 `main` 当前 HEAD 为 `ec1c8de`（37 个提交领先 `origin/main`，仓库一直只本地提交、不推送）。
+  2. `git checkout -b feat/ux-refine`，从 `ec1c8de` 切出，工作区改动（4 个被误删的测试夹具）随之带到新分支。
+  3. 校验：`git branch -vv` 显示 `feat/ux-refine` 与 `main` 同指向 `ec1c8de`。
+- **踩过的坑**：
+  1. **`docs/` 被 `.gitignore` 排除**（只放行 `docs/USER_GUIDE.md`），第一次 `git add docs/devlog.md`
+     直接被拒（`The following paths are ignored`）。按"回滚需要文档可追溯"的要求，改用
+     `git add -f` 强制纳入跟踪，且**不改 `.gitignore` 规则本身**；如需撤销用
+     `git rm --cached docs/devlog.md docs/COMMIT_HISTORY.md`。
+  2. **分支不是"复制一份代码"**：git 的分支只是指针，切分支后工作区的未提交改动会跟过去。
+     因此必须确认"这条未提交的误删"跟到新分支后不会被顺手提交。
+- **备注**：
+  - **关联提交**：`chore(branch): 建立开发分支 feat/ux-refine，主分支只读待验收`（COMMIT_HISTORY 第 095 条）。
+  - 约定：全部任务完成后停在 `feat/ux-refine`，由主人验收再合并；期间 `main` 不再有任何新提交。
+  - 主人授权：除已列出的 5 项完善 + 1 项 bug 外，两位开发者可自行决策更优方案（只对结果与体验负责）。
+
