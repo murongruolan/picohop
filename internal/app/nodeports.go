@@ -1,16 +1,19 @@
 package app
 
-import (
-	"strings"
-
-	"github.com/murongruolan/picohop/internal/proxy"
-)
+import "strings"
 
 // UnassignNodePorts 把若干节点的本地端口「置于未分配」：先停掉正在跑的，再把端口清成 0。
 //
 // 【为什么要先停】端口为 0 的节点起不来（net.Listen 遇到 0 会随便挑一个临时端口，
 // 审查 #21 记过这个坑），所以拿掉端口之前必须先把服务停掉；否则会留下
 // "激活中却没有端口"的坏状态，配置校验会直接报这个错。
+//
+// 【T2.5 修掉的老隐患】原先这里对每个运行中的 server 直接 `s.Stop()`。但节点有
+// "链式前置"：B 把 A 当前置时，B 的监听器里存着指向 A 端口的出口链路。裸 Stop
+// 只关掉 A 自己的监听口，B 仍 Active:true、界面显示"运行中"，可它的上游已经没人
+// 监听 —— B 的每条连接都会静默超时（无报错、无通知），属于"表面正常、实际断流"。
+// 现在改成复用 Deactivate：级联口径只有一处（它会把"以这些节点为前置且正在运行"
+// 的下游一并停掉并发通知），将来新增依赖关系也不必在这里再补一遍。
 //
 // 返回真正被改动的节点数（本来就是未分配的重复操作不会计数）。
 func (a *App) UnassignNodePorts(ids []string) (int, error) {
@@ -22,17 +25,11 @@ func (a *App) UnassignNodePorts(ids []string) (int, error) {
 		want[id] = true
 	}
 
-	// 先停掉正在运行的（与 DeleteNodes 同一套路：Stop 不持锁）
-	a.mu.RLock()
-	running := make([]*proxy.Server, 0, len(ids))
-	for _, id := range ids {
-		if s := a.servers[id]; s != nil {
-			running = append(running, s)
-		}
-	}
-	a.mu.RUnlock()
-	for _, s := range running {
-		_ = s.Stop()
+	// 先走正规级联停用：它不持锁做 Stop，会把下游一并停掉并发通知、落盘。
+	// 即使这些节点本来就没在跑，Deactivate 也只是把 Active 清成 false —— 与"置未分配"
+	// 想要的终态一致，所以无条件调用比先判"有没有在跑"更省事，也不容易漏掉下游。
+	if err := a.Deactivate(ids); err != nil {
+		return 0, err
 	}
 
 	a.mu.Lock()

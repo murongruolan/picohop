@@ -1163,6 +1163,11 @@ body.cp-float-window .el-overlay-dialog {
   color: var(--cp-success);
   font-size: 11.5px;
 }
+/* 「未分配」是正常状态，不是错误也不是成功：用中性色，避免看起来像警告 */
+.cp-pending-text {
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+}
 
 /* 端口输入：数字 + 随机按钮 贴在一起 */
 .cp-port-row {

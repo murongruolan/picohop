@@ -41,6 +41,7 @@ import { useActions } from '../actions'
 import api, { notify } from '../api'
 import { menuBounds, placeMenu, placeSubmenu, viewportSize } from '../menuplace'
 import { groupOptions as buildGroupOptions, groupValueToField, isSubNode } from '../nodegroup'
+import { bulkUnassignImpact, unassignConfirmMessage } from '../nodeport.mjs'
 
 const store = useStore()
 const ui = useUi()
@@ -390,6 +391,29 @@ const doCopyAddress = run(async () => {
 /** 端口置于未分配：多选时对所选全部生效。 */
 const doUnassignPorts = run(async () => {
   const ids = store.selectedIds.length ? store.selectedIds : [node.value.id]
+  // 【运行态不再静默杀掉】选中的里面有正在跑的节点时，先把"会连带停掉哪些下游"
+  // 讲清楚再动手；全是未运行节点则保持原来的无打扰路径（那本来就是日常操作）。
+  const impact = bulkUnassignImpact({ ids, nodes: store.nodes || [] })
+  if (impact.needsConfirm) {
+    try {
+      await ElMessageBox.confirm(
+        unassignConfirmMessage({
+          subject: `选中的 ${impact.running.length} 个节点`,
+          running: impact.running,
+          dependents: impact.dependents,
+        }),
+        '有节点正在运行',
+        {
+          type: 'warning',
+          confirmButtonText: '停用并置为未分配',
+          cancelButtonText: '取消',
+          appendTo: 'body',
+        },
+      )
+    } catch {
+      return // 取消：端口与运行状态都保持原样
+    }
+  }
   try {
     const n = await store.unassignPorts(ids)
     notify('success', '已置于未分配', n > 0 ? `${n} 个节点` : '所选节点本来就是未分配')

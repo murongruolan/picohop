@@ -292,3 +292,32 @@
   - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **340/340**（新增 8 条），Go 15 包全 ok。
   - 真实 `data\config.json` 零改动：SHA256 仍为 `E670B85E…C1F31`。
   - 为 T2.5 铺路的关键结论：后端**允许** `listenPort == 0`（`Validate` 对"未分配且未激活"直接跳过端口校验，`UpdateNode` 走同一条校验），唯一挡路的是 `NodeDialog` 的 `required` 与"激活时未分配"的报错文案。
+
+## 2.5 节点端口置为未分配 + 运行态统一提醒
+
+### 任务 T2.5：「未分配」从"后端允许但界面不让"变成完整可达状态
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28（北京时间）
+- **任务需求**：
+  1. `NodeDialog` 的本地端口允许留空 / 填 `0`（未分配），并提供一键「置为未分配」；未分配时跳过范围与占用校验。
+  2. 运行中节点改成未分配时，保存前统一确认（列出会被连带停用的下游节点），提供「取消」与「停用并置为未分配」。
+  3. 右键「端口置于未分配」对运行中节点同样先确认，全未运行则保持无打扰。
+- **执行过程**：
+  1. **先查隐患（Gemini 点名的那一条）**：`UnassignNodePorts` 原来是遍历 `a.servers[id]` 直接 `s.Stop()` —— **确认为裸停**。后果：以它为链式前置且正在运行的下游节点仍 `Active:true`、界面显示"运行中"，但上游端口已没了，下游每条连接静默超时。改为复用 `Deactivate(ids)`（它自己会做级联展开 + `stopNode` + 发"连带停止了依赖节点"通知 + 落盘），再清端口。级联口径只留在 `Deactivate` 一处。
+  2. 后端补 `TestUnassignNodePortsCascadesToDependents`：A→B 链式前置，激活 B 会带起 A；对 A 置未分配后断言 ① A 端口归 0 且不激活 ② **B 必须不再 Active** ③ B 自己的端口保留 ④ `servers["n2"]` 已移除 ⑤ 终态过 `Validate`。
+  3. 前端新增 `src/nodeport.mjs`（纯函数）：`listenPortValue`（空/0/负数/脏值统一归 0）、`isPendingPort`、`portRangeError`（未分配直接放行，越界文案自带"留空/0 = 未分配"）、`unassignImpact`（只算 `front === node.id` 且 `active` 的下游）、`bulkUnassignImpact`（多选时把"在跑的"与"会被连带停的"分开，且不重复列已选中的）、`unassignConfirmMessage`（统一文案）。
+  4. `NodeDialog.vue`：去掉端口 `required`；`checkPort` 先判未分配（不再把 0 送去做占用探测）；加「置为未分配」按钮与「未分配（保存后暂不占用端口）」中性提示；保存时按归一后的 `listenPort` 做范围/占用校验（`listenPort === 0` 全跳过），`payload.listenPort` 直接写归一值；**保存前**若 `isEdit && listenPort===0 && 当前节点 active` 则 `ElMessageBox.confirm`（`appendTo: 'body'`，浮窗下同样挂到本窗 body），确认后先 `api.deactivate([id])`，停用失败则中止保存（避免"配置写未分配、实际还在跑"）。
+  5. `ContextMenu.vue`：`doUnassignPorts` 先算 `bulkUnassignImpact`，有运行中节点才确认（同一套文案/按钮），取消则端口与运行状态都不动。
+  6. 测试：`tests/nodeport.test.mjs` 6 条（归一表、范围校验、未运行不拦、运行中拦且只列运行中直接下游、确认文案三要素、右键批量不重复列下游）。
+- **踩过的坑**：
+  1. **`Deactivate` 会先 `Save()` 一次**：那一次落盘时端口还没清（配置仍是"有端口但未激活"），是合法的；清完端口后再保存一次。两次保存之间不能反过来（先清端口再停用会撞"未分配却激活"的校验）。
+  2. **不能先判"有没有在跑"再决定要不要 `Deactivate`**：`Deactivate` 对没在跑的节点只是把 `Active` 清成 false，与"置未分配"的终态一致；先判反而会漏掉"Active 但 server 已挂"的中间态。
+  3. **`unassignImpact` 只列 `active` 的下游**：把没在跑的也列出来，用户会以为要多停几个，反而不敢点确认。
+  4. **右键批量不能把已选中的下游再算作"连带"**：同一批操作里它本来就在名单里，重复列会让确认框失真。
+  5. **未分配提示不能用成功色**：它是正常状态而不是"设置成功"，用中性色（新增 `.cp-pending-text`），否则整行看起来像每次都在报"OK"。
+- **备注**：
+  - 关联提交：`feat(node): 支持端口置为未分配，运行态与链式下游统一确认`（COMMIT_HISTORY 第 101 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **346/346**（新增 6 条），Go 15 包全 ok。
+  - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85E…C1F31`。
+  - 浮窗兼容：确认框显式 `appendTo: 'body'`（浮窗自身就是独立窗口，挂本窗 body 才不会跑到主窗口去）；取消路径**不触发任何写操作**，所以 `OpenFloatDialog` 的退出唤醒路径不受影响（它只在保存成功/关闭时回传）。

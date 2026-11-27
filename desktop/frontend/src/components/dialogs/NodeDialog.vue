@@ -8,10 +8,19 @@
  */
 import { computed, reactive, ref, watch } from 'vue'
 import { CopyDocument, Key, MagicStick, Refresh } from '@element-plus/icons-vue'
+import { ElMessageBox } from 'element-plus'
 import { useStore } from '../../store'
 import { useUi } from '../../ui'
 import { useActions } from '../../actions'
 import api, { notify } from '../../api'
+import {
+  PENDING_PORT,
+  isPendingPort,
+  listenPortValue,
+  portRangeError,
+  unassignConfirmMessage,
+  unassignImpact,
+} from '../../nodeport.mjs'
 import {
   MANUAL_GROUP_ID,
   groupOptions as buildGroupOptions,
@@ -273,10 +282,17 @@ watch(
 // ---------------------------------------------------------------------------
 async function checkPort() {
   portError.value = ''
-  const p = Number(form.listenPort)
-  if (!p) {
+  // 「未分配」不是错误：留空 / 0 都是合法状态（保存后不占用端口、也起不来）。
+  // 这里必须**先**判它，否则下面的占用检测会把 0 送去做一次无意义的探测。
+  if (isPendingPort(form.listenPort)) {
     portStatus.value = null
-    portError.value = '请填写本地代理端口'
+    return
+  }
+  const p = listenPortValue(form.listenPort)
+  const rangeErr = portRangeError(p)
+  if (rangeErr) {
+    portStatus.value = null
+    portError.value = rangeErr
     return
   }
   try {
@@ -288,6 +304,16 @@ async function checkPort() {
     portError.value = String(e?.message || e)
   }
 }
+
+/** 「置为未分配」快捷按钮：一键清成 0（运行态的拦截在保存时统一做，这里只改表单）。 */
+function markPortPending() {
+  form.listenPort = 0
+  portError.value = ''
+  portStatus.value = null
+}
+
+/** 当前表单是不是"未分配"（模板里用它决定显示哪种提示）。 */
+const portPending = computed(() => isPendingPort(form.listenPort))
 
 /**
  * 随机端口。
@@ -358,14 +384,19 @@ async function save() {
     notify('warning', '远程端口不合法', '应在 1-65535 之间')
     return
   }
-  if (!(Number(form.listenPort) >= 1024 && Number(form.listenPort) <= 65535)) {
-    notify('warning', '本地端口不合法', '建议使用 1024 以上、且未被占用的端口')
+  // 本地端口：未分配（留空 / 0）是合法终态，只有真正分配了才校验范围与占用。
+  const listenPort = listenPortValue(form.listenPort)
+  const rangeErr = portRangeError(listenPort)
+  if (rangeErr) {
+    notify('warning', '本地端口不合法', rangeErr)
     return
   }
-  const st = portStatus.value
-  if (st && !st.free) {
-    notify('warning', '本地端口被占用', st.message || '')
-    return
+  if (listenPort !== PENDING_PORT) {
+    const st = portStatus.value
+    if (st && !st.free) {
+      notify('warning', '本地端口被占用', st.message || '')
+      return
+    }
   }
 
   // 分组在界面上用哨兵值表示"手动组"，下拉里没选时也算手动组（与 groupChoice 的取值一致）。
@@ -388,6 +419,41 @@ async function save() {
     if (!ok) return // 用户取消：什么都不保存，也不关对话框
   }
 
+  // 【运行态的统一提醒】把"正在跑的节点"改成未分配端口，是**会断流**的操作：
+  // 它自己要先停，以它为链式前置的下游也得一起停（否则下游会指向一个没人监听的
+  // 端口，静默超时）。所以这里拦一次，把下游名字都列出来再让用户决定。
+  // 只拦"编辑 + 未分配 + 当前 active"：新增节点还不存在运行态，未运行节点置未分配
+  // 本来就是日常操作，不该被打扰。
+  if (isEdit.value && listenPort === PENDING_PORT) {
+    const current = (store.nodes || []).find((n) => n.id === form.id) || {}
+    const impact = unassignImpact({ node: current, nodes: store.nodes || [] })
+    if (impact.needsConfirm) {
+      try {
+        await ElMessageBox.confirm(
+          unassignConfirmMessage({ subject: `节点「${current.name || form.name}」`, dependents: impact.dependents }),
+          '该节点正在运行',
+          {
+            type: 'warning',
+            confirmButtonText: '停用并置为未分配',
+            cancelButtonText: '取消',
+            // 浮窗（?float=node）里 ElMessageBox 默认会挂到 body，浮窗本身是个无边框窗口，
+            // 挂 body 没问题；这里显式写出来是为了不让它继承对话框的 append-to-body 层级。
+            appendTo: 'body',
+          },
+        )
+      } catch {
+        return // 取消：留在编辑框，一个字段都不写
+      }
+      try {
+        await api.deactivate([form.id])
+      } catch (e) {
+        // 停用失败就不该继续保存：否则会出现"配置写着未分配、实际还在跑"的错位
+        notify('error', '停用失败，未保存', String(e?.message || e))
+        return
+      }
+    }
+  }
+
   const payload = JSON.parse(JSON.stringify(form))
   // 【分组字段怎么落盘】订阅节点的 Group 由**订阅归属**决定（internal/app 的
   // normalizeGroupLocked 会把它带回来的值清空），所以：
@@ -405,7 +471,7 @@ async function save() {
       return
     }
   }
-  payload.listenPort = Number(payload.listenPort)
+  payload.listenPort = listenPort
   payload.port = Number(payload.port)
   payload.alterId = Number(payload.alterId) || 0
   payload.upMbps = Number(payload.upMbps) || 0
@@ -513,20 +579,22 @@ const flowOptions = [
         </div>
       </el-form-item>
 
-      <!-- 端口：刻意排在协议参数之前 -->
-      <el-form-item label="本地代理端口" required>
+      <!-- 端口：刻意排在协议参数之前。可以留空/填 0 =「未分配」（不占端口、未激活时起不来） -->
+      <el-form-item label="本地代理端口">
         <div class="cp-port-row">
           <el-input
             v-model="form.listenPort"
             style="width: 178px"
             type="number"
-            placeholder="10810"
+            placeholder="留空 = 未分配"
             @blur="checkPort"
           >
             <template #prepend>127.0.0.1:</template>
           </el-input>
           <el-button :icon="MagicStick" @click="randomPort">随机</el-button>
-          <span v-if="portError" class="cp-error-text">{{ portError }}</span>
+          <el-button @click="markPortPending">置为未分配</el-button>
+          <span v-if="portPending" class="cp-pending-text">未分配（保存后暂不占用端口）</span>
+          <span v-else-if="portError" class="cp-error-text">{{ portError }}</span>
           <span v-else-if="portStatus && portStatus.free" class="cp-ok-text">端口可用</span>
         </div>
       </el-form-item>
