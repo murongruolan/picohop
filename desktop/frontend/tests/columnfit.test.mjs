@@ -23,6 +23,7 @@ import {
   SORT_ICON_PX,
   estimateTextWidth,
   fitColumnWidths,
+  fillSurplusWidths,
   headerMinWidth,
 } from '../src/columnfit.js'
 
@@ -509,6 +510,79 @@ test('store：自适应结果不落盘，用户拖过之后清空自适应，重
   assert.ok(resetW, '找不到 resetColumnWidths')
   assert.match(resetW[1], /removeItem\(LS_COL_WIDTHS\)/, '「重置列宽」要清掉用户记录')
   assert.match(resetW[1], /this\.autoColumnWidths = \{\}/, '「重置列宽」后应当回到自适应')
+})
+
+/**
+ * ⑩ 宽屏铺满（T2.9-A）：`fillSurplusWidths` 只放大、不缩小。
+ *
+ * 【为什么这批用例是"主人截图那块白板"的机器判据】用户拖过列宽之后，自适应永久让位，
+ * 而拖拽记录的总宽常常小于窗口宽 —— 旧行为下表格右边就空一块。新函数的规矩是
+ * "总宽小于可用宽度就按权重补满、总宽不小于可用宽度就一个像素都不动"。
+ */
+const itemsOf = (widths, mins = {}) =>
+  Object.entries(widths).map(([key, width]) => ({ key, width, min: mins[key] || 0 }))
+
+test('总宽小于可用宽度：按权重同比例放大，总和精确等于可用宽度', () => {
+  const items = itemsOf({ a: 200, b: 100, c: 300 })
+  const out = fillSurplusWidths({ available: 1200, items, tailKey: 'c' })
+  assert.ok(out)
+  assert.equal(Object.values(out).reduce((s, w) => s + w, 0), 1200, '不能留 1px 白边')
+  assert.ok(out.a > 200 && out.b > 100 && out.c > 300, '每一列都要变大')
+  assert.ok(out.a > out.b, '宽的列放大的绝对值也该更多（按权重，不是平均分）')
+})
+
+test('放大后各列的相对比例基本保持（不是把长列拉平）', () => {
+  const items = itemsOf({ a: 200, b: 100 })
+  const out = fillSurplusWidths({ available: 900, items, tailKey: 'b' })
+  const ratio = out.a / out.b
+  assert.ok(Math.abs(ratio - 2) < 0.05, '比例应接近 2，实际 ' + ratio)
+})
+
+test('总宽已经铺满：返回 null，不产生任何抖动', () => {
+  const items = itemsOf({ a: 400, b: 400 })
+  assert.equal(fillSurplusWidths({ available: 800, items, tailKey: 'b' }), null)
+})
+
+test('总宽超过可用宽度（窄窗）：返回 null，保留横向滚动而不是压窄列', () => {
+  const items = itemsOf({ a: 600, b: 600 })
+  assert.equal(fillSurplusWidths({ available: 800, items, tailKey: 'b' }), null)
+})
+
+test('1px 容差：总量与可用宽度只差 1px 时不动（避免取整来回抖）', () => {
+  const items = itemsOf({ a: 400, b: 399 })
+  assert.equal(fillSurplusWidths({ available: 800, items, tailKey: 'b' }), null)
+})
+
+test('min 兜底：宽度小于下限时按线下限参与分配（不会把列压到看不见）', () => {
+  const items = itemsOf({ a: 10, b: 10 }, { a: 100, b: 100 })
+  const out = fillSurplusWidths({ available: 400, items, tailKey: 'b' })
+  assert.ok(out.a >= 100 && out.b >= 100)
+  assert.equal(out.a + out.b, 400)
+})
+
+test('单列：直接吃满', () => {
+  const out = fillSurplusWidths({ available: 900, items: itemsOf({ a: 300 }), tailKey: 'a' })
+  assert.equal(out.a, 900)
+})
+
+test('空列集合 / 可用宽度为 0 / 数据脏：一律返回 null（不炸也不乱动）', () => {
+  assert.equal(fillSurplusWidths({ available: 800, items: [] }), null)
+  assert.equal(fillSurplusWidths({ available: 0, items: itemsOf({ a: 100 }) }), null)
+  assert.equal(fillSurplusWidths({ available: 800, items: null }), null)
+  assert.doesNotThrow(() => fillSurplusWidths({ available: 800, items: [{ key: 'a', width: NaN }] }))
+})
+
+test('没有传 tailKey 时，最后一列自动吃掉零头', () => {
+  const out = fillSurplusWidths({ available: 1001, items: itemsOf({ a: 200, b: 200, c: 200 }) })
+  assert.equal(Object.values(out).reduce((s, w) => s + w, 0), 1001)
+})
+
+test('组件接线：用户模式才铺满，自适应模式跳过（避免 1px 抖动）', () => {
+  const src = readFileSync(new URL('../src/components/NodeTable.vue', import.meta.url), 'utf8')
+  assert.match(src, /if \(autoMode\.value\) return null/, '自适应模式必须直接跳过')
+  assert.match(src, /fillSurplusWidths\(/, '必须调用铺满函数')
+  assert.match(src, /const filled = fillWidths\.value[\s\S]{0,80}return filled\[c\.key\]/, 'widthOf 要优先用铺满结果')
+  assert.match(src, /if \(fillWidths\.value\) return undefined/, '铺满生效时不再给 min-width（否则走弹性列分支）')
 })
 
 /**

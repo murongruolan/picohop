@@ -122,6 +122,15 @@ const overview = computed(() =>
   }),
 )
 
+/**
+ * 吸顶工具条上保留的两格状态（T2.9-B）。
+ *
+ * 「全局前置」「活跃端口」已从界面删掉 —— 顶栏一直显示节点数与全局前置地址，
+ * 再放两张同内容的卡只是白占一屏高度。取值仍然走 `routeOverview`（纯函数，
+ * 有单测钉着），组件只挑要渲染的两格，避免另写一套口径。
+ */
+const barCells = computed(() => (overview.value || []).filter((r) => r.key === 'mode' || r.key === 'global'))
+
 /** 顶部快捷直达栏（与总览卡的分工：卡说"现在什么样"，栏说"去哪儿改"）。 */
 const quickLinks = computed(() =>
   buildQuickLinks({
@@ -337,284 +346,353 @@ async function save() {
 
 <template>
   <div class="cp-net">
-    <!-- ① 当前路由总览：四格一眼看清"现在出口是什么"（T2.4） -->
-    <div class="cp-overview">
-      <div
-        v-for="row in overview"
-        :key="row.key"
-        class="cp-ov-cell"
-        :class="`is-${row.action}`"
-        :title="row.hint"
-        @click="onOverviewClick(row)"
-      >
-        <div class="cp-ov-label">{{ row.label }}</div>
-        <div class="cp-ov-value">{{ row.value }}</div>
-      </div>
-    </div>
-
-    <!-- ② 快捷直达：去哪儿改（与上面的总览卡分工） -->
-    <div class="cp-quick">
-      <button v-for="q in quickLinks" :key="q.key" class="cp-quick-btn" @click="openSettingsTab(q.tab)">
-        <span class="cp-quick-label">{{ q.label }}</span>
-        <span class="cp-quick-text" :class="`is-${q.kind || 'off'}`">{{ q.text }}</span>
-      </button>
-    </div>
-
-    <!-- ③ 怎么连：一句话讲清架构 + 选中地址 + 端口路由表 -->
-    <div v-if="lanInfo" class="cp-net-guide">
-      <div class="cp-guide-title">局域网怎么连</div>
-      <div class="cp-guide-lean">
-        本软件每个端口都是 SOCKS5 / HTTP 混合入口；局域网设备填哪个端口，流量就走对应的节点或分流规则。
-      </div>
-
-      <div class="cp-guide-addr">
-        <span class="cp-guide-addr-label">填这个地址</span>
-        <el-select v-model="lanHost" size="small" class="cp-guide-addr-pick" filterable>
-          <el-option
-            v-for="a in addresses"
-            :key="a.ip"
-            :label="`${a.ip}（${a.iface}${a.isVirtual ? ' · 虚拟网卡' : ''}${a.recommended ? ' · 推荐' : ''}）`"
-            :value="a.ip"
-          >
-            <span :class="{ 'is-dim': a.isVirtual }">{{ a.ip }}</span>
-            <span class="cp-opt-tail">{{ a.iface }}{{ a.isVirtual ? ' · 虚拟' : '' }}</span>
-          </el-option>
-        </el-select>
-        <el-button size="small" plain @click="copyHost">复制 IP</el-button>
-        <span v-if="!hasLanAddr" class="cp-guide-warn">未检测到物理局域网地址（只找到虚拟网卡）</span>
-      </div>
-      <div v-if="form.allowLan" class="cp-guide-tip">
-        若局域网设备连不上，请检查 Windows 防火墙是否放行本程序入站端口。
-      </div>
-
-      <div ref="portsRef" class="cp-guide-table">
-        <div class="cp-guide-th">
-          <span class="cp-col-port">端口</span>
-          <span class="cp-col-use">用途 / 出口</span>
-          <span class="cp-col-scope">可达范围与鉴权</span>
-          <span class="cp-col-act">复制</span>
-        </div>
-        <div v-if="!endpoints.length" class="cp-guide-empty">
-          还没有可用端口：请先在上方列表激活节点，或启用全局节点端口 / 分流端口。
-        </div>
-        <div v-for="ep in endpoints" :key="`${ep.kind}:${ep.id || ep.port}`" class="cp-guide-tr">
-          <span class="cp-col-port">{{ ep.port }}</span>
-          <span class="cp-col-use" :title="endpointPurpose(ep)">{{ endpointPurpose(ep) }}</span>
-          <span class="cp-col-scope">
-            <span class="cp-badge" :class="`is-${endpointBadge(ep, lanInfo).kind}`">
-              {{ endpointBadge(ep, lanInfo).text }}
-            </span>
-          </span>
-          <span class="cp-col-act">
-            <el-button
-              v-for="item in endpointCopyItems(ep, lanHost)"
-              :key="item.key"
-              size="small"
-              link
-              type="primary"
-              :loading="copying === `${ep.kind}:${ep.id || ep.port}:${item.key}`"
-              :disabled="!ep.running"
-              @click="copyEndpoint(ep, item)"
-            >
-              {{ item.label }}
-            </el-button>
-          </span>
-        </div>
-      </div>
-    </div>
-
-    <div class="cp-net-form">
-      <div class="cp-net-row">
-        <span class="cp-net-label">允许局域网</span>
-        <el-tooltip
-          content="打开后节点监听 0.0.0.0，局域网内其它设备也能用；默认要求这些节点先配好本地端口鉴权（用户名 + 密码），否则会拒绝启动"
-          placement="top"
-          :show-after="400"
+    <!--
+      ① 吸顶单行工具条（T2.9-B）
+      主人明确"平时不会全屏用"，所以顶栏必须常在：左边是状态与直达（系统代理、
+      全局节点、前置/分流/更多设置），右边钉死「保存」——滚到哪儿抬手都能点到。
+      「全局前置」「活跃端口」两张卡已删：顶栏本来就常驻这两项，重复占高度。
+    -->
+    <div class="cp-net-bar">
+      <div class="cp-bar-cells">
+        <button
+          v-for="row in barCells"
+          :key="row.key"
+          class="cp-bar-cell"
+          :class="`is-${row.action}`"
+          :title="row.hint"
+          @click="onOverviewClick(row)"
         >
-          <el-switch v-model="form.allowLan" size="small" />
-        </el-tooltip>
-      </div>
-
-      <div class="cp-net-row cp-net-subrow">
-        <span class="cp-net-label">局域网免密</span>
-        <el-tooltip
-          content="打开后不再强制「局域网访问必须配账密」：没配鉴权的节点也能启动并对外服务。已配账密的节点仍然照旧校验。这是一次显式的安全降级"
-          placement="top"
-          :show-after="400"
+          <span class="cp-bar-label">{{ row.label }}</span>
+          <span class="cp-bar-value">{{ row.value }}</span>
+        </button>
+        <button
+          v-for="q in quickLinks"
+          :key="q.key"
+          class="cp-bar-link"
+          :title="q.text"
+          @click="openSettingsTab(q.tab)"
         >
-          <el-switch
-            :model-value="form.allowLanAnonymous"
-            :disabled="!form.allowLan"
-            size="small"
-            @change="onAnonymousChange"
-          />
-        </el-tooltip>
-        <span class="cp-net-inline-hint">允许局域网免密访问（无需鉴权）</span>
+          <span class="cp-bar-link-label">{{ q.label }}</span>
+          <span class="cp-bar-link-text" :class="`is-${q.kind || 'off'}`">{{ q.text }}</span>
+        </button>
       </div>
-
-      <div class="cp-net-row cp-net-subrow">
-        <span class="cp-net-label">本机免密</span>
-        <el-tooltip
-          content="开启后，来自 127.0.0.1 / ::1 的连接不再校验账密；局域网其它设备仍然要账密。Windows 系统代理只能填 host:port、填不了账号密码，所以配了账密的节点会让本机系统代理直接不可用 —— 这种场景就该打开它"
-          placement="top"
-          :show-after="400"
-        >
-          <el-switch v-model="form.lanAuthExemptLoopback" size="small" />
-        </el-tooltip>
-        <span class="cp-net-inline-hint">本机回环（127.0.0.1）免密</span>
-      </div>
-      <div v-if="showLoopbackHint" class="cp-net-row cp-net-hintrow">
-        <span class="cp-net-label" />
-        <span class="cp-net-hint is-warn">
-          有节点已配账密：本机系统代理填不了账密，会连不上。建议打开「本机回环免密」
-        </span>
-      </div>
-
-      <el-alert
-        v-if="alert"
-        :type="alert.kind === 'ok' ? 'success' : alert.kind === 'danger' ? 'error' : 'warning'"
-        :closable="false"
-        show-icon
-        :title="alert.title"
-        :description="alert.desc"
-        class="cp-net-alert"
-      />
-
-      <!-- 三个监听口的统一诊断：谁没起来、为什么，一眼可见 -->
-      <div class="cp-net-diag">
-        <div class="cp-net-diag-title">监听状态</div>
-        <div v-for="row in diagnostics" :key="row.key" class="cp-diag-row">
-          <span class="cp-diag-dot" :class="`is-${row.kind}`" />
-          <span class="cp-diag-label">{{ row.label }}</span>
-          <span class="cp-diag-text" :class="`is-${row.kind}`">{{ row.text }}</span>
-        </div>
-      </div>
-
-      <div class="cp-net-row">
-        <span class="cp-net-label">起始端口</span>
-        <el-input v-model="form.portStart" size="small" type="number" class="cp-net-num" />
-      </div>
-
-      <div class="cp-net-row">
-        <span class="cp-net-label">空闲自动断开</span>
-        <el-input v-model="form.idleTimeoutSec" size="small" type="number" class="cp-net-num">
-          <template #append>秒</template>
-        </el-input>
-      </div>
-
-      <!-- 全局节点端口：给「全局节点」单独开的一个固定口，与它是否被激活无关 -->
-      <div class="cp-net-row">
-        <span class="cp-net-label">全局节点端口</span>
-        <el-input
-          v-model="form.globalNodePort"
-          size="small"
-          type="number"
-          class="cp-net-num"
-          placeholder="0 = 关闭"
-        />
-        <el-tooltip
-          content="设置全局节点后，不论该节点是否处于激活状态，从这个端口走都会走全局节点的流量（协议与节点端口一致：SOCKS5 + HTTP）。首次设置全局节点时会自动分配一个端口，之后换全局节点端口不变；填 0 = 关闭，空值/非法值按 0 处理"
-          placement="top"
-          :show-after="400"
-        >
-          <span class="cp-tip-icon">?</span>
-        </el-tooltip>
-      </div>
-      <div class="cp-net-row cp-net-hintrow">
-        <span class="cp-net-label" />
-        <span class="cp-net-hint" :class="`is-${globalPortHint.kind}`">{{ globalPortHint.text }}</span>
-      </div>
-
-      <div class="cp-net-row">
-        <el-button size="small" type="primary" plain :loading="saving" :disabled="!dirty" @click="save">
-          保存
-        </el-button>
+      <div class="cp-bar-save">
+        <span v-if="dirty" class="cp-dirty-badge">未保存</span>
         <el-tooltip content="保存后会重启节点让监听设置生效" placement="top" :show-after="400">
-          <span class="cp-dim">?</span>
+          <el-button
+            size="small"
+            type="primary"
+            :class="{ 'is-dirty': dirty }"
+            :loading="saving"
+            :disabled="!dirty"
+            @click="save"
+          >
+            保存
+          </el-button>
         </el-tooltip>
       </div>
+    </div>
+
+    <!--
+      ② 常规窗口就左右分栏（≥760px，不再等全屏）：左=开关/诊断/端口，右=怎么连。
+      极窄窗口才折回单列。
+    -->
+    <div class="cp-net-body">
+      <section class="cp-net-col is-controls">
+        <!-- 三个开关一行紧凑排列（不再竖着堆三行占高度） -->
+        <div class="cp-switch-grid">
+          <div class="cp-switch-item">
+            <div class="cp-switch-head">
+              <span class="cp-switch-label">允许局域网</span>
+              <el-tooltip
+                content="打开后节点监听 0.0.0.0，局域网内其它设备也能用；默认要求这些节点先配好本地端口鉴权（用户名 + 密码），否则会拒绝启动"
+                placement="top"
+                :show-after="400"
+              >
+                <el-switch v-model="form.allowLan" size="small" />
+              </el-tooltip>
+            </div>
+            <div class="cp-switch-note">其它设备也能连（监听 0.0.0.0）</div>
+          </div>
+
+          <div class="cp-switch-item">
+            <div class="cp-switch-head">
+              <span class="cp-switch-label">局域网免密</span>
+              <el-tooltip
+                content="打开后不再强制「局域网访问必须配账密」：没配鉴权的节点也能启动并对外服务。已配账密的节点仍然照旧校验。这是一次显式的安全降级"
+                placement="top"
+                :show-after="400"
+              >
+                <el-switch
+                  :model-value="form.allowLanAnonymous"
+                  :disabled="!form.allowLan"
+                  size="small"
+                  @change="onAnonymousChange"
+                />
+              </el-tooltip>
+            </div>
+            <div class="cp-switch-note is-risk">{{ form.allowLan ? '局域网内无需鉴权（安全降级）' : '需先开启「允许局域网」' }}</div>
+          </div>
+
+          <div class="cp-switch-item">
+            <div class="cp-switch-head">
+              <span class="cp-switch-label">本机免密</span>
+              <el-tooltip
+                content="开启后，来自 127.0.0.1 / ::1 的连接不再校验账密；局域网其它设备仍然要账密。Windows 系统代理只能填 host:port、填不了账号密码，所以配了账密的节点会让本机系统代理直接不可用 —— 这种场景就该打开它"
+                placement="top"
+                :show-after="400"
+              >
+                <el-switch v-model="form.lanAuthExemptLoopback" size="small" />
+              </el-tooltip>
+            </div>
+            <div class="cp-switch-note">回环（127.0.0.1）连接免校验</div>
+          </div>
+        </div>
+
+        <div v-if="showLoopbackHint" class="cp-net-hint is-warn cp-loop-hint">
+          有节点已配账密：本机系统代理填不了账密，会连不上。建议打开「本机回环免密」
+        </div>
+
+        <el-alert
+          v-if="alert"
+          :type="alert.kind === 'ok' ? 'success' : alert.kind === 'danger' ? 'error' : 'warning'"
+          :closable="false"
+          show-icon
+          :title="alert.title"
+          :description="alert.desc"
+          class="cp-net-alert"
+        />
+
+        <!-- 三个监听口的统一诊断：谁没起来、为什么，一眼可见 -->
+        <div class="cp-net-diag">
+          <div class="cp-net-diag-title">监听状态</div>
+          <div v-for="row in diagnostics" :key="row.key" class="cp-diag-row">
+            <span class="cp-diag-dot" :class="`is-${row.kind}`" />
+            <span class="cp-diag-label">{{ row.label }}</span>
+            <span class="cp-diag-text" :class="`is-${row.kind}`">{{ row.text }}</span>
+          </div>
+        </div>
+
+        <!-- 三个数字框横向紧凑：一行放完，去掉原来的三行纵向大留白 -->
+        <div class="cp-port-grid">
+          <label class="cp-port-item">
+            <span class="cp-port-label">起始端口</span>
+            <el-input v-model="form.portStart" size="small" type="number" class="cp-port-num" />
+          </label>
+          <label class="cp-port-item">
+            <span class="cp-port-label">空闲自动断开</span>
+            <el-input v-model="form.idleTimeoutSec" size="small" type="number" class="cp-port-num">
+              <template #append>秒</template>
+            </el-input>
+          </label>
+          <label class="cp-port-item">
+            <span class="cp-port-label">
+              全局节点端口
+              <el-tooltip
+                content="设置全局节点后，不论该节点是否处于激活状态，从这个端口走都会走全局节点的流量（协议与节点端口一致：SOCKS5 + HTTP）。首次设置全局节点时会自动分配一个端口，之后换全局节点端口不变；填 0 = 关闭，空值/非法值按 0 处理"
+                placement="top"
+                :show-after="400"
+              >
+                <span class="cp-tip-icon">?</span>
+              </el-tooltip>
+            </span>
+            <el-input
+              v-model="form.globalNodePort"
+              size="small"
+              type="number"
+              class="cp-port-num"
+              placeholder="0 = 关闭"
+            />
+          </label>
+        </div>
+        <div class="cp-net-hint cp-port-hint" :class="`is-${globalPortHint.kind}`">{{ globalPortHint.text }}</div>
+      </section>
+
+      <!-- ③ 怎么连：一句话讲清架构 + 选中地址 + 端口路由表（右栏吃满宽度） -->
+      <section v-if="lanInfo" class="cp-net-col is-guide">
+        <div class="cp-net-guide">
+          <div class="cp-guide-title">局域网怎么连</div>
+          <div class="cp-guide-lean">
+            本软件每个端口都是 SOCKS5 / HTTP 混合入口；局域网设备填哪个端口，流量就走对应的节点或分流规则。
+          </div>
+
+          <!-- 地址条与「复制 IP」同一行：不再各占一行吃掉高度 -->
+          <div class="cp-guide-addr">
+            <span class="cp-guide-addr-label">填这个地址</span>
+            <el-select v-model="lanHost" size="small" class="cp-guide-addr-pick" filterable>
+              <el-option
+                v-for="a in addresses"
+                :key="a.ip"
+                :label="`${a.ip}（${a.iface}${a.isVirtual ? ' · 虚拟网卡' : ''}${a.recommended ? ' · 推荐' : ''}）`"
+                :value="a.ip"
+              >
+                <span :class="{ 'is-dim': a.isVirtual }">{{ a.ip }}</span>
+                <span class="cp-opt-tail">{{ a.iface }}{{ a.isVirtual ? ' · 虚拟' : '' }}</span>
+              </el-option>
+            </el-select>
+            <el-button size="small" plain @click="copyHost">复制 IP</el-button>
+          </div>
+          <div class="cp-guide-tip">
+            <span v-if="!hasLanAddr" class="cp-guide-warn">未检测到物理局域网地址（只找到虚拟网卡）。</span>
+            <span v-if="form.allowLan">若局域网设备连不上，请检查 Windows 防火墙是否放行本程序入站端口。</span>
+          </div>
+
+          <!-- 端口路由表自己在卡片里滚：表再长也不会把整页顶下去 -->
+          <div ref="portsRef" class="cp-guide-table">
+            <div class="cp-guide-th">
+              <span class="cp-col-port">端口</span>
+              <span class="cp-col-use">用途 / 出口</span>
+              <span class="cp-col-scope">可达范围与鉴权</span>
+              <span class="cp-col-act">复制</span>
+            </div>
+            <div v-if="!endpoints.length" class="cp-guide-empty">
+              还没有可用端口：请先在上方列表激活节点，或启用全局节点端口 / 分流端口。
+            </div>
+            <div v-for="ep in endpoints" :key="`${ep.kind}:${ep.id || ep.port}`" class="cp-guide-tr">
+              <span class="cp-col-port">{{ ep.port }}</span>
+              <span class="cp-col-use" :title="endpointPurpose(ep)">{{ endpointPurpose(ep) }}</span>
+              <span class="cp-col-scope">
+                <span class="cp-badge" :class="`is-${endpointBadge(ep, lanInfo).kind}`">
+                  {{ endpointBadge(ep, lanInfo).text }}
+                </span>
+              </span>
+              <span class="cp-col-act">
+                <el-button
+                  v-for="item in endpointCopyItems(ep, lanHost)"
+                  :key="item.key"
+                  size="small"
+                  link
+                  type="primary"
+                  :loading="copying === `${ep.kind}:${ep.id || ep.port}:${item.key}`"
+                  :disabled="!ep.running"
+                  @click="copyEndpoint(ep, item)"
+                >
+                  {{ item.label }}
+                </el-button>
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
+/* 【为什么要 padding: 0】滚动容器就是 .cp-net 本身，吸顶工具条是它的直接孩子；
+   任何 padding-top 都会在吸顶时漏出一条缝（内容从缝里穿过去）。内边距交给工具条与主体各自带。 */
 .cp-net {
   height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 0;
   min-height: 0;
-  padding: 8px 10px;
+  padding: 0;
   overflow: auto;
 }
-/* ---- 当前路由总览（T2.4） ---- */
-.cp-overview {
+/* ---- 吸顶单行工具条（T2.9-B） ---- */
+/* 保存按钮钉在右侧，滚到哪儿都抬手可点。 */
+.cp-net-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
+  padding: 6px 10px;
+  background: var(--cp-bg-2, rgb(28 28 30 / 96%));
+  border-bottom: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
+  backdrop-filter: blur(8px);
 }
-.cp-ov-cell {
-  flex: 1 1 150px;
-  min-width: 140px;
-  border: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
-  border-radius: 6px;
-  padding: 5px 9px;
-  background: rgb(255 255 255 / 2%);
-  cursor: pointer;
-  transition: border-color 0.15s;
-}
-.cp-ov-cell:hover {
-  border-color: var(--cp-brand, rgb(255 255 255 / 24%));
-}
-.cp-ov-label {
-  font-size: 11.5px;
-  color: var(--cp-text-3);
-}
-.cp-ov-value {
-  font-size: 12.5px;
-  color: var(--cp-text-1, var(--cp-text-2));
-  margin-top: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* ---- 快捷直达栏 ---- */
-.cp-quick {
+.cp-bar-cells {
   display: flex;
+  align-items: center;
   gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
   flex-wrap: wrap;
 }
-.cp-quick-btn {
-  display: flex;
+.cp-bar-cell,
+.cp-bar-link {
+  display: inline-flex;
   align-items: baseline;
   gap: 6px;
   border: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
   background: transparent;
   border-radius: 5px;
-  padding: 3px 8px;
+  padding: 2px 8px;
   cursor: pointer;
   color: var(--cp-text-2);
   font-size: 12px;
+  max-width: 260px;
 }
-.cp-quick-btn:hover {
+.cp-bar-cell:hover,
+.cp-bar-link:hover {
   border-color: var(--cp-brand, rgb(255 255 255 / 24%));
 }
-.cp-quick-label {
-  color: var(--cp-text-2);
-}
-.cp-quick-text {
+.cp-bar-label,
+.cp-bar-link-label {
   color: var(--cp-text-3);
-  font-size: 11.5px;
-  max-width: 220px;
+  flex: 0 0 auto;
+}
+.cp-bar-value,
+.cp-bar-link-text {
+  color: var(--cp-text-1, var(--cp-text-2));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cp-quick-text.is-ok {
+.cp-bar-link-text {
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+}
+.cp-bar-link-text.is-ok {
   color: var(--cp-success);
 }
-.cp-quick-text.is-warn {
+.cp-bar-link-text.is-warn {
   color: var(--cp-danger);
+}
+.cp-bar-save {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+/* 有未保存改动才亮：常态低调（disabled），脏态描边+角标，一眼知道"还没存" */
+.cp-bar-save .el-button.is-dirty {
+  box-shadow: 0 0 0 2px rgb(64 158 255 / 35%);
+}
+.cp-dirty-badge {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 9px;
+  color: var(--cp-warning, #e6a23c);
+  border: 1px solid rgb(230 162 60 / 45%);
+}
+
+/* ---- 双栏主体（T2.9-B） ---- */
+/* 常规桌面窗口（≥760px）就左右分栏，不再等全屏；更窄才折回单列。 */
+.cp-net-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 8px 10px 12px;
+  align-items: start;
+  min-height: 0;
+}
+@media (min-width: 760px) {
+  .cp-net-body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  }
+}
+.cp-net-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
 }
 /* ---- 「怎么连」指南（T2.3） ---- */
 .cp-net-guide {
@@ -625,7 +703,7 @@ async function save() {
   border-radius: 6px;
   padding: 8px 10px;
   background: rgb(255 255 255 / 2%);
-  max-width: 720px;
+  min-width: 0;
 }
 .cp-guide-title {
   font-size: 12.5px;
@@ -648,7 +726,9 @@ async function save() {
   color: var(--cp-text-2);
 }
 .cp-guide-addr-pick {
-  width: 320px;
+  flex: 1 1 auto;
+  min-width: 180px;
+  max-width: 420px;
 }
 .cp-guide-tip,
 .cp-guide-warn {
@@ -672,9 +752,14 @@ async function save() {
   flex-direction: column;
   gap: 2px;
   margin-top: 2px;
+  /* 表自己滚：端口一多也不会把整页顶下去（表头随手一起滚，行数不多时无感） */
+  overflow-y: auto;
+  max-height: 46vh;
+  min-height: 0;
 }
 .cp-guide-th,
 .cp-guide-tr {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -741,37 +826,59 @@ async function save() {
   color: var(--cp-text-3);
   border-style: dashed;
 }
-.cp-net-form {
+/* ---- 三开关一行 / 三数字框一行（紧凑版式） ---- */
+.cp-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px 12px;
+}
+.cp-switch-item {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  min-width: 320px;
-  max-width: 520px;
+  gap: 2px;
+  min-width: 0;
 }
-.cp-net-row {
+.cp-switch-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cp-switch-label {
   font-size: 12.5px;
   color: var(--cp-text-2);
 }
-.cp-net-subrow {
-  margin-top: -4px;
-  padding-left: 0;
+.cp-switch-note {
+  font-size: 11.5px;
+  color: var(--cp-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.cp-net-label {
-  flex: 0 0 96px;
+.cp-switch-note.is-risk {
+  color: var(--cp-warning, #e6a23c);
+}
+.cp-port-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px 12px;
+}
+.cp-port-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.cp-port-label {
+  font-size: 12px;
   color: var(--cp-text-2);
 }
-.cp-net-inline-hint {
-  font-size: 12px;
+.cp-port-num {
+  width: 100%;
+}
+.cp-tip-icon {
   color: var(--cp-text-3);
-}
-.cp-net-num {
-  width: 140px;
-}
-.cp-net-hintrow {
-  margin-top: -2px;
+  cursor: help;
 }
 .cp-net-hint {
   font-size: 12px;
@@ -782,6 +889,12 @@ async function save() {
 }
 .cp-net-hint.is-warn {
   color: var(--cp-danger);
+}
+.cp-loop-hint {
+  color: var(--cp-warning, #e6a23c);
+}
+.cp-port-hint {
+  margin-top: -4px;
 }
 .cp-net-alert {
   margin: 0;

@@ -21,7 +21,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { buildToTemp } from './helpers/vitebuild.mjs'
 import { fileURLToPath } from 'node:url'
 import {
   SPEED_MAX_MIB_DEFAULT,
@@ -215,11 +215,8 @@ test('SettingsDialog.vue 能被 vite 构建（语法/导入都要真的成立）
   // 【为什么在用例里再构建一次】上面全是文本断言：把 `normalizeSpeedBudgets` 写成
   // 一个不存在的导入名，正则照样匹配得上、用例照样绿 —— 而真机一打开设置就白屏。
   // 这里跑一次真正的构建（只对这一个文件所在的工程），把这类错误拦在 npm test 里。
-  // npm run build 的产物落在 desktop/frontend/dist/，与 check.ps1 用的是同一份。
-  const root = fileURLToPath(new URL('..', import.meta.url))
-  const out = execFileSync(process.execPath, [
-    fileURLToPath(new URL('../node_modules/vite/bin/vite.js', import.meta.url)),
-    'build',
-  ], { cwd: root, encoding: 'utf8' })
+  // 【为什么落临时目录而不是 dist】并行跑用例时不止一处在跑 vite build，同时往
+  // dist 里 emptyOutDir 会撞 ENOTEMPTY（详见 tests/helpers/vitebuild.mjs）。
+  const out = buildToTemp('settings-dialog')
   assert.ok(/\d+\s+modules transformed/.test(out) || out.includes('built in'), `构建没有正常完成：${out}`)
 })

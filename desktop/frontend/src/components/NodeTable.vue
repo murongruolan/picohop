@@ -38,6 +38,7 @@ import {
   formatWhen,
 } from '../columns'
 import { isColumnDragStart } from '../columndrag'
+import { headerMinWidth, fillSurplusWidths } from '../columnfit'
 import { SORTABLE_KEYS, activeSort, nextSortState, sortRows } from '../nodesort'
 import {
   canDragRows,
@@ -214,6 +215,43 @@ watch(
 )
 
 /**
+ * 宽屏"把剩余空间按权重铺满"（T2.9-A）。
+ *
+ * 【为什么要有这一层】`fitColumnWidths` 只在"用户从没拖过列宽"时生效；一旦拖过
+ * 任意一列，`store.columnWidths` 就长期接管，而那份记录的总宽多半小于窗口宽度
+ * —— 宽屏/全屏下右侧就是主人截图里那块白板。这里只处理这一种情形：
+ * 总宽 < 可用宽度时按各列现有宽度做权重同比例放大，最后一列吃掉零头；
+ * 总宽 >= 可用宽度时返回 null，一个像素都不动（窄窗照旧出横向滚动条）。
+ *
+ * 【为什么自适应模式下直接跳过】`fitColumnWidths` 已经把总宽算得精确等于
+ * 可用宽度，再叠一层放大只会引入 1px 的取整抖动（而抖动会被 doLayout 放大成闪烁）。
+ */
+const fillWidths = computed(() => {
+  if (autoMode.value) return null
+  if (!cols.value.length) return null
+  const items = cols.value.map((c) => ({
+    key: c.key,
+    // 权重取"这一列现在实际会用的宽度"：用户拖过的优先，其次目录默认
+    width: store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width ?? 120,
+    min: headerMinWidth(c, { minColWidth: MIN_COL_WIDTH, sortKey: active.value?.key || '' }),
+  }))
+  return fillSurplusWidths({
+    available: Math.max(0, wrapWidth.value - SCROLLBAR_PX),
+    items,
+    tailKey: tailKey.value,
+  })
+})
+
+/** 铺满结果变化就重排一次（宽度是写进 el-table-column 的 prop，要等下次布局才生效）。 */
+watch(fillWidths, () => {
+  if (layoutRAF) cancelAnimationFrame(layoutRAF)
+  layoutRAF = requestAnimationFrame(() => {
+    layoutRAF = 0
+    tableRef.value?.doLayout?.()
+  })
+})
+
+/**
  * 某一列当前该用多宽。
  *
  * 返回 undefined 表示"这一列不写死宽度"：
@@ -228,6 +266,9 @@ function widthOf(c) {
   // 自适应已经把总宽算得正好等于可用宽度，所以此时它既是填充、又等于算出来的值；
   // 而万一量出来的宽度有点偏差，它还能顺手把那一两像素吸收掉，不留白边。
   if (c.key === tailKey.value && autoMode.value) return undefined // 填充列：宽度交给"剩余空间"
+  // 用户自定义模式下的宽屏铺满结果优先（见上面 fillWidths 的说明）
+  const filled = fillWidths.value
+  if (filled && filled[c.key] != null) return filled[c.key]
   return store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width
 }
 
@@ -241,6 +282,10 @@ function widthOf(c) {
  * "中间某列被拖宽时不许把它压塌"（没有下限时它会被压到 0，几列直接叠在一起）。
  */
 function minWidthOf(c) {
+  // 铺满生效时每一列都有明确的 px 宽度（且总宽精确等于容器），不需要再给下限：
+  // 同时给 width 与 min-width 会让 Element Plus 走"弹性列"分支（见 table-layout.mjs），
+  // 反而把铺满算好的宽度再改一遍。
+  if (fillWidths.value) return undefined
   if (c.key === tailKey.value) {
     return store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width ?? 120
   }

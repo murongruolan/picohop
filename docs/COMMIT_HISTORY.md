@@ -113,6 +113,7 @@
 | 102 | `feat(ux): 右键菜单 Teleport 化 + 两段式视口定位，根治被窗口切断` | 2026-11-28 | 右键菜单整体 `<Teleport to="body">`（免疫祖先 transform/filter/contain:paint/overflow 的裁剪与定位劫持）；`menuplace.placeMenu` 改为两段式：装得下正常下弹、下方不够整份上翻、单侧都略超才夹取、整屏装不下才压矮+滚；新增自定义滚动条与上/下渐隐箭头提示（滚到底自动消失、滚轮不穿透）；子菜单按父项实时矩形定位并与父菜单滚动联动；`BottomPanel` 日志右键菜单同样 Teleport + 复用 `placeMenu`。前端 362/362、Go 全绿。**本地提交，未推送** | [详情](#102) |
 | 103 | `docs(release): 文档对齐与阶段二收尾，正式构建验证 + 验收清单` | 2026-11-28 | `USER_GUIDE` 设置页由"四页签"改为实际的六页签（补域名分流三档鉴权、运行与界面含订阅下载、快捷键），局域网段重写为"默认只听本机 / 允许局域网 / 允许局域网免密 / 本机回环免密 / 三行诊断 + 怎么连"；右键菜单表补齐新项并说明视口定位行为；`README` 与 `BOTTOM_PANEL` 同步网络设置与日志工具栏；确认 `build.ps1` 无 `go run` 后正式构建出 `dist\PicoHop.exe` 36.8 MB 与 `dist\picohop-cli.exe` 24.71 MB（前端产物四项齐全）；`devlog` 补阶段二总览与主人验收清单。前端 362/362、Go 15 包全绿。**本地提交，未推送** | [详情](#103) |
 | 104 | `fix(group): 分组右键删除订阅走真链路，写明节点归属与连带停用` | 2026-11-28 | 根因：`ContextMenu.vue` 把两个删除项写成工厂 `(alsoNodes) => run(…)`，模板 `@click` 只造出包装函数并丢弃，函数体从未执行（「移到分组」同源哑掉）。改为 `deleteGroup()` 实现 + `doGroupDeleteKeepNodes/WithNodes` 两个真包装函数，`doMoveToGroup` 改普通函数；新增 `src/groupsub.mjs`：按 `subId` 取删除集合、统计运行中与下游前置，确认框写明「保留并移至手动节点（不再随订阅更新）」/「M 个正在运行会先停用、K 个下游前置改直连」。新增 10 条纯函数单测 + 5 条结构判据。前端 377/377、Go 全绿。**本地提交，未推送** | [详情](#104) |
+| 105 | `feat(ux): 节点表宽屏等比例铺满；网络设置去重收进吸顶双栏` | 2026-11-28 | 主人第二轮实测两处排版痛点：①宽屏下节点表右侧空 1/3 白板（用户拖过列宽后 `autoMode` 永久让位，拖拽记录总宽小于窗口）；②网络设置全挤在左侧窄竖条、总览卡与顶栏重复。修法：`columnfit.js` 新增 `fillSurplusWidths`（只放大不缩小，总和精确等于可用宽度，窄窗返回 null 照旧横滚），`NodeTable.vue` 接线 `fillWidths` + `doLayout`；`NetworkView.vue` 删「全局前置」「活跃端口」两张重复卡，状态收进 `position: sticky` 单行工具条（右侧钉「保存」，未改动灰、有改动高亮 +「未保存」角标），≥760px 即左右双栏。顺带修掉测试设施的真竞态：三条用例并发跑 vite build 往同一个 dist 里 emptyOutDir → `ENOTEMPTY`，新增 `tests/helpers/vitebuild.mjs` 让「只验证能编译」的两条编到独占临时目录。前端 393/393、Go 15 包全绿，正式产物重编。**本地提交，未推送** | [详情](#105) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -6103,7 +6104,7 @@ for _, s := range running { _ = s.Stop() }
 
 - `.\scripts\check.ps1` 全绿：gofmt / go vet / vite build / 前端 **362/362** / `go test ./...` 15 包全 ok。
 - `.\scripts\check_history.ps1`：`[history] OK 都在索引里`。
-- 正式构建：`dist\PicoHop.exe` 38,588,928 B（36.8 MB）、`dist\picohop-cli.exe` 25,909,760 B（24.71 MB）；`desktoprontend\dist` = `index.html` + `index-*.css` + `index-*.js` + `.keep`。
+- 正式构建：`dist\PicoHop.exe` 38,588,928 B（36.8 MB）、`dist\picohop-cli.exe` 25,909,760 B（24.71 MB）；`desktop/frontend\dist` = `index.html` + `index-*.css` + `index-*.js` + `.keep`。
 - `scripts\*.ps1` 中 `build.ps1` 零 `go run` 命中（其余命中属 lint/e2e/ui_shot/test_panel_prefs，本轮不跑）。
 - 真实 `data\config.json`：SHA256 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`（与基线一致）。
 - `git status` 干净、当前分支 `feat/ux-refine`、`main` 未改动、未推送。
@@ -6152,3 +6153,56 @@ for _, s := range running { _ = s.Stop() }
 ### 已知遗留
 
 - 后端 `DeleteNodes` 对"下游前置改直连"只改配置、不重启已在下游运行的 server（原本就这样，属"改前置后需重新激活"的既有限制）；因此文案只承诺"前置会改回直连"，不承诺"下游会立刻跟着换链路"。
+
+
+## 105
+
+### feat(ux): 节点表宽屏等比例铺满；网络设置去重收进吸顶双栏
+
+**日期**：2026-11-28　**执行人**：豆包-DeepSeek-V4.1-Flash　**分支**：`feat/ux-refine`　**状态**：本地提交，未推送
+
+### 改了什么
+
+- `desktop/frontend/src/columnfit.js`
+  - 新增 `fillSurplusWidths({ available, items, tailKey })`：**只放大、不缩小**。总宽小于可用宽度时，按各列现有宽度为权重同比例放大、尾列吃零头，返回的宽度总和**精确等于**可用宽度；总宽 ≥ 可用（含 1px 容差）返回 `null`。`min` 作为线下限参与分配；空集合 / `available <= 0` / `items` 非数组 / 脏宽度一律 `null`（不炸、不动）。
+- `desktop/frontend/src/components/NodeTable.vue`
+  - 新增 `fillWidths` computed：`autoMode` 时直接 `return null`（自适应已把总宽算准，叠加只会引入 1px 抖动）；权重取 `store.columnWidths ?? store.autoColumnWidths ?? c.width ?? 120`；可用宽度 = `wrapWidth - SCROLLBAR_PX`。
+  - `watch(fillWidths)` → rAF 里 `tableRef.doLayout()`（宽度是写进 `el-table-column` 的 prop，要等下次布局才生效）。
+  - `widthOf`：自适应尾列分支之后优先返回铺满结果；`minWidthOf`：铺满生效时返回 `undefined`（同时给 `width` + `min-width` 会让 Element Plus 走弹性列分支，把算好的宽度再改一遍）。
+- `desktop/frontend/src/components/bottom/NetworkView.vue`
+  - 删四格总览：改由 `barCells` 只取 `mode` / `global` 两格（取值仍走 `overview.mjs` 的 `routeOverview`，不另开口径）；「全局前置」「活跃端口」两张与顶栏重复的卡消失。
+  - `.cp-net-bar` 吸顶单行条：`position: sticky; top: 0; z-index: 3`，是滚动容器 `.cp-net`（`padding: 0`）的直接孩子；左侧两格状态 + 三条快捷直达，右侧 `margin-left: auto` 钉「保存」，未改动 `disabled`、改动时描边 +「未保存」角标；最底部旧保存行删除（全文件 `@click="save"` 只剩一处）。
+  - `.cp-net-body`：默认单列，`@media (min-width: 760px)` 切 `minmax(0,1fr) minmax(0,1.05fr)`。左栏三开关一行（`auto-fit minmax(150px,1fr)`，各带一句 11.5px 说明）+ 免密风险提示 + 三行监听诊断 + 三个数字框一行；右栏「局域网怎么连」去掉 `max-width: 720px`，地址条 `flex: 1 1 auto` 与「复制 IP」同行，端口路由表 `max-height: 46vh; overflow-y: auto`。
+- `desktop/frontend/tests/columnfit.test.mjs`：追加 10 条（总和精确、比例保持、已铺满/超宽 `null`、1px 容差、`min` 兜底、单列吃满、空/零/脏/`null` 入参、无 `tailKey` 时末列吃零头、组件接线结构判据）。
+- `desktop/frontend/tests/networkbar.test.mjs`（新增 6 条）：重复卡已删 + `barCells` 只取两格、sticky + 容器 `padding: 0`、保存只在工具条且仅一处、760px 双栏、三开关/三数字框各 3 项、右栏吃满 + 表内滚 + 地址条与复制同行。
+- `desktop/frontend/tests/helpers/vitebuild.mjs`（新增）：`buildToTemp(label)` 把"组件能否过 vite"的构建编到 `mkdtempSync(tmpdir(), 'picohop-vite-<label>-')`，用完即删；`netport.test.mjs` / `speedlimit.test.mjs` 改用它。
+
+### 为什么这么改
+
+- **白板的真因不是"没做自适应"，而是"自适应被用户拖拽永久接管"**：`store.columnWidths` 非空后 `autoMode` 就再也不会回来，而拖拽记录的总宽往往小于窗口宽 —— 于是左侧挤满、右侧留空。直接在用户模式里按比例重算会压窄用户调过的列，所以只做"补差额"：总宽不够就按权重放大，够了就一个像素都不动。
+- **吸顶条必须由滚动容器直接持有**：`.cp-net` 是 `overflow: auto` 的滚动者，任何 `padding-top` 都会让吸顶时漏出一条缝，因此 `padding` 下放到工具条与主体各自带。
+- **去重不是"少显示两项"，是消除两处口径**：顶栏常驻节点数与全局前置地址，总览卡再摆一遍同内容只会抢纵向空间；保留下来的两格仍复用 `routeOverview`，避免第二套判定。
+- **测试里的 `ENOTEMPTY` 是真缺陷，不是环境抖动**：三条用例会在 `node --test` 的并行文件里各自跑 `vite build` 并往同一个 `dist` 里 `emptyOutDir`，互相删对方产物。把"只验证能编译"的两条挪到独占临时目录，`keepdist.test.mjs` 继续构建真 `dist`（`dist/.keep` 自愈是它唯一被测的契约）。
+
+### 关键取舍
+
+- **`autoMode` 下不叠加铺满**：自适应分支已让总宽精确等于可用宽度，再放大只会取整抖动，而抖动会被 `doLayout` 放大成闪烁。
+- **铺满生效时不给 `min-width`**：Element Plus 见 `width + min-width` 就按弹性列处理，会把铺满算好的值再分配一次。
+- **1px 容差**：`available - sum <= 1` 视为已铺满，避免取整导致窗口拖动时反复在"铺满/不铺满"之间抖。
+- **760px 用媒体查询而不是容器查询**：底部栏宽度就等于窗口宽度，媒体查询已足够，且不依赖 WebView2 对容器查询的支持版本。
+
+### 验证方式
+
+- `.\scripts\check.ps1` 全绿：gofmt / `go vet -unsafeptr=false ./...` / vite build / 前端 **393/393** / `go test -count=1 ./...` 15 包全 ok（`internal/app` 43s、`internal/proxy` 12.7s、`internal/tester` 12s、`internal/wgproxy` 9s）。
+- `npm test` 连跑两次均 393/393（修掉构建竞态前后各验一次，确认不再偶发）。
+- 正式产物（`.\scripts/build.ps1`，version=1.1.0，只构建不启动）：
+  - `dist/PicoHop.exe` 38,593,024 B（36.81 MB），SHA256 `1A175C24F93672E1C9DD37EFD11E82E065D81781598799F9EF518758A2BB20A2`
+  - `dist/picohop-cli.exe` 25,909,760 B（24.71 MB），SHA256 `11A68356E1A48B18F8BF7675208DCB65CD6492931BCF08A7725AC3BB2F7F576B`
+  - `desktop/frontend/dist`：`index.html` + `assets/`（`index-VBlwmGKE.css` 412.29 kB、`index-CqyomY6W.js` 1,295.42 kB）+ `.keep` 占位，静态资源无遗漏。
+- 真实 `data/config.json`：SHA256 仍 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`（零污染）。
+- `git status` 干净、当前 `feat/ux-refine`、`main` 停在 `ec1c8de` 未改动未推送。
+
+### 已知遗留
+
+- 两处都是排版改动，自动判据只能钉"结构对不对"；列宽比例的真实观感、760px 附近的折行、吸顶条滚动时是否稳，仍需主人实机复测。
+- 端口路由表 `max-height: 46vh` 是经验值：极小窗口下它会先滚、再让整页滚，层级上可接受但未单独调参。

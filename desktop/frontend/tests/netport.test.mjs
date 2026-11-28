@@ -22,7 +22,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { buildToTemp } from './helpers/vitebuild.mjs'
 import { fileURLToPath } from 'node:url'
 import {
   GLOBAL_NODE_PORT_MAX,
@@ -156,12 +156,9 @@ test('保护性断言：组件里不许再写死一份默认端口', () => {
 // ---------------------------------------------------------------------------
 
 test('NetworkView.vue 能被 vite 构建（语法/导入都要真的成立）', () => {
-  const root = fileURLToPath(new URL('..', import.meta.url))
-  const out = execFileSync(
-    process.execPath,
-    [fileURLToPath(new URL('../node_modules/vite/bin/vite.js', import.meta.url)), 'build'],
-    { cwd: root, encoding: 'utf8' },
-  )
+  // 【为什么构建到临时目录】`npm test` 会并行跑多个测试文件，不止一处在跑 vite build；
+  // 同时往 dist 里 emptyOutDir 会撞 ENOTEMPTY（见 tests/helpers/vitebuild.mjs 的说明）。
+  const out = buildToTemp('net-view')
   assert.ok(
     /\d+\s+modules transformed/.test(out) || out.includes('built in'),
     `构建没有正常完成：${out}`,

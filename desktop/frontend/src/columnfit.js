@@ -85,6 +85,61 @@ export function headerMinWidth(col, { minColWidth = 56, sortKey = '' } = {}) {
 }
 
 /**
+ * 宽屏"剩余空间按权重铺满"（T2.9-A）。
+ *
+ * 【为什么还需要这一层】`fitColumnWidths` 只在"用户从没拖过列宽"时生效；
+ * 一旦拖过任意一列，`store.columnWidths` 就长期接管，而那份记录的**总宽**
+ * 多半小于窗口宽度 —— 于是宽屏/全屏下表格右侧空出大片白板（主人实机截图那个 1/3）。
+ *
+ * 这一层的规矩只有一条：**只放大、不缩小**。
+ *   - 当前总宽 < 可用宽度 → 按每列的现有宽度做权重，把富余同比例分下去，
+ *     最后一列吃掉四舍五入的零头，保证总宽**精确等于**可用宽度（不留 1px 白边）；
+ *   - 当前总宽 >= 可用宽度 → 返回 null，一个像素都不动。
+ *     窄窗口照旧按各列自己的宽度排、该出横向滚动条就出，绝不把用户拖窄的列再压回去。
+ *
+ * 不做"先算比例、再拿比例覆盖用户宽度"是因为那会把用户拖出来的 px 变成百分比，
+ * 窗口一变所有列跟着漂 —— 而用户拖列宽时心里想的是"这一列就应该是这么宽"。
+ * 这里只把"多出来的空间"分掉，列的相对关系保持。
+ *
+ * @param {object} o
+ * @param {number} o.available 可用宽度（px，已扣竖向滚动条）
+ * @param {Array<{key:string,width:number,min?:number}>} o.items 可见列（顺序即渲染顺序）
+ * @param {string} [o.tailKey] 最后一列的 key（吃掉零头）
+ * @returns {object|null} key -> 宽度整数；null = "不需要/不该动"
+ */
+export function fillSurplusWidths({ available, items, tailKey = '' }) {
+  const list = Array.isArray(items) ? items.filter((it) => it && it.key) : []
+  if (!list.length) return null
+  const avail = Math.floor(Number(available) || 0)
+  if (avail <= 0) return null
+
+  const base = list.map((it) => {
+    const w = Math.max(0, Math.round(Number(it.width) || 0))
+    const min = Math.max(0, Math.round(Number(it.min) || 0))
+    return { key: it.key, w: Math.max(w, min) }
+  })
+  const sum = base.reduce((s, it) => s + it.w, 0)
+  // 已经铺满（或本来就超出，靠横向滚动）：不动。留 1px 容差，避免取整来回抖。
+  if (sum <= 0 || sum >= avail - 1) return null
+
+  const surplus = avail - sum
+  const tail = tailKey && base.some((it) => it.key === tailKey) ? tailKey : base[base.length - 1].key
+  const out = {}
+  let used = 0
+  // 先按权重分给"除尾列之外"的所有列（尾列专门吸收零头，不参与比例，避免重复计算）
+  for (const it of base) {
+    if (it.key === tail) continue
+    const exact = it.w + (surplus * it.w) / sum
+    const w = Math.max(it.w, Math.floor(exact))
+    out[it.key] = w
+    used += w
+  }
+  const tailItem = base.find((it) => it.key === tail)
+  out[tail] = Math.max(tailItem.w, avail - used)
+  return out
+}
+
+/**
  * 按可用宽度算一份列宽表。
  *
  * @param {object}   o

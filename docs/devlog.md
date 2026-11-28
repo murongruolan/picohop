@@ -379,7 +379,7 @@
      - `docs/USER_GUIDE.md` §7 从"四个标签页"改为实际的**六个**（前置与网络 / 测试 / 域名分流 / 运行与界面 / 快捷键 / 关于），局域网段重写为"默认只听本机 → 允许局域网 → 允许局域网免密（opt-in）→ 本机回环免密 → 三行诊断 + 怎么连地址条"，并补分流端口三档（跟随 / 仅本机 / 可选账密，只填一边拒绝保存）与"订阅页签已并入运行与界面"；
      - `README.md` 底部面板「网络设置」行补"路由总览四格 + 怎么连地址条 + 两个免密开关"；`docs/BOTTOM_PANEL.md` 同步网络设置与日志工具栏（「日志策略」、右键菜单 Teleport 化）。
      - 其余文档（`ARCHITECTURE.md`、`VERIFY_DISCIPLINE.md`、`TEST_SERVER_RECIPE.md`、`MIHOMO_MIGRATION.md` 等）逐项核对：**无**与本轮改动冲突的旧表述（它们不描述设置页页签、局域网鉴权档位与菜单定位策略），不动。
-  2. **正式构建**：先 `Select-String -Path scripts\*.ps1 -Pattern 'go run'` —— `build.ps1` **零命中**（命中的是 `lint.ps1` / `test_e2e.ps1` / `ui_shot.ps1` / `test_panel_prefs.ps1`，本轮不跑它们）。随后 `.\scriptsuild.ps1`：命令行版 `dist\picohop-cli.exe` 24.71 MB、图形界面版 `dist\PicoHop.exe` 36.8 MB（`-tags production`），前端 `desktop\frontend\dist` 四项齐全（`index.html` + css + js + `.keep` 占位）。全程只编译、不启动。
+  2. **正式构建**：先 `Select-String -Path scripts\*.ps1 -Pattern 'go run'` —— `build.ps1` **零命中**（命中的是 `lint.ps1` / `test_e2e.ps1` / `ui_shot.ps1` / `test_panel_prefs.ps1`，本轮不跑它们）。随后 `.\scripts\build.ps1`：命令行版 `dist\picohop-cli.exe` 24.71 MB、图形界面版 `dist\PicoHop.exe` 36.8 MB（`-tags production`），前端 `desktop\frontend\dist` 四项齐全（`index.html` + css + js + `.keep` 占位）。全程只编译、不启动。
   3. **`devlog.md`**：补 `## 2.7` 章节 + 阶段二总览表 + 主人验收清单（下附）。
   4. **`COMMIT_HISTORY.md`**：索引追加 `| 103 |`，文末追加 `## 103` 详细章节（LF 保持、UTF-8 无 BOM）。
 - **踩过的坑**：
@@ -405,7 +405,9 @@
 | T2.4 | `67dc5e7` | 设置页页签收敛 + 双向直达 + 路由总览卡 | 340 |
 | T2.5 | `7c889a3` | 端口置为未分配 + 运行态/下游链统一确认（含级联停用修复） | 346 |
 | T2.6 | `d1034d2` | 右键菜单 Teleport 化 + 两段式视口定位 + 滚动提示 | 362 |
-| T2.7 | 本次 | 文档对齐 + 正式构建验证 + 收尾封版 | 362 |
+| T2.7 | `1c897d5` | 文档对齐 + 正式构建验证 + 收尾封版 | 362 |
+| T2.8 | `20fdd55` | 分组右键「删除订阅」走真链路（工厂函数坑）+ 归属文案 | 377 |
+| T2.9 | 本次 | 节点表宽屏等比例铺满 + 网络设置去重/吸顶保存/常规窗口双栏 | 393 |
 
 ### 主人验收清单
 
@@ -433,6 +435,15 @@
 | B | 本机回环免密开关（`lanAuthExemptLoopback`） | 本机软件不想填账密、但局域网仍要账密的中间档；按连接来源判，不按监听地址判 | `1c327a0` |
 | C | 分流端口四象限（跟随局域网 / 仅本机 / 可选账密） | 原先分流口恒无鉴权：局域网一开就整段匿名，或干脆静默起不来 | `b9f6551` |
 | D | `UnassignNodePorts` 改走 `Deactivate` 级联停用 | 原实现裸 `srv.Stop()`，下游链式节点仍显示"运行中"却静默断流 | `7c889a3` |
+
+
+### 追加轮复测清单（主人第二轮实测 → T2.8 / T2.9）
+
+| # | 主人反馈 | 现在的行为 | 提交 |
+|---|---|---|---|
+| R1 | 组头右键「删除订阅（保留节点）」「删除订阅并删除节点」点了毫无反应 | 两个菜单项都真的执行：先弹确认框（写明"节点将移至手动节点"或"将删除 N 个节点"、在跑几个会先停用、几个下游前置改直连），确认后删除并刷新列表；同源的「移到分组」静默失效一并修好 | `20fdd55` |
+| R2 | 宽屏/全屏下节点表格右侧空出约 1/3 白板 | 用户拖过列宽后，容器变宽会按各列现有宽度同比例放大、末列吃零头，总宽精确等于容器宽；容器变窄仍按最小宽度保底出横向滚动条；拖拽记忆与省略号渲染不受影响 | 本次 |
+| R3 | 底部「网络设置」全挤在左侧窄竖条、总览卡与顶栏重复 | 删掉「全局前置」「活跃端口」两张重复卡；剩余状态收进一条吸顶工具条（右侧钉「保存」，未改动灰、有改动高亮 +「未保存」角标）；常规窗口 ≥760px 即左右双栏：左栏三开关一行 + 三行诊断 + 三个端口框一行，右栏「局域网怎么连」吃满宽度、端口表卡片内滚 | 本次 |
 
 ## 2.8 分组右键「删除订阅」无响应：工厂函数把点击整条吃掉
 
@@ -466,3 +477,33 @@
   - 关联提交：`fix(group): 分组右键删除订阅走真链路，写明节点归属与连带停用`（COMMIT_HISTORY 第 104 条）。
   - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **377/377**（新增 15 条），Go 15 包全 ok。
   - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85E…C1F31`。
+
+## 2.9 宽屏白板与网络设置挤成一条：铺满表格 + 去重收进吸顶双栏
+
+### 任务 T2.9：节点表等比例铺满 + 「网络设置」去重复紧凑重构 + 右上角悬浮保存
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28（北京时间）
+- **任务需求**：主人实机复测提出两处排版痛点 —— ① 宽屏/全屏下节点表右侧空出约 1/3 白板，要求各列按比例铺满且不破坏拖拽列宽记忆与省略号；② 底部「网络设置」所有表单挤在左侧窄竖条、需要反复上下滚，总览卡里「全局前置」「活跃端口」与顶栏重复，要求去重 + 顶部单行吸顶工具条 + 右上角悬浮保存 + 常规窗口（≥760px）双栏。两项各自独立提交，最后重编 `dist\PicoHop.exe`。
+- **执行过程**：
+  1. **T2.9-A 表格铺满**（`columnfit.js` / `NodeTable.vue`）：
+     - 先读清现状：`NodeTable.vue` 早有自适应体系（`fitColumnWidths` + `autoMode` + `ResizeObserver` 量容器），但**用户拖过任意一列后 `autoMode` 永久让位**，此后宽度只按 `store.columnWidths` 走；而拖拽记录的总宽通常小于窗口宽 —— 这正是右侧那块白板的来源（与"没做自适应"是两回事）。
+     - 新增 `fillSurplusWidths({available, items, tailKey})`（纯函数）：总宽 **小于** 可用宽度才按各列现有宽度为权重同比例放大、尾列吃零头，总和精确等于可用宽度；总宽 ≥ 可用（含 1px 容差）一律返回 `null`，窄窗照旧横向滚动，绝不压窄用户拖过的列。`min` 作为线下限参与分配，脏数据/空集合/`available = 0` 都返回 `null`。
+     - 接线（`NodeTable.vue`）：`fillWidths` computed（`autoMode` 时直接 `return null`，避免与自适应叠加产生 1px 抖动；权重取 `store.columnWidths ?? store.autoColumnWidths ?? c.width`）→ `watch` 后在 rAF 里 `doLayout()`；`widthOf` 在自适应尾列分支之后优先返回铺满结果；`minWidthOf` 在铺满生效时返回 `undefined`（同时给 `width` + `min-width` 会让 Element Plus 走弹性列分支，把算好的宽度再改一遍）。
+  2. **T2.9-B 网络设置重构**（`NetworkView.vue`）：
+     - 去重：模板不再铺四格总览，改由 `barCells` 只取 `mode` / `global` 两格（取值仍走 `routeOverview` 纯函数，不另开一套口径）；「全局前置」「活跃端口」两张重复卡删除。
+     - 吸顶工具条：`.cp-net-bar` 是滚动容器 `.cp-net` 的直接孩子，`position: sticky; top: 0`；左侧两格状态 + 三条快捷直达，右侧 `margin-left: auto` 钉「保存」——未改动 `disabled` 低调，改动时加描边 +「未保存」角标；最底部旧保存行整块删除（`@click="save"` 全文件只剩一处）。
+     - 双栏：`.cp-net-body` 默认单列，`@media (min-width: 760px)` 切 `minmax(0,1fr) minmax(0,1.05fr)` 两栏。左栏三开关一行（`auto-fit minmax(150px,1fr)`，每个开关带一句 11.5px 说明，局域网免密那句按状态变"需先开启允许局域网"/"安全降级"）+ 免密风险提示 + 三行监听诊断 + 三个数字框一行；右栏「局域网怎么连」不再 `max-width: 720px`，地址条 `flex:1 1 auto` 与「复制 IP」同行，端口路由表 `max-height:46vh; overflow-y:auto` 自己滚。
+  3. **测试**：`tests/columnfit.test.mjs` 追加 10 条（总和精确等于可用宽度、比例保持、已铺满/超宽返回 null、1px 容差、`min` 兜底、单列吃满、空集合/`avail=0`/脏数据/`items=null`、无 `tailKey` 时末列吃零头、组件接线结构判据）；新增 `tests/networkbar.test.mjs` 6 条结构判据（重复卡已删 + `barCells` 只取两格、sticky 与容器 `padding:0`、保存只在工具条且仅一处、760px 双栏、三开关/三数字框、右栏吃满 + 表内滚 + 地址条与复制同行）。
+  4. **门禁与产物**：`.\scripts\check.ps1` 全绿（前端 **393/393**，Go 15 包 ok）→ 独立提交 → `check_history.ps1` → `.\scripts\build.ps1` 重编 `dist\PicoHop.exe` / `dist\picohop-cli.exe`（只构建不启动）。
+- **踩过的坑**：
+  1. **Edit 把 JSDoc 开头撕掉了**：给 `columnfit.js` 插入新函数时，`old_string` 匹配到了 `fitColumnWidths` 的注释首两行（`/**` + 第一句），替换后 `:142` 留下一个孤立的 ` *`，整个模块 `SyntaxError: Unexpected token '*'`。因为 `clear_logs`、`nodedrag`、`NetworkView` 等一串测试都 import 它，表现成"331 tests / 323 pass"的假象，看着像大面积回归，其实是一处语法错。
+  2. **模板里嵌套 `</template>`**：`NetworkView.vue` 有 `<template #append>秒</template>`，写文档/写判据时用 `indexOf('</template>')` 取模板片段会在那里被截断，导致"三开关只数到 2 个"这种假红。改用 `lastIndexOf`。
+  3. **三个测试文件并发跑 vite build 撞 `ENOTEMPTY`**：`netport.test.mjs`、`speedlimit.test.mjs`、`keepdist.test.mjs` 都会跑构建，前两个往真 `dist` 里 `emptyOutDir`，并行时互相拆台 —— `npm test` 偶发红（门禁连红两次才定位到）。修法：新增 `tests/helpers/vitebuild.mjs`，把"只验证组件能编译"的两条改到**独占临时目录**；真正验证 `dist/.keep` 自愈的 `keepdist.test.mjs` 仍然构建真 dist（那是它唯一被测的契约）。修完 `npm test` 连跑两次 393/393、`check.ps1` 连跑稳定全绿。
+  4. **`npm test` 的偶发红不能靠"再跑一次"糊过去**：同一份代码在终端连跑三次全绿、在 `check.ps1` 里连红两次，差别只是机器负载与并行时序。最后是按"哪个用例、什么报错"逐条抓日志才定到 ENOTEMPTY，而不是继续复跑赌运气。
+- **备注**：
+  - 关联提交：`feat(ux): 节点表宽屏等比例铺满；网络设置去重收进吸顶双栏`（COMMIT_HISTORY 第 105 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **393/393**（T2.8 后 377 + 表格 10 + 网络设置 6），Go 15 包全 ok；`.\scripts\check_history.ps1` 索引完整。
+  - 正式产物：`dist\PicoHop.exe` 与 `dist\picohop-cli.exe` 重新编出（大小/哈希见 COMMIT_HISTORY 第 105 条）。
+  - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85E…C1F31`。
+  - **已知遗留**：这两处都是排版改动，自动判据只能钉住"结构对不对"；真实观感（列宽比例、双栏在 760px 附近的折行、吸顶条在滚动时是否稳）要靠主人实机复测确认。
