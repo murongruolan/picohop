@@ -112,6 +112,7 @@
 | 101 | `feat(node): 支持端口置为未分配，运行态与链式下游统一确认` | 2026-11-28 | `UnassignNodePorts` 由裸 `srv.Stop()` 改为复用 `Deactivate` 级联停用（修掉"下游仍显示运行中、实际静默断流"的隐患）；`NodeDialog` 端口放开留空/0 并加「置为未分配」与未分配提示，未分配跳过范围与占用校验，运行中节点改未分配前统一确认（列出将连带停用的下游，可取消）；右键「端口置于未分配」同样先确认（全未运行则无打扰）。新增 `src/nodeport.mjs` 纯函数与 6 条前端单测 + 1 条后端级联单测。前端 346/346、Go 全绿。**本地提交，未推送** | [详情](#101) |
 | 102 | `feat(ux): 右键菜单 Teleport 化 + 两段式视口定位，根治被窗口切断` | 2026-11-28 | 右键菜单整体 `<Teleport to="body">`（免疫祖先 transform/filter/contain:paint/overflow 的裁剪与定位劫持）；`menuplace.placeMenu` 改为两段式：装得下正常下弹、下方不够整份上翻、单侧都略超才夹取、整屏装不下才压矮+滚；新增自定义滚动条与上/下渐隐箭头提示（滚到底自动消失、滚轮不穿透）；子菜单按父项实时矩形定位并与父菜单滚动联动；`BottomPanel` 日志右键菜单同样 Teleport + 复用 `placeMenu`。前端 362/362、Go 全绿。**本地提交，未推送** | [详情](#102) |
 | 103 | `docs(release): 文档对齐与阶段二收尾，正式构建验证 + 验收清单` | 2026-11-28 | `USER_GUIDE` 设置页由"四页签"改为实际的六页签（补域名分流三档鉴权、运行与界面含订阅下载、快捷键），局域网段重写为"默认只听本机 / 允许局域网 / 允许局域网免密 / 本机回环免密 / 三行诊断 + 怎么连"；右键菜单表补齐新项并说明视口定位行为；`README` 与 `BOTTOM_PANEL` 同步网络设置与日志工具栏；确认 `build.ps1` 无 `go run` 后正式构建出 `dist\PicoHop.exe` 36.8 MB 与 `dist\picohop-cli.exe` 24.71 MB（前端产物四项齐全）；`devlog` 补阶段二总览与主人验收清单。前端 362/362、Go 15 包全绿。**本地提交，未推送** | [详情](#103) |
+| 104 | `fix(group): 分组右键删除订阅走真链路，写明节点归属与连带停用` | 2026-11-28 | 根因：`ContextMenu.vue` 把两个删除项写成工厂 `(alsoNodes) => run(…)`，模板 `@click` 只造出包装函数并丢弃，函数体从未执行（「移到分组」同源哑掉）。改为 `deleteGroup()` 实现 + `doGroupDeleteKeepNodes/WithNodes` 两个真包装函数，`doMoveToGroup` 改普通函数；新增 `src/groupsub.mjs`：按 `subId` 取删除集合、统计运行中与下游前置，确认框写明「保留并移至手动节点（不再随订阅更新）」/「M 个正在运行会先停用、K 个下游前置改直连」。新增 10 条纯函数单测 + 5 条结构判据。前端 377/377、Go 全绿。**本地提交，未推送** | [详情](#104) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -6111,3 +6112,43 @@ for _, s := range running { _ = s.Stop() }
 
 - `go test ./...` 仍是"同路径复用临时产物"的形态（`check.ps1` 未逐包改成固定产物二进制）；本机 xray 偶发占用 `::10808` 时 UDP 用例可能首跑红，复跑即绿（已在 T1.3.1 记录）。
 - `PROJECT_PROGRESS.md` 作为历史进度日志保持原样，未追记 T2.x（本轮改动以 `devlog.md` 为唯一准绳）。
+
+## 104
+
+**commit**: `fix(group): 分组右键删除订阅走真链路，写明节点归属与连带停用`
+
+### 做了什么
+
+- `desktop/frontend/src/components/ContextMenu.vue`
+  - 删除订阅：把工厂 `const doGroupDelete = (alsoNodes) => run(…)` 拆成
+    `async function deleteGroup(alsoNodes)` + `const doGroupDeleteKeepNodes = run(() => deleteGroup(false))`、`const doGroupDeleteWithNodes = run(() => deleteGroup(true))`；模板改为不带括号绑定。
+  - 「移到分组」：`(target) => run(…)` 改为普通 `function doMoveToGroup(target)`（内部先 `close()` 再执行），模板保持 `doMoveToGroup(o)`。
+  - 成功通知区分两种结果：`含 N 个节点` / `N 个节点已移至手动节点`。
+- 新增 `desktop/frontend/src/groupsub.mjs`
+  - `groupDeleteTargets(group, nodes)` → `{subId, ids, total, running, dependents, keepAsManual}`；
+  - `groupDeleteConfirmText({…, alsoNodes})` → 两种模式的完整文案；
+  - `GROUP_DELETE_TITLE` → 两个确认框标题。
+- 新增 `desktop/frontend/tests/groupsub.test.mjs`（10 条）与 `tests/contextmenu-wiring.test.mjs`（5 条结构判据，先剥注释再断言）。
+
+### 为什么这么改
+
+- **根因是调用形态，不是业务逻辑**：`run(fn)` 返回包装函数，`(arg) => run(fn)` 是"造包装函数的工厂"。模板里 `@click="doGroupDelete(false)"` 看着像在调用，实际只是生产了函数并丢弃 —— 构建、类型检查、既有单测全都发现不了，只有真点一下才露馅。
+- **"节点去哪了"必须写死**：后端行为确定（解绑 `SubID` + 清 `Group` → 手动节点，配置与端口不动），UI 不该让用户猜；连删模式还要提前说清"会先停用、下游前置会改直连"。
+- **抽纯函数是为了能测**：组件里现算 `store.nodes` 的部分没法在 node:test 里挂载，抽成 `groupsub.mjs` 后"删谁、数几个、提示什么"都可断言。
+
+### 关键取舍
+
+- **N 用 `store.nodes` 现算而不是 `group.nodes`**：后者是筛选后的可见子集，后端按 `SubID` 删全量，用它会少报。
+- **`running` 按 `active` 而不是 `state === 'running'`**：`active` 是"用户希望它在跑"，包含"点了激活但启动失败"的节点，对用户同样是"运行中的东西"。
+- **不动节点右键「移除」的提示**：它同样走 `DeleteNodes`，但语义是"删选中项"，与"删整条订阅"的后果说明不同，不硬合并。
+- **结构判据要剥注释**：注释里为记录 bug 引用了旧写法，不剥会自己判自己红。
+
+### 验证方式
+
+- `.\scripts\check.ps1` 全绿：gofmt / go vet / vite build / 前端 **377/377** / `go test ./...` 15 包 ok。
+- 前端新增 15 条：`groupsub.test.mjs` 10 条（目标集合、running 口径、下游去重、空 ID 不误删、非数组容错、两种文案、空订阅、无附加信息不拼废话）+ `contextmenu-wiring.test.mjs` 5 条（不带括号绑定、`doMoveToGroup` 普通函数、无 `=> run(` 工厂、走 groupsub 判据、带 running/dependents）。
+- 真实 `data\config.json`：SHA256 仍 `E670B85E…C1F31`。
+
+### 已知遗留
+
+- 后端 `DeleteNodes` 对"下游前置改直连"只改配置、不重启已在下游运行的 server（原本就这样，属"改前置后需重新激活"的既有限制）；因此文案只承诺"前置会改回直连"，不承诺"下游会立刻跟着换链路"。

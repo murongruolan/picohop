@@ -42,6 +42,7 @@ import api, { notify } from '../api'
 import { menuBounds, placeMenu, placeSubmenu, scrollHints, viewportSize } from '../menuplace'
 import { groupOptions as buildGroupOptions, groupValueToField, isSubNode } from '../nodegroup'
 import { bulkUnassignImpact, unassignConfirmMessage } from '../nodeport.mjs'
+import { groupDeleteTargets, groupDeleteConfirmText, GROUP_DELETE_TITLE } from '../groupsub.mjs'
 
 const store = useStore()
 const ui = useUi()
@@ -595,11 +596,18 @@ async function moveNodesToGroup(target) {
   if (done > 0) await store.refresh()
 }
 
-const doMoveToGroup = (target) =>
-  run(async () => {
-    if (target?.disabled) return
-    await moveNodesToGroup(target?.value)
-  })
+/**
+ * 「移到分组」：模板传的是"目标项"，需要"先接收参数、再执行"。
+ *
+ * 【T2.8 顺手修掉的同源 bug】原写法 `const doMoveToGroup = (target) => run(async () => …)`
+ * 与两个删除项一模一样：模板 `@click="doMoveToGroup(o)"` 拿到的是工厂造出来的包装函数，
+ * 没有执行 → 点了没有任何反应。这里直接 close() 后调用真实动作。
+ */
+function doMoveToGroup(target) {
+  if (!target || target.disabled) return
+  close()
+  return moveNodesToGroup(target.value)
+}
 
 // ------------------------------------------------------------------
 // 组头（订阅）菜单
@@ -709,19 +717,45 @@ const doGroupCopyURL = run(async () => {
   }
 })
 
-const doGroupDelete = (alsoNodes) =>
-  run(async () => {
-    const msg = alsoNodes
-      ? `「${group.value.name}」和它的 ${groupCount.value} 个节点都会被删除，不可撤销。`
-      : `只删除「${group.value.name}」这条订阅记录，${groupCount.value} 个节点会保留成手动节点。`
-    if (!(await confirmTo(msg, alsoNodes ? '删除订阅并移除节点' : '删除订阅'))) return
-    try {
-      await store.deleteSubscription(group.value.id, alsoNodes)
-      notify('success', '已删除订阅', group.value.name)
-    } catch (e) {
-      notify('error', '删除失败', String(e?.message || e))
-    }
+/**
+ * 删除订阅的真正实现（两种模式共用）。
+ *
+ * 【T2.8 的 bug 就在这：原先写成了工厂】
+ * `const doGroupDelete = (alsoNodes) => run(async () => …)` ——
+ * run(fn) 返回的是"包装函数"（先 close() 再 await fn()），而模板里
+ * `@click="doGroupDelete(false)"` 只是**造**了一个包装函数然后丢掉，
+ * 从头到尾没有一行被执行 → 点下去连确认框都不弹（主人实测的"毫无动静"）。
+ *
+ * 现在把"做什么"收敛到一个普通函数，"什么时候执行"由下面两个真正的包装函数负责：
+ * 模板必须直接绑 `doGroupDeleteKeepNodes` / `doGroupDeleteWithNodes`（不带括号）。
+ */
+async function deleteGroup(alsoNodes) {
+  const g = group.value
+  if (!g) return
+  const t = groupDeleteTargets(g, store.nodes)
+  const msg = groupDeleteConfirmText({
+    name: g.name,
+    total: t.total,
+    running: t.running,
+    dependents: t.dependents,
+    alsoNodes,
   })
+  const title = alsoNodes ? GROUP_DELETE_TITLE.alsoNodes : GROUP_DELETE_TITLE.keepNodes
+  if (!(await confirmTo(msg, title))) return
+  try {
+    await store.deleteSubscription(g.id, alsoNodes)
+    notify(
+      'success',
+      '已删除订阅',
+      alsoNodes ? `${g.name}（含 ${t.total} 个节点）` : `${g.name}（${t.total} 个节点已移至手动节点）`,
+    )
+  } catch (e) {
+    notify('error', '删除失败', String(e?.message || e))
+  }
+}
+
+const doGroupDeleteKeepNodes = run(() => deleteGroup(false))
+const doGroupDeleteWithNodes = run(() => deleteGroup(true))
 </script>
 
 <template>
@@ -937,11 +971,11 @@ const doGroupDelete = (alsoNodes) =>
 
       <div class="cp-menu-sep" />
 
-      <div class="cp-menu-item is-danger" @click="doGroupDelete(false)">
+      <div class="cp-menu-item is-danger" @click="doGroupDeleteKeepNodes">
         <el-icon><Delete /></el-icon>
         <span>删除订阅（保留节点）</span>
       </div>
-      <div class="cp-menu-item is-danger" @click="doGroupDelete(true)">
+      <div class="cp-menu-item is-danger" @click="doGroupDeleteWithNodes">
         <el-icon><Delete /></el-icon>
         <span>删除订阅并移除节点</span>
       </div>

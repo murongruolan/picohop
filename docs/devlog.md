@@ -433,3 +433,36 @@
 | B | 本机回环免密开关（`lanAuthExemptLoopback`） | 本机软件不想填账密、但局域网仍要账密的中间档；按连接来源判，不按监听地址判 | `1c327a0` |
 | C | 分流端口四象限（跟随局域网 / 仅本机 / 可选账密） | 原先分流口恒无鉴权：局域网一开就整段匿名，或干脆静默起不来 | `b9f6551` |
 | D | `UnassignNodePorts` 改走 `Deactivate` 级联停用 | 原实现裸 `srv.Stop()`，下游链式节点仍显示"运行中"却静默断流 | `7c889a3` |
+
+## 2.8 分组右键「删除订阅」无响应：工厂函数把点击整条吃掉
+
+### 任务 T2.8：让两个删除订阅项真的执行，并把"节点去哪了"写进确认框
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-11-28（北京时间）
+- **任务需求**：主人实测发现组头右键的两个删除项点了毫无动静（无弹窗、无动作），节点右键「移除」却正常。要求查清根因、核实后端归属语义、修复并补单测。
+- **执行过程**：
+  1. **按链路逐段排查**（`NodeTable.vue:1195-1210` → `ui.js:120-125` → `ContextMenu.vue:712` → `store.js:888` → `api_subscribe.go:65` → `internal/app/subscribe.go:234`）：
+     - 组头传入的 `group` 来自 `store.nodeGroups`，订阅组的 `id` 就是 `sub.ID`（`store.js:274`），所以"传了分组名而非订阅 ID"不成立；
+     - `ui.openGroupContextMenu` 的字段与 `ContextMenu.menu` 一致，`closeContextMenu` 只把 `open=false`（`group` 仍保留），也不存在"关闭过早丢参数"；
+     - `ElMessageBox.confirm` 在该文件里被其它项（清理已下架、重命名）正常使用，弹窗链路没断。
+  2. **根因（文件:行号）**：`desktop/frontend/src/components/ContextMenu.vue:712`（改前）
+     ```js
+     const doGroupDelete = (alsoNodes) => run(async () => { … })
+     ```
+     `run(fn)`（同文件 `:406-411`）的语义是"传动作、返回包装函数"（先 `close()` 再 `await fn()`）。所以 `doGroupDelete(false)` 只**新建并返回**一个包装函数，模板 `@click="doGroupDelete(false)"` 拿到这个函数对象后直接丢弃 —— 函数体一行都没执行，连 `confirmTo` 都不会进。**同源 bug 还有一处**：`ContextMenu.vue:598` 的「移到分组」`(target) => run(…)`，点了同样是哑的。
+  3. **后端归属核实**（`internal/app/subscribe.go:234-300`）：`DeleteSubscription(id, alsoNodes=false)` 会 ① 从 `Subscriptions` 里删掉该条；② 把 `SubID == id` 的节点 `SubID` 清空、`SubMissing` 归零；③ 把 `Group == id` 的节点 `Group` 清空。两类都落回最上面的「手动节点」组，节点配置与端口完全不动 —— 与 Gemini 的说法一致。`alsoNodes=true` 走 `DeleteNodes`（`nodes.go:638`）：先 `Stop()` 正在跑的，删完后把"前置指向被删节点"的其它节点前置改回「直连」。
+  4. **修复**：抽出 `src/groupsub.mjs`（纯函数）：
+     - `groupDeleteTargets(group, nodes)`：按 `subId === 订阅ID` 取"将被删的节点"，统计 `running`（按 `active`，含"点了激活但启动失败"的），并算出 `dependents`（`front` 指向被删节点、自身不在删除集合里的节点）；
+     - `groupDeleteConfirmText({name,total,running,dependents,alsoNodes})`：保留节点模式写明"节点将保留并移至「手动节点」分组（配置与端口不变，之后不再随订阅更新）"，有在跑就补"会继续运行（端口不受影响）"；连同删除模式写明数量、`M 个正在运行会先停用并释放端口`、`K 个下游前置会改回「直连」`，空订阅写"目前没有节点"，不拼半句话。
+     - `ContextMenu.vue`：`deleteGroup(alsoNodes)` 做实现，模板绑 `doGroupDeleteKeepNodes` / `doGroupDeleteWithNodes`（不带括号）；`doMoveToGroup` 改成普通函数（内部 `close()` 后调用真实动作）；成功通知区分两种结果（"含 N 个节点" / "N 个节点已移至手动节点"）。
+  5. **测试**：`tests/groupsub.test.mjs` 10 条（目标集合、running 口径、下游去重、空 ID 不误删、非数组容错、两种文案三要素、空订阅、无附加信息时不拼多余半句）；`tests/contextmenu-wiring.test.mjs` 5 条结构判据（先剥注释再断言，避免注释里引用的旧写法把自己判红）：两个删除项必须绑不带括号的包装函数、`doMoveToGroup` 必须是普通函数、全文件不许再出现 `=> run(` 工厂、必须走 groupsub 判据、必须带 running/dependents。
+- **踩过的坑**：
+  1. **结构判据要先剥注释**：为了记录 bug，注释里原样引用了 `@click="doGroupDelete(false)"` 与 `(arg) => run(…)`，第一版直接把文件内容拿去断言 → 自己把自己判红。加 `stripComments`（HTML 注释 + 块注释 + 行注释）后才稳。
+  2. **`run` 的两种用法极易混**：`const doX = run(fn)` 是"包装函数本身"；`(arg) => run(fn)` 是"造包装函数的工厂"。模板里带括号调用只对后者"看起来对"，实际永远不会执行。这条以后新增菜单项必须按住。
+  3. **不能拿 `group.nodes` 数节点**：它是 `visibleNodes` 的子集（受筛选影响），而后端按 `SubID` 删全量。文案里的 N 必须来自 `store.nodes` 现算。
+  4. **同一份文案不写两遍**：节点右键「移除」也走 `DeleteNodes`，但它的提醒是另一套（只删选中项），没有硬合并，避免把两种语义糊在一起。
+- **备注**：
+  - 关联提交：`fix(group): 分组右键删除订阅走真链路，写明节点归属与连带停用`（COMMIT_HISTORY 第 104 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **377/377**（新增 15 条），Go 15 包全 ok。
+  - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85E…C1F31`。
