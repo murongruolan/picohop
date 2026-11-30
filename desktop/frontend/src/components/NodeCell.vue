@@ -16,6 +16,7 @@ import {
 } from '../columns'
 import { useStore } from '../store'
 import api, { notify } from '../api'
+import { exitLocationTooltip } from '../ipinfo.js'
 // 「延迟」列显示的是哪一次测试的结果（真连接 or TCP）——这个判定与排序共用一份，
 // 否则会出现「箭头说升序、屏幕上的数字却不是升序」。见 nodesort.js。
 import { latestLatency } from '../nodesort'
@@ -302,7 +303,17 @@ async function copyPort() {
 
   <template v-else-if="col === 'exitIp'">
     <el-icon v-if="testingFor('exit')" class="cp-spin"><Loading /></el-icon>
-    <span v-else-if="row.exitIp" class="cp-mono">{{ row.exitIp }}</span>
+    <el-tooltip
+      v-else-if="row.exitIp"
+      :content="exitLocationTooltip(row.exitLocation)"
+      :trigger="['hover', 'focus']"
+      effect="dark"
+      placement="top"
+      popper-class="cp-exit-location-tooltip"
+      :show-after="300"
+    >
+      <span class="cp-mono" tabindex="0">{{ row.exitIp }}</span>
+    </el-tooltip>
     <span v-else class="cp-dim">—</span>
   </template>
 

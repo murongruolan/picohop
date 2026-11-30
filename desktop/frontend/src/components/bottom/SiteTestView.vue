@@ -14,7 +14,7 @@ import { Refresh } from '@element-plus/icons-vue'
 import { useStore } from '../../store'
 import { useUi } from '../../ui'
 import api, { notify } from '../../api'
-import { pollIntervalMs, shouldPollIPInfo, skeletonRowIds, IPINFO_SKELETON_ROWS } from '../../ipinfo.js'
+import { countryDisplayName, pollIntervalMs, shouldPollIPInfo, skeletonRowIds, IPINFO_SKELETON_ROWS } from '../../ipinfo.js'
 
 const store = useStore()
 const ui = useUi()
@@ -161,17 +161,7 @@ async function loadInfoProgressive() {
   }
 }
 
-// 国名本地化：用 Intl.DisplayNames 把 ISO 码转成中文国名 ——
-// 这样就不必在代码里硬编码一张"国家码 → 国名"的映射表（那种表一定会过期）。
-const countryName = computed(() => {
-  const code = info.value?.country
-  if (!code) return ''
-  try {
-    return new Intl.DisplayNames(['zh-CN'], { type: 'region' }).of(code) || code
-  } catch {
-    return code
-  }
-})
+const countryName = computed(() => countryDisplayName(info.value?.country))
 
 const maskedIP = computed(() => {
   const ip = info.value?.ip || ''

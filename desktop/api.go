@@ -107,12 +107,13 @@ func (a *API) ServiceStartup(ctx context.Context, options application.ServiceOpt
 		// 配置坏了也得让界面起来，否则用户没有办法修
 		log.Printf("读取配置失败：%v", err)
 	}
-	a.app = inst
 	if inst == nil {
 		a.dialogError("PicoHop 启动失败",
 			fmt.Sprintf("无法读取配置：%v\n\n请检查 %s", err, config.ConfigPath()))
 		return nil
 	}
+	inst.EnableExitLocationLookup()
+	a.app = inst
 
 	// 把后端事件转发到前端。
 	//

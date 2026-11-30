@@ -21,6 +21,7 @@ const {
   IPINFO_MAX_POLLS,
   IPINFO_POLL_INTERVALS,
   IPINFO_SKELETON_ROWS,
+  exitLocationTooltip,
   pollIntervalMs,
   shouldPollIPInfo,
   skeletonRowIds,
@@ -34,6 +35,15 @@ const shell = {} // 刚挂载：后台那轮还没回来
 const ipOnly = { ip: '27.187.130.163' } // 中间态：IP 已有、详情还在路上
 const full = { ip: '27.187.130.163', lat: '38.0414', lon: '114.4786', city: '保定' }
 const failed = { err: '没有可用的公网 IP' }
+
+test('出口 IP 地区气泡分别显示查询中、错误和字段缺失', () => {
+  assert.equal(exitLocationTooltip({ pending: true }), '正在查询地区…')
+  assert.equal(exitLocationTooltip({ error: '地区查询超时' }), '地区查询超时')
+  assert.equal(exitLocationTooltip({ country: 'JP', city: 'Tokyo' }), '国家：日本 · 城市：Tokyo')
+  assert.equal(exitLocationTooltip({ city: 'Tokyo' }), '未获取到国家 · 城市：Tokyo')
+  assert.equal(exitLocationTooltip({ country: 'JP', city: ' ' }), '国家：日本 · 未获取到城市')
+  assert.equal(exitLocationTooltip(), '未获取到国家 · 未获取到城市')
+})
 
 /**
  * 按 ipinfo.js 的规则把轮询**算**一遍（不真的等）。

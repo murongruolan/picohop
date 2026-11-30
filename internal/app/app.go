@@ -85,6 +85,8 @@ type App struct {
 
 	// 各节点最近一次探测到的出口 IP（按节点 ID，不落盘）。
 	exitIPs map[string]string
+	// 桌面端的出口 IP 地区查询，按 IP 合并；队列和缓存受 mu 保护。
+	exitLocation *exitLocationState
 
 	// 各节点最近一次**测速失败的原因**（按节点 ID，不落盘）。
 	//
@@ -289,7 +291,14 @@ func New(cfgPath string) (*App, error) {
 
 // Close 停止所有服务并释放资源。
 func (a *App) Close() {
-	a.closeOne.Do(func() { close(a.closing) })
+	a.closeOne.Do(func() {
+		close(a.closing)
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+		if a.exitLocation != nil {
+			a.exitLocation.cancel()
+		}
+	})
 	a.StopAll()
 	// 「全局节点端口」挂在 servers 之外，StopAll 不会碰它，必须在这里显式收掉：
 	// 否则进程退出时那个监听口会一直挂到进程真的结束（GUI 版退出路径上还有

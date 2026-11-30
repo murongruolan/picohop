@@ -79,6 +79,8 @@ type NodeView struct {
 	LatencyError string `json:"latencyError"`
 	// ExitIP 是最近一次"出口 IP"测试的结果（不落盘）。
 	ExitIP string `json:"exitIp"`
+	// ExitLocation 只描述这份快照中的 ExitIP，不影响 IP 测试是否成功。
+	ExitLocation *ExitLocation `json:"exitLocation,omitempty"`
 
 	TodayUp    int64  `json:"todayUp"`
 	TodayDown  int64  `json:"todayDown"`
@@ -185,9 +187,15 @@ func (a *App) Nodes() []NodeView {
 	for _, s := range a.cfg.Subscriptions {
 		subNames[s.ID] = s.Name
 	}
-	exits := make(map[string]string, len(a.exitIPs))
-	for k, v := range a.exitIPs {
-		exits[k] = v
+	type exitView struct {
+		ip       string
+		location *ExitLocation
+	}
+	exits := make(map[string]exitView, len(a.exitIPs))
+	for _, n := range nodes {
+		if ip := a.exitIPs[n.ID]; ip != "" {
+			exits[n.ID] = exitView{ip, a.exitLocationForIPLocked(ip)}
+		}
 	}
 	speedErrs := make(map[string]string, len(a.speedErrs))
 	for k, v := range a.speedErrs {
@@ -202,7 +210,8 @@ func (a *App) Nodes() []NodeView {
 	out := make([]NodeView, 0, len(nodes))
 	for _, n := range nodes {
 		v := a.buildView(n, servers[n.ID], errs[n.ID])
-		v.ExitIP = exits[n.ID]
+		exit := exits[n.ID]
+		v.ExitIP, v.ExitLocation = exit.ip, exit.location
 		v.SpeedError = speedErrs[n.ID]
 		v.LatencyError = latencyErrs[n.ID]
 		// 订阅归属相关字段在这里补：分组名要查订阅表，而 buildView 不该自己去取锁。

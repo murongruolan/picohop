@@ -1339,6 +1339,18 @@ body.cp-float-window .el-overlay-dialog {
   border-color: #2a2f3a;
 }
 
+.el-popper.is-dark.cp-exit-location-tooltip {
+  --el-popper-bg-color-dark: #202124;
+  color: #fff;
+  background: var(--el-popper-bg-color-dark);
+  border-color: var(--el-popper-bg-color-dark);
+  max-width: min(320px, calc(100vw - 24px));
+  overflow-wrap: anywhere;
+}
+.el-popper.is-dark.cp-exit-location-tooltip > .el-popper__arrow::before {
+  border-color: var(--el-popper-bg-color-dark);
+}
+
 /* ---------------------------------------------------------------------------
  * 日志行的"悬挂缩进"：一行太长换行时，续行要对齐到**正文开头**（时间戳之后），
  * 而不是回到最左边、缩到时间戳那一列下面去。

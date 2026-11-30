@@ -17,6 +17,27 @@
  * 界面只按这里的结论渲染，判定不再散在模板的 v-if 里。
  */
 
+let countryNames
+
+export function countryDisplayName(code) {
+  const country = code?.trim()
+  if (!country) return ''
+  try {
+    countryNames ??= new Intl.DisplayNames(['zh-CN'], { type: 'region' })
+    return countryNames.of(country) || country
+  } catch {
+    return country
+  }
+}
+
+export function exitLocationTooltip(location) {
+  if (location?.pending) return '正在查询地区…'
+  if (location?.error) return location.error
+  const country = countryDisplayName(location?.country)
+  const city = location?.city?.trim()
+  return [country ? `国家：${country}` : '未获取到国家', city ? `城市：${city}` : '未获取到城市'].join(' · ')
+}
+
 /** 渐进轮询的**总时长上限**（从挂载那一刻算起）。
  *
  * 【为什么必须有上限】"直到拿到数据才停"如果没有上界，一个全部超时的网络

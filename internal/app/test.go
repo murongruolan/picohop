@@ -119,6 +119,9 @@ func (a *App) TestNodes(ids []string, kind string) error {
 		}
 		wg.Wait()
 		cancel()
+		if kind == TestExit {
+			a.pruneExitLocations()
+		}
 	}()
 
 	return nil
@@ -553,6 +556,10 @@ func (a *App) writeTestResult(ctx context.Context, id, kind string, unreachable 
 		return
 	}
 	a.updateTest(id, kind, unreachable, m)
+	if kind == TestExit && m.ok && m.exitIP != "" {
+		// updateTest has published the IP already. The lookup must outlive this test batch.
+		a.queueExitLocation(id, m.exitIP)
+	}
 }
 
 // speedTestSetup 返回测速在"采样窗口开始之前"允许花掉的时间（建链、前置与节点

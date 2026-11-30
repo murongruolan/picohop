@@ -380,8 +380,8 @@ type ipinfoRaw struct {
 // 粒度不一致，凑出来的值不可信；而 ipinfo.io/<ip>/json 查的是**给定 IP**，
 // 不受本机这层代理影响 —— 取证的结论是什么，这里就查什么，两者不会打架。
 //
-// 它失败**不影响 IP 显示**：返回值只填详情字段，错误另路返回（调用方写进
-// DetailErr），IP 本身早就由取证定下来了。
+// 它失败**不影响 IP 显示**。返回的 IP 只是详情服务的回显，供调用方核对；
+// 实际探测的 IP 仍由调用方保留。
 func (a *App) queryIPDetail(ctx context.Context, tmpl, ip string) (IPInfo, error) {
 	tmpl = strings.TrimSpace(tmpl)
 	if tmpl == "" {
@@ -417,6 +417,7 @@ func (a *App) queryIPDetail(ctx context.Context, tmpl, ip string) (IPInfo, error
 	}
 
 	info := IPInfo{
+		IP:       raw.IP,
 		Country:  strings.ToUpper(raw.Country),
 		Region:   raw.Region,
 		City:     raw.City,
