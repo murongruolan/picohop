@@ -114,6 +114,7 @@
 | 103 | `docs(release): 文档对齐与阶段二收尾，正式构建验证 + 验收清单` | 2026-11-28 | `USER_GUIDE` 设置页由"四页签"改为实际的六页签（补域名分流三档鉴权、运行与界面含订阅下载、快捷键），局域网段重写为"默认只听本机 / 允许局域网 / 允许局域网免密 / 本机回环免密 / 三行诊断 + 怎么连"；右键菜单表补齐新项并说明视口定位行为；`README` 与 `BOTTOM_PANEL` 同步网络设置与日志工具栏；确认 `build.ps1` 无 `go run` 后正式构建出 `dist\PicoHop.exe` 36.8 MB 与 `dist\picohop-cli.exe` 24.71 MB（前端产物四项齐全）；`devlog` 补阶段二总览与主人验收清单。前端 362/362、Go 15 包全绿。**本地提交，未推送** | [详情](#103) |
 | 104 | `fix(group): 分组右键删除订阅走真链路，写明节点归属与连带停用` | 2026-11-28 | 根因：`ContextMenu.vue` 把两个删除项写成工厂 `(alsoNodes) => run(…)`，模板 `@click` 只造出包装函数并丢弃，函数体从未执行（「移到分组」同源哑掉）。改为 `deleteGroup()` 实现 + `doGroupDeleteKeepNodes/WithNodes` 两个真包装函数，`doMoveToGroup` 改普通函数；新增 `src/groupsub.mjs`：按 `subId` 取删除集合、统计运行中与下游前置，确认框写明「保留并移至手动节点（不再随订阅更新）」/「M 个正在运行会先停用、K 个下游前置改直连」。新增 10 条纯函数单测 + 5 条结构判据。前端 377/377、Go 全绿。**本地提交，未推送** | [详情](#104) |
 | 105 | `feat(ux): 节点表宽屏等比例铺满；网络设置去重收进吸顶双栏` | 2026-11-28 | 主人第二轮实测两处排版痛点：①宽屏下节点表右侧空 1/3 白板（用户拖过列宽后 `autoMode` 永久让位，拖拽记录总宽小于窗口）；②网络设置全挤在左侧窄竖条、总览卡与顶栏重复。修法：`columnfit.js` 新增 `fillSurplusWidths`（只放大不缩小，总和精确等于可用宽度，窄窗返回 null 照旧横滚），`NodeTable.vue` 接线 `fillWidths` + `doLayout`；`NetworkView.vue` 删「全局前置」「活跃端口」两张重复卡，状态收进 `position: sticky` 单行工具条（右侧钉「保存」，未改动灰、有改动高亮 +「未保存」角标），≥760px 即左右双栏。顺带修掉测试设施的真竞态：三条用例并发跑 vite build 往同一个 dist 里 emptyOutDir → `ENOTEMPTY`，新增 `tests/helpers/vitebuild.mjs` 让「只验证能编译」的两条编到独占临时目录。前端 393/393、Go 15 包全绿，正式产物重编。**本地提交，未推送** | [详情](#105) |
+| 106 | `fix(node): 编辑保存不再覆盖测试结果，测速值不再串号` | 2026-12-01 | 主人实测：测了 A（真连接 396ms / 3.78MB/s）之后，每编辑保存一颗别的节点（改跳跃间隔），那颗的延迟与速度两列就被填上 396 / 3.78。两层根因：①`NodeDialog.vue` 的 `blankForm()` 不含测试结果字段，`Object.assign(form, blankForm())` 既不覆盖也不删除上一颗节点带进来的键，保存时整份深拷贝回传；②`UpdateNode` 只保留 `CreatedAt/StatsDay/UpBytes/DownBytes/LastUsed/Active`，测试结果族一个都没保留，注释写了「保留旧值」但代码没做。修法：前端新增 `src/nodeform.mjs`（`RUNTIME_TEST_FIELDS` 11 键 + `stripRuntimeFields`），对话框复位先删光 form 键、payload 再摘一道；后端 `UpdateNode` 对 11 个测试字段整族保留。新增 Go 用例（stash 实证未修复红、修复绿）+ 前端 5 条，并顺手修掉一条「赖 bug 才通过」的旧用例。前端 398/398、Go 15 包全绿，正式产物重编。**本地提交，未推送** | [详情](#106) |
 
 > **索引缺口（023a–023f，028 已补齐）**：023 到 024 之间原本积了 **99 个提交没有登记**
 > （早期误记为 90 —— 那次用日期过滤数的，漏掉了 023 当天之后的 10 条）。现在按主题合并成
@@ -6206,3 +6207,46 @@ for _, s := range running { _ = s.Stop() }
 
 - 两处都是排版改动，自动判据只能钉"结构对不对"；列宽比例的真实观感、760px 附近的折行、吸顶条滚动时是否稳，仍需主人实机复测。
 - 端口路由表 `max-height: 46vh` 是经验值：极小窗口下它会先滚、再让整页滚，层级上可接受但未单独调参。
+
+
+## 106
+
+### fix(node): 编辑保存不再覆盖测试结果，测速值不再串号
+
+**日期**：2026-12-01　**执行人**：豆包-DeepSeek-V4.1-Flash　**分支**：`feat/ux-refine`　**状态**：本地提交，未推送
+
+### 改了什么
+
+- `internal/app/nodes.go`：`UpdateNode` 在保留 `CreatedAt / StatsDay / UpBytes / DownBytes / LastUsed / Active` 之外，补齐**测试结果族整族保留** —— `LatencyKind / LatencyMs / RealMs / SpeedMBps / LatencyAt / LatencyFailed / SpeedAt / SpeedFailed / TestFailed / TestedAt / TestedAddr`（11 个），并按「编辑何时都不许改写测试结果」写了注释。
+- `internal/app/update_node_test_result_test.go`（新增）：`TestUpdateNodeKeepsTestResults` —— 测过速的节点，payload 把测试结果全清零 / 置 Failed / 清 `TestedAddr`，只改 `hopInterval`；断言只改该改的、测试结果一个都没动、写回配置后仍保留。
+- `desktop/frontend/src/nodeform.mjs`（新增）：`RUNTIME_TEST_FIELDS`（同 11 键）+ `stripRuntimeFields(node)`（返回新对象，不改入参）；文件头记录 bug 现场与「摘键优于写零值」的理由。
+- `desktop/frontend/src/components/dialogs/NodeDialog.vue`：① import `stripRuntimeFields`；② `watch(visible)` 在 `Object.assign(form, blankForm())` 之前 `for (const key of Object.keys(form)) delete form[key]`；③ `save()` 的 payload 改为 `stripRuntimeFields(JSON.parse(JSON.stringify(form)))`。
+- `desktop/frontend/tests/nodeform.test.mjs`（新增 5 条）：键清单对齐、剥离正确且不动入参、非对象容错、组件接线结构判据（先剥注释）、后端同向保留判据。
+- `internal/app/nodedialog_group_test.go`：`TestNodeDialogGroupChangeExtractsSubNode` 的「做旧」补写回 `cfg`（原先只改副本，靠 `UpdateNode` 采信 payload 才通过）。
+
+### 为什么这么改
+
+- **两层各拦一道，缺一都是半修**：前端只修复位，别处（导入、克隆、将来新入口）仍可能把残留值送上来；只修后端，配置虽然保住了，但对话框打开时那两列仍会显示上一颗节点的值（界面骗人）。所以在「发送前剥离」与「落盘时不采信」各设一道。
+- **摘键而不是写零值**：写零会与「真测出 0ms / 0MBps」混为一谈，且后端一旦调整保留逻辑，零值就变成一次静默清空。`omitempty` 语义下「没有这个键」才是最准确的表达。
+- **测试必须能证明修复有效**：Go 用例用 `git stash` 对 `nodes.go` 做了「未修复红 / 修复绿」的双向实证，而不是只写一条新绿的用例。
+- **顺手修掉「赖 bug 才通过」的旧用例**：它的前提是假的（做旧只改副本），继续留着就是一条永远无法失败的假绿灯。
+
+### 关键取舍
+
+- **不在 `blankForm()` 里补测试字段**：补齐等于承认「表单管这些字段」，语义就反了；正确方向是把它们从表单语义里彻底摘出去。
+- **`delete` 全部键而不是逐个删 11 个**：逐个枚举漏一个就复发；`blankForm()` 是唯一权威字段清单。
+- **后端用显式赋值而非整对象替换**：`UpdateNode` 要保留的字段族已不止一类（统计、激活、时间戳、测试），显式列出便于 review 时逐项核对。
+
+### 验证方式
+
+- `go test -count=1 -run TestUpdateNodeKeepsTestResults ./internal/app/`：未修复时红（`realMs=0 speedMBps=0`、`kind=""`、时间戳归零、Failed 置真、`TestedAddr` 清空），修复后绿。
+- `.\scripts\check.ps1` 全绿：gofmt / `go vet -unsafeptr=false ./...` / vite build / 前端 **398/398** / `go test -count=1 ./...` 15 包全 ok。
+- 正式产物（`.\scripts\build.ps1`，version=1.1.0，只构建不启动）：
+  - `dist/PicoHop.exe` 38,593,536 B（36.81 MB），SHA256 `16572E7D4256972F076CC254C5D1D915003F928282C018D7067EEEB42FE75D2F`
+  - `dist/picohop-cli.exe` 25,909,760 B（24.71 MB），SHA256 `1366C8F6D9128E6C337719C62B620C8C56DB8D99716355E44A24B06F63088DAC`
+- 真实 `data/config.json`：SHA256 仍 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`（构建前后一致，零污染）。
+
+### 已知遗留
+
+- 自动判据只能证明「字段不会被改写」；主人实测路径（测一颗 → 连改三颗保存 → 三列保持「—」）仍需实机复测。
+- 若将来有新的写入入口（批量编辑、脚本导入直接写配置等），需同样遵守「测试结果族只由测试链路写」这条约束，本条未加全局守卫。

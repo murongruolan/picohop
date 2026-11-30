@@ -507,3 +507,35 @@
   - 正式产物：`dist\PicoHop.exe` 与 `dist\picohop-cli.exe` 重新编出（大小/哈希见 COMMIT_HISTORY 第 105 条）。
   - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85E…C1F31`。
   - **已知遗留**：这两处都是排版改动，自动判据只能钉住"结构对不对"；真实观感（列宽比例、双栏在 760px 附近的折行、吸顶条在滚动时是否稳）要靠主人实机复测确认。
+
+## 3.1 测速结果「串号」：编辑保存把上一颗节点的 396 / 3.78 写给当前节点
+
+### 任务 T3.1：编辑保存不再覆盖测试结果（前端剥离 + 后端整族保留）
+
+- **执行人**：豆包-DeepSeek-V4.1-Flash
+- **时间**：2026-12-01（北京时间）
+- **任务需求**：主人实测（当时仍在用原版）发现一条稳定复现的 bug —— 给几颗 Hysteria2 节点中**某一颗**测速（真连接延迟 396ms / 下载 3.78MB/s），随后去改**其它**节点的「端口跳跃间隔」，**每保存一颗，那颗节点的延迟与速度两列就被自动填上 396 和 3.78**。截图证据：手动节点组前 5 颗 hy2 节点（AWS-JP / SG 的直连与中转）全带 396 / 3.78，后 4 颗 SG188 仍是「—」。要求确认 `feat/ux-refine` 现有代码是否仍有，并修掉。
+- **结论**：现有分支**仍有**（不是已被 T2.x 顺手修掉的老问题），根因横跨前后端两层，均已修。
+- **执行过程**：
+  1. **按链路定位**（`ContextMenu.vue:578` → `NodeDialog.vue:227` → `:457` → `internal/app/nodes.go:127`）：
+     - 打开对话框走 `const full = await api.getNode(n.id)`，后端 `GetNode` 直接返回 `a.cfg.Find(id)` 的 `config.Node` 副本，测试结果族在 `internal/config/model.go:257-296` 全部带 `omitempty` —— **没测过的节点这些键整个缺席**，不是零值。
+     - 复位只有 `Object.assign(form, blankForm())`，而 `blankForm()`（`NodeDialog.vue:55-110`）只列 id / name / protocol / … / wireguard，**一个测试结果字段都没有**。于是上一颗节点带进来的 `realMs` / `speedMBps` 既不被覆盖、也不被删除，**粘在表单上**。
+     - 保存 `const payload = JSON.parse(JSON.stringify(form))` 把整份表单深拷贝回传；后端 `UpdateNode` 当年只在 141-149 行保留 `CreatedAt / StatsDay / UpBytes / DownBytes / LastUsed / Active`，注释写着「测试结果是节点属性，界面会单独更新，这里保留旧值」，**代码里一个都没做** → 送来的值被采信。
+     - 三者串起来就是传染链：A 的 396/3.78 写进 B 的表单 → B 保存后自己也带上这两个值 → 再开 C 时继续粘过去（级联）。
+  2. **修复（后端）** `internal/app/nodes.go` 的 `UpdateNode`：在 `n.Active = old.Active` 之后补齐**测试结果族整族保留** —— `LatencyKind / LatencyMs / RealMs / SpeedMBps / LatencyAt / LatencyFailed / SpeedAt / SpeedFailed / TestFailed / TestedAt / TestedAddr` 共 11 个字段，并写长注释说明「这起 bug + 前端剥离 + 后端不采信」两层各拦一道的理由。
+  3. **修复（前端）**：
+     - 新增 `desktop/frontend/src/nodeform.mjs`：`RUNTIME_TEST_FIELDS`（同样 11 个键）+ `stripRuntimeFields(node)`（返回摘掉这些键的**新对象**，不改入参）。文件头把 bug 现场与「为什么摘键而不是写零值」写全 —— 写零会与「真测出 0ms/0MBps」混在一起，且哪天后端放开保留逻辑时，零值就成了一次静默清空。
+     - `NodeDialog.vue` 三处接线：① `import { stripRuntimeFields } from '../../nodeform.mjs'`；② `watch(visible)` 在 `Object.assign(form, blankForm())` **之前**加 `for (const key of Object.keys(form)) delete form[key]`（先删干净再赋默认值，直接掐掉「粘键」成因）；③ `const payload = stripRuntimeFields(JSON.parse(JSON.stringify(form)))`（复位补全之外的兜底，保证「编辑任何时候都不改测试结果」）。
+  4. **测试**：
+     - `internal/app/update_node_test_result_test.go`（新增）：`TestUpdateNodeKeepsTestResults` —— 造一颗「测过速」的节点（`realMs=396` / `speedMBps=3.78` / `LatencyKind=real` / 三个时间戳），payload 里把这些**全清零**、三个 `Failed` 置真、`TestedAddr` 清空，只把 `HopInterval` 改成 `30-60`；断言跳跃间隔真的改到、测试结果族一个都没被覆盖、写回配置后仍保留。**用 `git stash push -- internal/app/nodes.go` 实证未修复时红**（`realMs=0 speedMBps=0`、`kind=""`、三个时间戳归零、Failed 被置真、`TestedAddr` 被清空），`git stash pop` 恢复后绿。
+     - `desktop/frontend/tests/nodeform.test.mjs`（新增 5 条）：剥离清单与 11 键逐一对齐；`stripRuntimeFields` 摘干净且**不动入参**、可编辑字段（`hopInterval` / `name`）原样保留；`null` / `undefined` / 字符串 / `{}` 一律原样返回不炸；组件接线结构判据（先剥注释再断言：复位必须 `delete form[key]` 且之后才 `Object.assign(form, blankForm())`、payload 必须过 `stripRuntimeFields`、旧写法「整份 form 直接回传」必须消失）；以及后端同向保留判据（`UpdateNode` 函数体内必须出现 7 个 `n.X = old.X`），把「两层各拦一道」钉成一条用例。
+- **踩过的坑**：
+  1. **旧用例靠「bug 本身」通过**：`TestNodeDialogGroupChangeExtractsSubNode` 把节点「做旧」（端口/备注/`LatencyMs=88`/`SpeedMBps=4.5`）只改了 `nodeByID` 返回的**副本**、没写回 `cfg`；它能断言「测速结论没被改掉」，靠的正是 `UpdateNode` 采信 payload —— 修复后该断言当场变红（`LatencyMs:0 SpeedMBps:0`）。修法不是放宽断言，而是**补写回**：把做旧后的节点落进 `a.cfg.Nodes`，让「对话框回传的 payload」等于「配置里那颗节点的真实样子」，断言才是在验 `UpdateNode` 的取舍。这条坑值得记：**一个断言如果依赖被测 bug，它就不是回归判据**。
+  2. **结构判据必须先剥注释**：`nodeform.test.mjs` 的组件判据要断言「旧写法不许再出现」，而注释里为了记录 bug 原样引用了旧写法，第一版会自判自红；沿用 `tests/groupsub.test.mjs` 的 `stripComments`（HTML + 块 + 行注释）。
+  3. **别把「测速字段」当普通可编辑字段处理**：它们在 `NodeView`（给界面看的）与 `config.Node`（落盘用的）两处都存在，但只有后者会经 `UpdateNode` 落盘。剥离清单只能按 `config.Node` 的 11 个键来，多剥（如 `speedError`）会误伤将来要在对话框里显示的字段，少剥一个就漏一条传染路径。
+- **备注**：
+  - 关联提交：`fix(node): 编辑保存不再覆盖测试结果，测速值不再串号`（COMMIT_HISTORY 第 106 条）。
+  - 门禁：`.\scripts\check.ps1` 全绿 —— 前端 **398/398**（T2.9 后 393 + nodeform 5），Go 15 包全 ok。
+  - 正式产物重编（`.\scripts\build.ps1`，零 `go run`）：`dist\PicoHop.exe` 38,593,536 B / SHA256 `16572E7D4256972F076CC254C5D1D915003F928282C018D7067EEEB42FE75D2F`；`dist\picohop-cli.exe` 25,909,760 B / SHA256 `1366C8F6D9128E6C337719C62B620C8C56DB8D99716355E44A24B06F63088DAC`。
+  - 真实 `data\config.json` 零改动：SHA256 仍 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`（构建前后各取一次，一致）。
+  - **待主人实机复测**：测速一颗 → 连改三颗别的节点的跳跃间隔、逐颗保存 → 三颗的延迟/速度两列必须仍是「—」；已测过的节点互不改写；保存后重启列表仍一致。

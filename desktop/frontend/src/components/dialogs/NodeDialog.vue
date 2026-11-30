@@ -32,6 +32,9 @@ import {
 // 换组要不要"从订阅里取出"的确认、以及保存后的落点判定，与拖动共用同一份实现
 // （见 nodedrag.js）。两处各写一份的话，保存与拖动会给出不同的结果。
 import { confirmSubExtraction, nodeGroupChangeNeedsExtract } from '../../nodedrag'
+// 测试结果一族（realMs / speedMBps / *_At / *Failed…）由测试链路独占写，
+// 编辑表单不许把它们带进 UpdateNode：见 src/nodeform.mjs 的 bug 记录。
+import { stripRuntimeFields } from '../../nodeform.mjs'
 
 const store = useStore()
 const ui = useUi()
@@ -226,6 +229,12 @@ function wouldCycle(candidateId) {
 // ---------------------------------------------------------------------------
 watch(visible, async (v) => {
   if (!v) return
+  // 【为什么要先删光再赋 blankForm】`Object.assign(form, blankForm())` 只覆盖
+  // blankForm 里有的键；上一个节点带进来、blankForm 里没有的键（realMs / speedMBps
+  // 这类运行时字段）会**留在表单上**，保存时被深拷贝回传，于是把上一颗节点的
+  // 测速结果写给当前节点（"测了 A，之后每编辑保存一个都被填上 396/3.78"）。
+  // 先删干净，再赋默认值 —— 这是那起传染 bug 的前端一半根因。
+  for (const key of Object.keys(form)) delete form[key]
   Object.assign(form, blankForm())
   portStatus.value = null
   portError.value = ''
@@ -454,7 +463,9 @@ async function save() {
     }
   }
 
-  const payload = JSON.parse(JSON.stringify(form))
+  // 【发送前先摘掉运行时字段】form 里可能还粘着上一个节点的测速结果（见上面的
+  // 复位说明）；即便复位补全了，这里再摘一道，保证"编辑什么时候都不改测试结果"。
+  const payload = stripRuntimeFields(JSON.parse(JSON.stringify(form)))
   // 【分组字段怎么落盘】订阅节点的 Group 由**订阅归属**决定（internal/app 的
   // normalizeGroupLocked 会把它带回来的值清空），所以：
   //   - 订阅节点原地不动：交给后端清（保持与改动前完全一样）；

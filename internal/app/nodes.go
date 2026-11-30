@@ -146,6 +146,28 @@ func (a *App) UpdateNode(n config.Node) (config.Node, error) {
 	n.LastUsed = old.LastUsed
 	// 测试结果是节点属性，界面会单独更新，这里保留旧值
 	n.Active = old.Active
+	// 【测试结果这一族必须整族保留，不能被表单里的值覆盖】
+	// 编辑对话框是"整份 form 深拷贝"后回传的：只要 form 上粘着上一颗节点的
+	// realMs / speedMBps（见 NodeDialog 的 bug 记录），保存就会把别人的测速值
+	// 写给当前节点 —— 表现是"测了 A，随后每编辑保存一个节点，它就被填上 A 的
+	// 396ms / 3.78MB/s"。而这一族本来就只由测试链路（updateTest）写：
+	//   - 数值（LatencyMs / RealMs / SpeedMBps）与时间戳（LatencyAt / SpeedAt）；
+	//   - 三态判定用的 Failed 族（LatencyFailed / SpeedFailed / TestFailed）；
+	//   - 无效判定用的 TestedAt / TestedAddr。
+	// 少保留任何一个，都会让"打开编辑→保存"变成一次静默的数据改写。
+	// 前端另有同向的剥离（src/nodeform.mjs），两层都拦一道：
+	// 前端保证不把运行时字段发出去，后端保证发来了也不采信。
+	n.LatencyKind = old.LatencyKind
+	n.LatencyMs = old.LatencyMs
+	n.RealMs = old.RealMs
+	n.SpeedMBps = old.SpeedMBps
+	n.LatencyAt = old.LatencyAt
+	n.LatencyFailed = old.LatencyFailed
+	n.SpeedAt = old.SpeedAt
+	n.SpeedFailed = old.SpeedFailed
+	n.TestFailed = old.TestFailed
+	n.TestedAt = old.TestedAt
+	n.TestedAddr = old.TestedAddr
 	a.cfg.Nodes[idx] = n
 	a.mu.Unlock()
 

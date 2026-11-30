@@ -117,6 +117,15 @@ func TestNodeDialogGroupChangeExtractsSubNode(t *testing.T) {
 	n.LatencyFailed, n.SpeedFailed = true, true
 	n.TestedAt, n.TestedAddr = n.CreatedAt, "hk1.example.com:8443"
 
+	// 【必须真的写回配置】nodeByID 返回的是副本 —— 不写回的话，"做旧"只是改了个
+	// 局部变量：配置里那颗节点仍然没有测速结论。UpdateNode 修成"保留测试结果族"
+	// 之后，这类假前提会当场露馅（用例会红在"测速结论被改掉了"，但改掉它的其实是
+	// 用例自己）。所以这里把做旧后的节点落到 cfg，让"对话框回传的 payload"就是
+	// "配置里那颗节点"的真实样子，下面的断言才是在验 UpdateNode 的取舍。
+	a.mu.Lock()
+	a.cfg.Nodes[a.cfg.Index(victimID)] = n
+	a.mu.Unlock()
+
 	// 再补一条真实存在的订阅当目标（跨订阅提取那条分支）
 	a.mu.Lock()
 	a.cfg.Subscriptions = append(a.cfg.Subscriptions, config.Subscription{ID: "sub2", Name: "另一条"})
