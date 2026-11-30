@@ -122,9 +122,8 @@ watch(
       </el-checkbox-group>
       <div class="cp-col-foot">
         <span class="cp-hint">
-          默认显示产品要求的 8 列。<b>在列头上长按再左右拖</b>可以换列的顺序
-          （前三列固定，拖不动）；表头右边缘可拖拽调列宽（最小 56px，约两个汉字）。
-          最右边那一列是<b>填充列</b>，会自动占满右侧剩余空间，所以拖它改的是它的最小宽度。
+          <b>按住列头左右拖</b>可换序（前三列固定）。除「类型」外，拖表头右边缘可调宽，
+          包括最右列；未调整的列继续自适应。
         </span>
         <span class="cp-col-foot-btns">
           <el-button link size="small" @click="store.resetColumnWidths()">重置列宽</el-button>

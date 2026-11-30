@@ -7,10 +7,7 @@
  * 抽出来之后，窄窗口 / 极窄窗口 / 用户自定义 / 记录里有已删列 这些情形都能在
  * node:test 里直接断言。
  *
- * 【与"用户自定义"的边界（唯一一条规矩）】
- *   只要用户拖过任意一列（store.columnWidths 非空），自适应就**永久让位**，
- *   本模块的结果根本不会被用到（调用方在 NodeTable 里判）。所以这里不需要
- *   去猜"哪些列是用户改的、哪些是自动的"，只需要算一份"从零开始"的布局。
+ * 手动调整过的列保留用户宽度，只在未调整的列之间分配剩余空间。
  *
  * 【为什么用 min 兜底，而不是把百分比硬撑到 100%】
  *   比例分配能保证"总宽刚好等于可用宽度"，但保证不了任何单列的**下限**：
@@ -85,57 +82,38 @@ export function headerMinWidth(col, { minColWidth = 56, sortKey = '' } = {}) {
 }
 
 /**
- * 宽屏"剩余空间按权重铺满"（T2.9-A）。
- *
- * 【为什么还需要这一层】`fitColumnWidths` 只在"用户从没拖过列宽"时生效；
- * 一旦拖过任意一列，`store.columnWidths` 就长期接管，而那份记录的**总宽**
- * 多半小于窗口宽度 —— 于是宽屏/全屏下表格右侧空出大片白板（主人实机截图那个 1/3）。
- *
- * 这一层的规矩只有一条：**只放大、不缩小**。
- *   - 当前总宽 < 可用宽度 → 按每列的现有宽度做权重，把富余同比例分下去，
- *     最后一列吃掉四舍五入的零头，保证总宽**精确等于**可用宽度（不留 1px 白边）；
- *   - 当前总宽 >= 可用宽度 → 返回 null，一个像素都不动。
- *     窄窗口照旧按各列自己的宽度排、该出横向滚动条就出，绝不把用户拖窄的列再压回去。
- *
- * 不做"先算比例、再拿比例覆盖用户宽度"是因为那会把用户拖出来的 px 变成百分比，
- * 窗口一变所有列跟着漂 —— 而用户拖列宽时心里想的是"这一列就应该是这么宽"。
- * 这里只把"多出来的空间"分掉，列的相对关系保持。
- *
- * @param {object} o
- * @param {number} o.available 可用宽度（px，已扣竖向滚动条）
- * @param {Array<{key:string,width:number,min?:number}>} o.items 可见列（顺序即渲染顺序）
- * @param {string} [o.tailKey] 最后一列的 key（吃掉零头）
- * @returns {object|null} key -> 宽度整数；null = "不需要/不该动"
+ * Manual widths stay exact. Only untouched columns share the remaining space;
+ * when they reach their minima, the table scrolls instead of shrinking a pinned column.
  */
-export function fillSurplusWidths({ available, items, tailKey = '' }) {
-  const list = Array.isArray(items) ? items.filter((it) => it && it.key) : []
-  if (!list.length) return null
-  const avail = Math.floor(Number(available) || 0)
-  if (avail <= 0) return null
-
-  const base = list.map((it) => {
-    const w = Math.max(0, Math.round(Number(it.width) || 0))
-    const min = Math.max(0, Math.round(Number(it.min) || 0))
-    return { key: it.key, w: Math.max(w, min) }
-  })
-  const sum = base.reduce((s, it) => s + it.w, 0)
-  // 已经铺满（或本来就超出，靠横向滚动）：不动。留 1px 容差，避免取整来回抖。
-  if (sum <= 0 || sum >= avail - 1) return null
-
-  const surplus = avail - sum
-  const tail = tailKey && base.some((it) => it.key === tailKey) ? tailKey : base[base.length - 1].key
+export function fitPinnedColumnWidths({ available, cols, pinned = {}, maxColWidth, sortKey = '' }) {
+  let auto = []
   const out = {}
-  let used = 0
-  // 先按权重分给"除尾列之外"的所有列（尾列专门吸收零头，不参与比例，避免重复计算）
-  for (const it of base) {
-    if (it.key === tail) continue
-    const exact = it.w + (surplus * it.w) / sum
-    const w = Math.max(it.w, Math.floor(exact))
-    out[it.key] = w
-    used += w
+  let reserved = 0
+  for (const c of cols) {
+    const width = pinned[c.key]
+    if (!Number.isFinite(width)) {
+      auto.push(c)
+      continue
+    }
+    out[c.key] = Math.max(headerMinWidth(c, { sortKey }), Math.min(maxColWidth, Math.round(width)))
+    reserved += out[c.key]
   }
-  const tailItem = base.find((it) => it.key === tail)
-  out[tail] = Math.max(tailItem.w, avail - used)
+  while (auto.length) {
+    const fitted = fitColumnWidths({ available: Math.max(1, available - reserved), cols: auto, sortKey })
+    const remaining = []
+    for (const c of auto) {
+      const limit = Math.max(headerMinWidth(c, { sortKey }), Math.min(c.maxAutoWidth ?? maxColWidth, maxColWidth))
+      if (fitted[c.key] <= limit) {
+        remaining.push(c)
+        continue
+      }
+      out[c.key] = limit
+      reserved += limit
+    }
+    if (remaining.length === auto.length) return Object.assign(out, fitted)
+    auto = remaining
+  }
+  // Leave space on the right instead of stretching a pinned or capped column.
   return out
 }
 

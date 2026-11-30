@@ -70,11 +70,6 @@ func commonBatchPolicy(spec batchFieldSpec, nodes []config.Node) (batchPolicy, b
 	return first, true
 }
 
-func (a *App) nodeRunningLocked(id string) bool {
-	srv := a.servers[id]
-	return srv != nil && srv.Running()
-}
-
 func (a *App) batchFieldsLocked(nodes []config.Node, view *BatchNodeEditView, includeFront bool) []batchAvailableField {
 	var allowed []batchAvailableField
 	for _, n := range nodes {
@@ -94,7 +89,7 @@ func (a *App) batchFieldsLocked(nodes []config.Node, view *BatchNodeEditView, in
 				if !includeFront {
 					continue
 				}
-				policy.options = a.batchFrontChoicesLocked(nodes, view.Running)
+				policy.options = a.batchFrontChoicesLocked(nodes)
 				if len(policy.options) == 0 {
 					continue
 				}
@@ -106,20 +101,33 @@ func (a *App) batchFieldsLocked(nodes []config.Node, view *BatchNodeEditView, in
 	return allowed
 }
 
-func batchNeedsUDP(protocol string) bool {
-	return protocol == config.ProtocolHysteria2 || protocol == config.ProtocolWireGuard
+func batchNeedsUDP(n config.Node) bool {
+	switch n.Protocol {
+	case config.ProtocolHysteria2, config.ProtocolWireGuard, config.ProtocolShadowsocks:
+		return true
+	case config.ProtocolVLESS:
+		return batchTransport(n) == "xhttp" && batchXHTTPVersion(n) == "h3"
+	}
+	return false
 }
 
-func (a *App) batchFrontChoicesLocked(nodes []config.Node, running bool) []BatchNodeOption {
+func (a *App) batchFrontChoicesLocked(nodes []config.Node) []BatchNodeOption {
 	protocol := nodes[0].Protocol
+	udp := batchNeedsUDP(nodes[0])
 	if !config.IsSupportedProtocol(protocol) {
 		return nil
 	}
 	selected := make(map[string]bool, len(nodes))
+	var hasRunning, hasStopped bool
 	for _, n := range nodes {
 		// Mixed protocols can have different front choices or UDP requirements.
-		if n.Protocol != protocol {
+		if n.Protocol != protocol || batchNeedsUDP(n) != udp {
 			return nil
+		}
+		if a.nodeRunningLocked(n.ID) {
+			hasRunning = true
+		} else {
+			hasStopped = true
 		}
 		selected[n.ID] = true
 	}
@@ -134,7 +142,6 @@ func (a *App) batchFrontChoicesLocked(nodes []config.Node, running bool) []Batch
 			(front.Type == config.FrontTypeSocks5 || !udp && front.Type == config.FrontTypeHTTP) &&
 				!frontLoopsBack && strings.TrimSpace(front.Host) != "" && front.Port >= 1 && front.Port <= 65535
 	}
-	udp := batchNeedsUDP(protocol)
 	options := []BatchNodeOption{{config.FrontDirect, "直连（不使用前置）"}}
 	if globalAllowed(udp) {
 		options = append(options, BatchNodeOption{config.FrontGlobal, "全局前置代理"})
@@ -149,13 +156,14 @@ func (a *App) batchFrontChoicesLocked(nodes []config.Node, running bool) []Batch
 	}
 
 	type route struct {
-		id  string
-		udp bool
+		id      string
+		udp     bool
+		running bool
 	}
 	safe := make(map[route]bool)
-	var usable func(string, bool) bool
-	usable = func(id string, udp bool) bool {
-		key := route{id, udp}
+	var usable func(string, bool, bool) bool
+	usable = func(id string, udp, running bool) bool {
+		key := route{id, udp, running}
 		if result, visited := safe[key]; visited {
 			return result
 		}
@@ -175,14 +183,18 @@ func (a *App) batchFrontChoicesLocked(nodes []config.Node, running bool) []Batch
 		case config.FrontDirect:
 			safe[key] = true
 		case config.FrontGlobal:
-			safe[key] = globalAllowed(udp || batchNeedsUDP(n.Protocol))
+			safe[key] = globalAllowed(udp || batchNeedsUDP(n))
 		default:
-			safe[key] = usable(n.FrontNodeID(), udp || batchNeedsUDP(n.Protocol))
+			safe[key] = usable(n.FrontNodeID(), udp || batchNeedsUDP(n), running)
 		}
 		return safe[key]
 	}
 	for _, n := range a.cfg.Nodes {
-		if usable(n.ID, udp) {
+		usableNow := usable(n.ID, udp, hasRunning)
+		if hasRunning && hasStopped && usableNow != usable(n.ID, udp, false) {
+			return nil // The full lists differ, even though they have a non-empty intersection.
+		}
+		if usableNow {
 			options = append(options, BatchNodeOption{n.ID, fmt.Sprintf("节点「%s」 · 127.0.0.1:%d", n.Name, n.ListenPort)})
 		}
 	}
@@ -228,29 +240,8 @@ func (a *App) UpdateNodesBatch(ids []string, changes map[string]json.RawMessage)
 	a.Logf("已批量更新 %d 个节点", result.updated)
 	a.emit(EventNodes, "")
 
-	if len(result.restart) > 0 {
-		order := result.restart
-		if plan, err := a.PlanActivation(order); err == nil {
-			order = plan.Order
-		}
-		restart := make(map[string]bool, len(result.restart))
-		for _, id := range result.restart {
-			restart[id] = true
-		}
-		var failed []string
-		for _, id := range order {
-			if !restart[id] || a.serverOf(id) == nil {
-				continue
-			}
-			if err := a.restartNode(id); err != nil {
-				if n, ok := a.GetNode(id); ok {
-					failed = append(failed, fmt.Sprintf("「%s」：%v", n.Name, err))
-				}
-			}
-		}
-		if len(failed) > 0 {
-			a.Notify("error", "已保存，但部分节点重启失败", strings.Join(failed, "\n"))
-		}
+	if failed := a.restartRunningNodes(result.restart); len(failed) > 0 {
+		a.Notify("error", "已保存，但部分节点重启失败", strings.Join(failed, "\n"))
 	}
 	if result.networkChanged {
 		a.syncGlobalNodePort()
@@ -325,11 +316,21 @@ func (a *App) saveBatchNodes(ids []string, changes map[string]json.RawMessage) (
 	}
 	for _, field := range checked {
 		if field.field.Key == "front" {
-			continue // Choices already exclude every node being edited and their dependents.
+			if !batchHasOption(a.batchFrontChoicesLocked(edited), field.value(edited[0])) {
+				return batchSaveResult{}, fmt.Errorf("%s：与本次修改后的出口不兼容", field.field.Label)
+			}
+			continue
 		}
 		policy, ok := commonBatchPolicy(field.batchFieldSpec, edited)
 		if !ok || field.field.Kind == "select" && !batchHasOption(policy.options, field.value(edited[0])) {
 			return batchSaveResult{}, fmt.Errorf("%s：与本次修改后的协议配置不兼容", field.field.Label)
+		}
+		if field.field.Key == "ports" {
+			for _, n := range edited {
+				if strings.TrimSpace(n.Ports) != "" && config.ValidateHopInterval(n.HopInterval) != nil {
+					return batchSaveResult{}, fmt.Errorf("端口跳跃：请先修正节点原有的跳跃间隔")
+				}
+			}
 		}
 	}
 	if result.updated == 0 {

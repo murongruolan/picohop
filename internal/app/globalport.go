@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/murongruolan/picohop/internal/config"
 	"github.com/murongruolan/picohop/internal/proxy"
@@ -107,8 +108,17 @@ type globalPortSpec struct {
 	// LookupOK 表示全局节点真的存在。
 	LookupOK bool
 	// Host/Port 是解析好的实际监听地址。
-	Host string
-	Port int
+	Host     string
+	Port     int
+	runtime  globalPortRuntime
+	front    config.Front
+	frontErr error
+}
+
+type globalPortRuntime struct {
+	exit, auth [32]byte
+	idle       time.Duration
+	options    proxy.Options
 }
 
 // globalPortState 是「全局节点端口」**现实**是什么样（现实状态）。
@@ -125,9 +135,10 @@ type globalPortState struct {
 	// LookupOK 表示当时那个全局节点真的存在。
 	LookupOK bool
 	// NodeID / Port / Host 是这个监听器当时的目标（节点、端口、监听地址）。
-	NodeID string
-	Port   int
-	Host   string
+	NodeID  string
+	Port    int
+	Host    string
+	runtime globalPortRuntime
 	// srv 非空表示真的有一个监听器对象在（可能刚开始、也可能已经失败）。
 	srv *proxy.Server
 	// lastErr 是最近一次启动失败的原因；成功后清空。
@@ -142,6 +153,7 @@ func specFromState(st globalPortState) globalPortSpec {
 		LookupOK: st.LookupOK,
 		Host:     st.Host,
 		Port:     st.Port,
+		runtime:  st.runtime,
 	}
 }
 
@@ -196,27 +208,34 @@ func resolveGlobalPortSpec(s config.Settings, lookup func(id string) (config.Nod
 // specLocked 在已持锁（读或写）的前提下算出目标状态。调用方须持有 a.mu。
 func (a *App) globalPortSpecLocked() globalPortSpec {
 	s := a.cfg.Settings
-	return resolveGlobalPortSpec(s, func(id string) (config.Node, bool) {
+	spec := resolveGlobalPortSpec(s, func(id string) (config.Node, bool) {
 		idx := a.cfg.Index(id)
 		if idx < 0 {
 			return config.Node{}, false
 		}
 		return a.cfg.Nodes[idx], true
 	})
+	if spec.LookupOK {
+		n := spec.Node
+		spec.front, spec.frontErr = a.resolveFrontLocked(n)
+		spec.runtime = globalPortRuntime{
+			exit:    outboundFingerprint(n, spec.front, spec.frontErr),
+			auth:    listenerAuthFingerprint(n.ListenUsername, n.ListenPassword),
+			idle:    s.IdleTimeout(),
+			options: proxyOptionsFrom(s),
+		}
+	}
+	return spec
 }
 
-// sameGlobalPortSpec 判断两份目标状态是不是同一件事。
-//
-// 【为什么不能直接用 == 比较结构体】globalPortSpec 里装着 config.Node，
-// 而它带有切片字段（ALPN、DNSServers）—— 含切片的类型在 Go 里不可比较，
-// 编译期就报错。而且这里要问的只是"监听器该不该换"，判据就是下面这几个标量。
-// 【加字段时别忘了这里】漏一个就会出现"某一类变更之后监听器不跟着动"。
+// sameGlobalPortSpec compares only the listener and the resolved exit, not node metadata.
 func sameGlobalPortSpec(a, b globalPortSpec) bool {
 	return a.Enabled == b.Enabled &&
 		a.NodeID == b.NodeID &&
 		a.Port == b.Port &&
 		a.Host == b.Host &&
-		a.LookupOK == b.LookupOK
+		a.LookupOK == b.LookupOK &&
+		a.runtime == b.runtime
 }
 
 // globalNodePortStateLocked 取现实状态的快照。调用方须持有 a.mu。
@@ -303,7 +322,8 @@ func (a *App) reconcileGlobalNodePortOnce() (retry bool) {
 	cur := a.globalNodePortStateLocked()
 
 	// 现实已经就是目标：什么都不用做（幂等，也是"每处都调一次"的底气）。
-	if sameGlobalPortSpec(specFromState(cur), spec) {
+	if sameGlobalPortSpec(specFromState(cur), spec) &&
+		(!spec.LookupOK || cur.srv != nil && cur.srv.Running()) {
 		a.mu.Unlock()
 		return
 	}
@@ -314,6 +334,7 @@ func (a *App) reconcileGlobalNodePortOnce() (retry bool) {
 		NodeID:   spec.NodeID,
 		Port:     spec.Port,
 		Host:     spec.Host,
+		runtime:  spec.runtime,
 	}
 	a.mu.Unlock()
 
@@ -347,14 +368,7 @@ func (a *App) reconcileGlobalNodePortOnce() (retry bool) {
 
 	srv, err := a.newGlobalPortServer(spec)
 	if err != nil {
-		// 【失败时 LookupOK 故意留在 false】它是"这条目标还没实现"的标记：
-		// 下一次对齐（用户改了端口/节点、或节点被删被改）会重新算出一份目标，
-		// 于是这里会**再试一次**。若在这里把 LookupOK 也标成"已实现"，
-		// 失败就会被记成"目标已达成"，之后再也没人重试 —— 端口一直占着、
-		// 用户改了端口才恢复，而他根本不知道要改一下才能恢复。
-		//
-		// 构造失败（例如允许局域网开着、该节点却没配齐本地端口鉴权）：
-		// 记一条含端口与原因的日志并标记不可用，绝不 panic、也不影响其它功能。
+		// An absent running server leaves the target eligible for retry.
 		a.Logf("⚠️ 全局节点端口 %d 启动失败：%v", spec.Port, err)
 		a.mu.Lock()
 		a.globalPort.lastErr = err.Error()
@@ -381,9 +395,6 @@ func (a *App) reconcileGlobalNodePortOnce() (retry bool) {
 		_ = srv.Stop()
 		return true
 	}
-	// LookupOK 现取而不是抄 spec 里的那份：spec 是放锁之前算的，
-	// 而"节点还在不在"恰恰是这段时间里最容易变的一件事。
-	a.globalPort.LookupOK = a.globalPortSpecLocked().LookupOK
 	a.globalPort.srv = srv
 	a.globalPort.lastErr = ""
 	a.mu.Unlock()
@@ -412,12 +423,10 @@ func (a *App) newGlobalPortServer(spec globalPortSpec) (*proxy.Server, error) {
 
 	// 【前置必须按这个节点自己的配置解析】（而不是"直连"）：节点的 Front 可能是
 	// 「全局前置代理」或另一个节点，那条规则只有一处实现（resolveFront 系列）。
-	frontCfg, err := a.resolveFront(n)
-	if err != nil {
-		return nil, err
+	if spec.frontErr != nil {
+		return nil, spec.frontErr
 	}
-	idle := a.Settings().IdleTimeout()
-	return proxy.NewServerWithOptions(n, frontCfg, idle, a.logfFor(n.Name), a.proxyOptions())
+	return proxy.NewServerWithOptions(n, spec.front, spec.runtime.idle, a.logfFor(n.Name), spec.runtime.options)
 }
 
 // closeGlobalNodePort 关闭全局节点端口（程序退出时调用）。

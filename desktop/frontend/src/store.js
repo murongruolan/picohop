@@ -137,7 +137,7 @@ function loadColumnWidths() {
     const out = {}
     for (const [k, v] of Object.entries(obj || {})) {
       const n = Number(v)
-      if (ALL_COLUMNS.some((c) => c.key === k) && Number.isFinite(n)) {
+      if (k !== 'protocol' && ALL_COLUMNS.some((c) => c.key === k) && Number.isFinite(n)) {
         out[k] = Math.min(MAX_COL_WIDTH, Math.max(MIN_COL_WIDTH, Math.round(n)))
       }
     }
@@ -592,7 +592,7 @@ export const useStore = defineStore('cp', {
      * 于是用户刚拖好的宽度又被悄悄改掉 —— 那是比"首次打开不好看"严重得多的问题。
      */
     setColumnWidth(key, width) {
-      if (!ALL_COLUMNS.some((c) => c.key === key)) return
+      if (key === 'protocol' || !ALL_COLUMNS.some((c) => c.key === key)) return
       const w = Math.min(MAX_COL_WIDTH, Math.max(MIN_COL_WIDTH, Math.round(width)))
       this.columnWidths = { ...this.columnWidths, [key]: w }
       this.autoColumnWidths = {}

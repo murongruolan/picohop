@@ -288,7 +288,7 @@ textarea,
 .cp-table-wrap .el-table__header tr > th.el-table__cell:last-child {
   border-right: none;
 }
-/* 表头右边缘 8px 是列宽拖拽热区，给一点视觉提示（Element Plus 会把光标变成 col-resize） */
+/* 表头悬停高亮，列宽把手在右侧独立显示调整光标。 */
 .cp-table-wrap .el-table th.el-table__cell:hover {
   background: color-mix(in srgb, var(--cp-panel-2) 88%, var(--cp-brand) 12%);
 }
@@ -1389,17 +1389,7 @@ body.cp-float-window .el-overlay-dialog {
  *   3. 拖动中：组件给 **body** 加 .cp-col-reordering（规则也在下面）。
  *      cursor 是继承属性，body 上的值会一路传下去，所以指针拖到表格之外、
  *      拖到别的列头上，整窗都还是攥住的手。
- *   三者同时最多命中一个（2 与 3 是同一个手势的前后两段：开始拖时组件会先摘掉
- *   pressing 再挂 dragging），所以不存在两条规则互相争夺的情形。
- *   右边缘的列宽热区：Element Plus 在悬停到那 8px 内时给它自己**和子元素**写
- *   **inline** 的 cursor: col-resize（见 table-header/event-helper.mjs 的
- *   handleMouseMove），inline 声明强于类选择器，所以那一段仍旧是它自己的列宽光标；
- *   我们这三态都没有用 !important 去抢它（第 3 态抢的是 body 的**内联**值，见下），
- *   于是"右边缘 10px 内按下直接 return"之外还有这一层保险。
- *   另外：拖动中那条 body 规则**必须**带 !important —— 列宽那套在同一时刻也往
- *   document.body.style.cursor 写 col-resize / ""（handleMouseMove / handleMouseOut），
- *   不加 !important 的类规则会被那条 inline 声明盖掉，"整个窗口攥住手"就会变成
- *   "整个窗口列宽光标"。
+ *   右边缘的列宽把手有自己的光标，并阻止按下事件进入换序逻辑。
  * --------------------------------------------------------------------------- */
 .cp-table-wrap .el-table__header th[class*='cp-col-'] {
   cursor: grab;
@@ -1412,20 +1402,13 @@ body.cp-float-window .el-overlay-dialog {
 
 /* 三态里的第 2 态（1/2）：指针按在可拖列头上、"已捏住"。
  * 挂在 th 自己身上（组件在 pointerdown 时加、pointerup 或 blur 时摘）。
- * 只写光标与底色，不动尺寸 —— 表头宽度一旦变化，列宽热区与插入竖线都会跟着错位。
- * 【为什么这里不需要 !important】这一态不进入拖动，列宽那套此时只在指针恰好悬停在
- * 右边缘时给 th 写 inline 的 col-resize；本规则与它是"谁更贴指针谁生效"的关系。 */
+ * 只写光标与底色，不动尺寸 —— 表头宽度一旦变化，列宽热区与插入竖线都会跟着错位。 */
 .cp-table-wrap .el-table__header th.cp-col-pressing {
   cursor: grabbing;
   background: var(--cp-brand-soft);
 }
 
-/* 三态里的第 2 态（2/2）：拖动期间整窗（含表格之外）都是攥住的手。
- *
- * 【!important 是必需的，不是保险】Element Plus 的列宽逻辑（table-header/
- * event-helper.mjs 的 handleMouseMove/handleMouseOut）往 **document.body.style.cursor**
- * 写 inline 的 "col-resize" / ""，而 inline 声明强于任何类选择器 —— 少了
- * !important，拖动一开始光标就会被它改回列宽光标。 */
+/* 拖动期间，即使指针离开表格也保持攥住的手。 */
 body.cp-col-reordering {
   cursor: grabbing !important;
 }
@@ -1436,8 +1419,7 @@ body.cp-col-reordering {
  * 【为什么复用上面那套三态的说法】它与列头拖拽是**同一类交互**（按住把手拖动），
  * 光标必须一样：悬浮是 grab（抓手自己的 cursor），拖动中给 body 挂
  * .cp-row-reordering，整窗攥住手 —— 指针拖到表格之外、拖到别的行上，都还看得出来
- * "我正在搬它"。!important 的理由同上面那条：EP 的列宽逻辑会往
- * document.body.style.cursor 写 inline 值，不加 !important 盖不住。
+ * "我正在搬它"。
  * --------------------------------------------------------------------------- */
 body.cp-row-reordering {
   cursor: grabbing !important;

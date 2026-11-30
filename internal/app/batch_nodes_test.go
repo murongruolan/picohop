@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -101,6 +102,143 @@ func TestBatchNodeEditProtocolIntersection(t *testing.T) {
 		[]string{"remark"}, []string{"tls.serverName", "tls.fingerprint", "tls.allowInsecure", "tls.realityPublicKey"})
 }
 
+func TestBatchNodeEditAllProtocolPairs(t *testing.T) {
+	all := config.Protocols()
+	lookup := map[string][]string{
+		config.ProtocolSOCKS5:      {},
+		config.ProtocolHTTP:        {},
+		config.ProtocolShadowsocks: {},
+		config.ProtocolWireGuard:   {"wireguard.allowedIPs", "wireguard.persistentKeepalive", "wireguard.mtu"},
+		config.ProtocolVMess:       {"transport.network", "tls.enabled", "tls.fingerprint", "tls.alpn", "alterId", "security"},
+		config.ProtocolVLESS:       {"transport.network", "tls.enabled", "tls.fingerprint", "tls.alpn", "flow"},
+		config.ProtocolTrojan:      {"transport.network", "tls.fingerprint", "tls.alpn"},
+		config.ProtocolHysteria2:   {"upMbps", "downMbps", "obfs", "pinSHA256", "ports", "hopInterval"},
+	}
+	var nodes []config.Node
+	for i, p := range all {
+		if _, known := lookup[p.Value]; !known {
+			t.Fatalf("audit fields for new protocol %q", p.Value)
+		}
+		for j := range 2 {
+			n := batchTestNode(fmt.Sprintf("%s-%d", p.Value, j), p.Value, 12000+i*2+j)
+			n.TLS.Enabled = p.TLSDefault
+			switch n.Protocol {
+			case config.ProtocolHysteria2:
+				n.Ports, n.ObfsPassword = "12000-12010", "test-obfs-secret"
+			case config.ProtocolShadowsocks:
+				n.Method = "aes-128-gcm"
+			case config.ProtocolWireGuard:
+				n.WireGuard = &config.WireGuardConfig{PrivateKey: "test-wg-secret", AllowedIPs: "0.0.0.0/0"}
+			}
+			n.ListenUsername, n.ListenPassword = "test-listen-user", "test-listen-secret"
+			nodes = append(nodes, n)
+		}
+	}
+	a := newTestApp(t, nodes, config.Front{Type: config.FrontTypeDirect})
+	for i, left := range all {
+		for _, right := range all[i:] {
+			t.Run(left.Value+"/"+right.Value, func(t *testing.T) {
+				ids := []string{left.Value + "-0", right.Value + "-1"}
+				want := []string{"remark"}
+				if left.TLSDefault && right.TLSDefault {
+					want = append(want, "tls.serverName", "tls.allowInsecure")
+				}
+				if left.Value == right.Value {
+					want = append(want, "front")
+					want = append(want, lookup[left.Value]...)
+				} else if (left.Value == config.ProtocolVMess && right.Value == config.ProtocolVLESS) ||
+					(left.Value == config.ProtocolVLESS && right.Value == config.ProtocolVMess) {
+					want = append(want, "tls.enabled", "tls.fingerprint", "tls.alpn")
+				}
+				view, err := a.GetBatchNodeEdit(ids)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, field := range view.Fields {
+					got = append(got, field.Key)
+				}
+				slices.Sort(want)
+				slices.Sort(got)
+				if !slices.Equal(got, want) {
+					t.Fatalf("common fields = %v; want %v", got, want)
+				}
+				data, err := json.Marshal(view)
+				if err != nil || bytes.Contains(data, []byte("secret")) || bytes.Contains(data, []byte("11111111-2222")) {
+					t.Fatal("batch view serializes excluded credentials")
+				}
+			})
+		}
+	}
+}
+
+func TestBatchNodeEditProtocolVariants(t *testing.T) {
+	v := batchTestNode("", config.ProtocolVLESS, 12000)
+	vws, vplain, vhost, vgrpc, vhttp := v, v, v, v, v
+	vws.Transport.Network, vplain.Transport.Network, vhost.Transport.Network = "ws", "ws", "ws"
+	vplain.TLS.Enabled, vhost.Transport.Host = false, "ws.invalid"
+	vgrpc.Transport.Network, vhttp.Transport.Network = "grpc", "http"
+	vision, reality := v, v
+	vision.Flow = "xtls-rprx-vision"
+	reality.TLS.RealityPublicKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+	reality.TLS.Fingerprint = "chrome"
+	realityWS, withUTLS := reality, v
+	realityWS.Transport.Network, withUTLS.TLS.Fingerprint = "ws", "chrome"
+	xhttp1, xhttp2, xhttp3 := v, v, v
+	xhttp1.Transport.Network, xhttp2.Transport.Network, xhttp3.Transport.Network = "xhttp", "xhttp", "xhttp"
+	xhttp1.TLS.ALPN, xhttp3.TLS.ALPN = []string{"http/1.1"}, []string{" h3 "}
+	xhttp2.TLS.ALPN = []string{"h3", "h2"}
+	legacyHTTP := v
+	legacyHTTP.Transport.Network = "h2"
+	m := batchTestNode("", config.ProtocolVMess, 12000)
+	mplain, mhttp := m, m
+	mplain.TLS.Enabled, mplain.Transport.Network = false, "ws"
+	mhttp.Transport.Network = "http"
+	tr := batchTestNode("", config.ProtocolTrojan, 12000)
+	tr.Transport.Network = "grpc"
+	h := batchTestNode("", config.ProtocolHysteria2, 12000)
+	hop, pin := h, h
+	hop.Ports = "12000-12010"
+	pin.PinSHA256 = strings.Repeat("ab", 32)
+	for _, c := range []struct {
+		name            string
+		a, b            config.Node
+		present, absent []string
+	}{
+		{"tcp/vision", v, vision, []string{"flow", "remark"}, []string{"transport.network", "tls.enabled", "tls.fingerprint", "tls.alpn", "tls.serverName"}},
+		{"tcp/reality", v, reality, []string{"remark"}, []string{"flow", "tls.fingerprint", "tls.serverName", "tls.realityPublicKey"}},
+		{"same reality", reality, reality, []string{"flow", "tls.fingerprint", "tls.realityPublicKey", "tls.realitySupportMlkem768"}, []string{"tls.allowInsecure", "tls.alpn", "tls.enabled"}},
+		{"reality websockets", realityWS, realityWS, []string{"remark"}, []string{"transport.network", "transport.host", "tls.realityPublicKey", "tls.fingerprint"}},
+		{"go tls/utls", v, withUTLS, []string{"tls.fingerprint"}, []string{"tls.alpn"}},
+		{"websocket/plain", vws, vplain, []string{"tls.enabled"}, []string{"transport.network", "transport.path", "transport.host", "tls.serverName"}},
+		{"websocket/host fallback", vws, vhost, []string{"transport.path", "transport.host"}, []string{"tls.serverName"}},
+		{"grpc/ws", vgrpc, vws, []string{"transport.network"}, []string{"transport.serviceName", "transport.path", "transport.host", "tls.serverName"}},
+		{"grpc adapters", vgrpc, tr, []string{"remark"}, []string{"transport.serviceName", "transport.network", "tls.serverName"}},
+		{"mixed plain ws", vplain, mplain, []string{"transport.path"}, []string{"transport.host", "tls.enabled", "transport.network"}},
+		{"mixed http path defaults", vhttp, mhttp, []string{"transport.host"}, []string{"transport.path", "transport.network"}},
+		{"xhttp h1 h2", xhttp1, xhttp2, []string{"tls.enabled"}, []string{"transport.network", "transport.path", "tls.alpn", "tls.allowInsecure"}},
+		{"xhttp h2 h3", xhttp2, xhttp3, []string{"remark"}, []string{"front", "transport.network", "transport.path", "tls.alpn", "tls.fingerprint", "tls.enabled"}},
+		{"same xhttp h3", xhttp3, xhttp3, []string{"front", "transport.path", "tls.serverName", "tls.allowInsecure"}, []string{"tls.enabled", "tls.alpn", "tls.fingerprint"}},
+		{"legacy h2", legacyHTTP, vhttp, []string{"remark"}, []string{"transport.network", "transport.path", "tls.serverName"}},
+		{"hy2 hopping/single", hop, h, []string{"ports", "upMbps"}, []string{"hopInterval"}},
+		{"hy2 pinned/unpinned", pin, h, []string{"pinSHA256"}, []string{"tls.allowInsecure", "tls.serverName"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.a.ID, c.a.Name, c.a.Port = "a", "A", 12900
+			c.b.ID, c.b.Name, c.b.Port = "b", "B", 12901
+			a := newTestApp(t, []config.Node{c.a, c.b}, config.Front{Type: config.FrontTypeDirect})
+			fields := batchTestFields(t, a, "a", "b")
+			assertBatchFields(t, fields, c.present, c.absent)
+			if c.name == "same reality" {
+				want := batchOptions("tcp", "grpc", "http", "xhttp")
+				if !slices.Equal(fields["transport.network"].Options, want) {
+					t.Errorf("Reality offered incompatible networks: %+v", fields["transport.network"].Options)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateNodesBatchPersistsOnlyCheckedFields(t *testing.T) {
 	h1 := batchTestNode("h1", config.ProtocolHysteria2, 10001)
 	h2 := batchTestNode("h2", config.ProtocolHysteria2, 10002)
@@ -161,6 +299,7 @@ func TestUpdateNodesBatchRejectsInvalidPatchWithoutWriting(t *testing.T) {
 	h1 := batchTestNode("h1", config.ProtocolHysteria2, 10001)
 	h2 := batchTestNode("h2", config.ProtocolHysteria2, 10002)
 	h1.ObfsPassword, h2.ObfsPassword = "test-obfs-one", "test-obfs-two"
+	h1.Ports, h2.Ports = "10001-10004", "10001-10004"
 	v1 := batchTestNode("v1", config.ProtocolVLESS, 10003)
 	v2 := batchTestNode("v2", config.ProtocolVLESS, 10004)
 	w1 := batchTestNode("w1", config.ProtocolWireGuard, 10005)
@@ -194,6 +333,8 @@ func TestUpdateNodesBatchRejectsInvalidPatchWithoutWriting(t *testing.T) {
 		{"stale selection", []string{"h1", "deleted"}, `{"remark":"do not save"}`, "不存在"},
 		{"duplicate selection", []string{"h1", "h1"}, `{"remark":"do not save"}`, "至少选择两个"},
 		{"incompatible together", []string{"v1", "v2"}, `{"tls.enabled":false,"tls.allowInsecure":true}`, "不兼容"},
+		{"disable hopping and set interval", []string{"h1", "h2"}, `{"ports":"","hopInterval":"9"}`, "不兼容"},
+		{"malformed network enum", []string{"v1", "v2"}, `{"transport.network":" WS "}`, "传输网络"},
 		{"failed nested patch", []string{"w1", "w2"}, `{"wireguard.allowedIPs":"10.50.0.0/24","wireguard.mtu":-1}`, "MTU"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

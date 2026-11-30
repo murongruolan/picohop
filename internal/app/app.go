@@ -52,6 +52,8 @@ type App struct {
 	saveMu  sync.Mutex // Serialize config writes; acquire before mu.
 	cfg     *config.Config
 	cfgPath string
+	// Serialize changes that can rebuild listeners, independently of layout writes.
+	listenerSettingsMu sync.Mutex
 
 	// 每个节点一个监听服务，key 是节点 ID。
 	servers map[string]*proxy.Server
@@ -461,47 +463,113 @@ func (a *App) Settings() config.Settings {
 	return a.cfg.Settings
 }
 
-// SetFront 更新全局前置代理。
-//
-// 前置变了，所有"使用全局前置"的节点都必须重启才能生效，
-// 这里直接全部重启（已在运行的节点重启后仍然是运行状态）。
+// SetFront restarts only running listeners whose first hop uses the global front.
 func (a *App) SetFront(f config.Front) error {
-	a.mu.Lock()
-	a.cfg.Front = f
-	a.mu.Unlock()
-	a.Logf("全局前置代理已更新：%s", f.Describe())
-	if err := a.Save(); err != nil {
+	a.listenerSettingsMu.Lock()
+	defer a.listenerSettingsMu.Unlock()
+	var old config.Front
+	changed, err := a.savePreferences(func(next *config.Config) bool {
+		old = next.Front
+		next.Front = f
+		return old != f
+	})
+	if err != nil || !changed {
 		return err
 	}
-	a.RestartAll()
-	a.syncGlobalNodePort()
+	a.Logf("全局前置代理已更新：%s", f.Describe())
+	if effectiveFront(old) != effectiveFront(f) {
+		a.mu.RLock()
+		var ids []string
+		for _, n := range a.cfg.Nodes {
+			if n.UsesGlobalFront() && a.nodeRunningLocked(n.ID) {
+				ids = append(ids, n.ID)
+			}
+		}
+		a.mu.RUnlock()
+		if failed := a.restartRunningNodes(ids); len(failed) > 0 {
+			a.Notify("error", "前置已保存，但部分节点重启失败", strings.Join(failed, "\n"))
+		}
+		a.syncGlobalNodePort()
+		a.syncRulesPort()
+	}
 	a.emit(EventNodes, "")
 	return nil
 }
 
-// SetSettings 更新全局设置。
-//
-// 监听地址（AllowLan）与超时都可能影响正在运行的服务，所以同样整体重启。
+// SetSettings updates behavior settings. Bottom panel preferences have their own writer.
 func (a *App) SetSettings(s config.Settings) error {
-	a.mu.Lock()
-	a.cfg.Settings = s
-	a.mu.Unlock()
+	a.listenerSettingsMu.Lock()
+	defer a.listenerSettingsMu.Unlock()
+	var old config.Settings
+	if _, err := a.savePreferences(func(next *config.Config) bool {
+		old = next.Settings
+		s.BottomPanelView = old.BottomPanelView
+		s.BottomPanelHeight = old.BottomPanelHeight
+		s.BottomPanelOpen = old.BottomPanelOpen
+		next.Settings = s
+		return true
+	}); err != nil {
+		return err
+	}
 	// 日志上限也要跟着更新：轮转判断读的是那个原子快照，不更新的话
 	// "改完设置不重启不生效"，而用户改它的目的恰恰是马上少占点磁盘。
 	a.setLogMaxMiB(s.LogMaxMiB)
-	if err := a.Save(); err != nil {
-		return err
+	if nodeListenerSettingsChanged(old, s) {
+		a.Logf("节点监听设置已变更，重启活动节点")
+		a.RestartAll()
 	}
-	a.RestartAll()
-	// 「全局节点端口」的端口号、以及"允许局域网"（监听地址）都可能刚被改过，
-	// 所以整体重启之后必须让它跟着走。注意它是独立于节点端口的，
-	// 上面那句 RestartAll 一点也没碰它，状态全靠这一步对齐。
+	// Independent ports reconcile against their own runtime settings.
 	a.syncGlobalNodePort()
-	// 「分流端口」同理：端口号、规则表、默认动作、"允许局域网"（监听地址）
-	// 都可能刚被改过。它同样不在 servers 表里，RestartAll 碰不到它。
 	a.syncRulesPort()
 	a.emit(EventNodes, "")
 	return nil
+}
+
+func nodeListenerSettingsChanged(old, next config.Settings) bool {
+	return old.AllowLan != next.AllowLan || old.IdleTimeout() != next.IdleTimeout() ||
+		proxyOptionsFrom(old) != proxyOptionsFrom(next)
+}
+
+// SaveBottomPanelPrefs persists only layout state, without reapplying listeners or shortcuts.
+func (a *App) SaveBottomPanelPrefs(view string, height int, open bool) error {
+	switch view {
+	case "traffic", "network", "logs", "sites", "connections":
+	default:
+		return fmt.Errorf("无效的底部页签")
+	}
+	if height < 120 || height > 640 {
+		return fmt.Errorf("底部面板高度须为 120–640")
+	}
+	_, err := a.savePreferences(func(next *config.Config) bool {
+		s := &next.Settings
+		if s.BottomPanelView == view && s.BottomPanelHeight == height && s.BottomPanelOpen == open {
+			return false
+		}
+		s.BottomPanelView, s.BottomPanelHeight, s.BottomPanelOpen = view, height, open
+		return true
+	})
+	return err
+}
+
+// savePreferences changes only Settings and Front, publishing after a successful write.
+func (a *App) savePreferences(edit func(*config.Config) bool) (bool, error) {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	next := *a.cfg
+	if !edit(&next) {
+		return false, nil
+	}
+	data, err := next.Encode()
+	if err == nil {
+		err = config.WriteAtomic(a.cfgPath, data)
+	}
+	if err != nil {
+		return false, err
+	}
+	a.cfg.Settings, a.cfg.Front = next.Settings, next.Front
+	return true, nil
 }
 
 // proxyOptions 把全局设置里的两个"运行时安全策略"换算成 proxy.Options。

@@ -633,14 +633,14 @@ func TestRulesPortDigestTracksReferencedNode(t *testing.T) {
 	}, "")
 
 	a.mu.RLock()
-	before := a.rulePortDigestLockedForTest()
+	before := a.rulePortSpecLocked().Digest
 	a.mu.RUnlock()
 
 	// 只改一个**不影响出口行为**的字段（别名）：指纹不该变
 	a.mu.Lock()
 	idx := a.cfg.Index("n1")
 	a.cfg.Nodes[idx].Name = "改了别名"
-	after := a.rulePortDigestLockedForTest()
+	after := a.rulePortSpecLocked().Digest
 	a.mu.Unlock()
 	if before != after {
 		t.Fatal("只改别名不该改变指纹（那会让隧道白白重建）")
@@ -649,22 +649,11 @@ func TestRulesPortDigestTracksReferencedNode(t *testing.T) {
 	// 改服务器地址：指纹必须变
 	a.mu.Lock()
 	a.cfg.Nodes[idx].Server = "127.0.0.2"
-	changed := a.rulePortDigestLockedForTest()
+	changed := a.rulePortSpecLocked().Digest
 	a.mu.Unlock()
 	if changed == before {
 		t.Fatal("改了被规则引用的节点地址，指纹必须变（否则出口不会重建）")
 	}
-}
-
-// rulePortDigestLockedForTest 是给上面那条用例取指纹的小工具（调用方须持锁）。
-func (a *App) rulePortDigestLockedForTest() string {
-	return rulePortDigest(a.cfg.Settings, func(id string) (config.Node, bool) {
-		idx := a.cfg.Index(id)
-		if idx < 0 {
-			return config.Node{}, false
-		}
-		return a.cfg.Nodes[idx], true
-	})
 }
 
 // ---------------------------------------------------------------------------

@@ -144,30 +144,27 @@ func resolveRulePortSpec(s config.Settings, digest string) rulePortSpec {
 // 【指纹里放什么】规则表、默认动作、分流端口本身，以及**被规则引用的那些节点**
 // 的配置指纹。节点的名字/备注/本地端口**不进指纹**：它们不影响出口的行为，
 // 放进来的话"改个别名"就会重建隧道（那正是要避免的）。
-func rulePortDigest(s config.Settings, lookup func(id string) (config.Node, bool)) string {
+func rulePortDigest(s config.Settings, exitFingerprint func(string) [32]byte) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "port=%d\n", s.RulePort)
 	fmt.Fprintf(h, "localOnly=%v\n", s.RulePortLocalOnly)
 	fmt.Fprintf(h, "default=%s\n", s.RuleDefaultAction())
 	// 账密也要进指纹：改密码不会改变监听地址，但必须重建监听器才能让新凭据生效
 	// （Handler 的 Auth 是构造期定死的）。密码只进哈希，不落日志、不进状态。
-	fmt.Fprintf(h, "auth=%v|%s|%x\n", s.RulePortHasAuth(), s.RuleListenUsername, sha256.Sum256([]byte(s.RuleListenPassword)))
+	fmt.Fprintf(h, "auth=%x\n", listenerAuthFingerprint(s.RuleListenUsername, s.RuleListenPassword))
+	fmt.Fprintf(h, "idle=%d|options=%v\n", s.IdleTimeout(), proxyOptionsFrom(s))
 	// 规则表按**顺序**进指纹（顺序敏感，只是重排也是一次真的变更）。
 	for _, r := range s.Rules {
-		fmt.Fprintf(h, "rule=%v|%s|%s|%s\n", r.Enabled, r.Type, config.NormalizeRuleValue(r.Value), config.NormalizeRuleAction(r.Action))
+		if r.Enabled {
+			fmt.Fprintf(h, "rule=%q|%q|%q\n", r.Type, config.NormalizeRuleValue(r.Value), config.NormalizeRuleAction(r.Action))
+		}
 	}
 	for _, id := range ruleReferencedNodeIDs(s) {
-		fmt.Fprintf(h, "node=%s", id)
-		if n, ok := lookup(id); ok {
-			// IdentityKey 已经含"协议+服务器+端口+凭据摘要"（见 config.Node），
-			// 再加上前置：换个前置就等于换了一条出口链路。
-			fmt.Fprintf(h, "|%s|%s|%s", n.Protocol, n.IdentityKey(), n.FrontKind())
-		} else {
-			// 引用的节点不存在：把这一位也记进去，于是"节点被加回来"会改变指纹、
-			// 触发重建（否则那个口会一直停在"规则指向一个不存在的节点"上）。
-			fmt.Fprintf(h, "|missing")
+		var digest [32]byte
+		if exitFingerprint != nil {
+			digest = exitFingerprint(id)
 		}
-		fmt.Fprintf(h, "\n")
+		fmt.Fprintf(h, "node=%q|%x\n", id, digest)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -196,14 +193,20 @@ func ruleReferencedNodeIDs(s config.Settings) []string {
 
 // rulePortSpecLocked 在已持锁的前提下算出目标状态。调用方须持有 a.mu。
 func (a *App) rulePortSpecLocked() rulePortSpec {
-	lookup := func(id string) (config.Node, bool) {
+	s := a.cfg.Settings
+	if !s.RulePortEnabled() {
+		return rulePortSpec{}
+	}
+	exitFingerprint := func(id string) [32]byte {
 		idx := a.cfg.Index(id)
 		if idx < 0 {
-			return config.Node{}, false
+			return [32]byte{} // Missing references still affect the digest when restored.
 		}
-		return a.cfg.Nodes[idx], true
+		n := a.cfg.Nodes[idx]
+		front, err := a.resolveFrontLocked(n)
+		return outboundFingerprint(n, front, err)
 	}
-	return resolveRulePortSpec(a.cfg.Settings, rulePortDigest(a.cfg.Settings, lookup))
+	return resolveRulePortSpec(s, rulePortDigest(s, exitFingerprint))
 }
 
 // ruleRouteTableLocked 按当前配置编译规则表。调用方须持有 a.mu。
@@ -372,6 +375,7 @@ func (a *App) reconcileRulesPort() {
 func (a *App) reconcileRulesPortOnce() (retry bool) {
 	a.mu.Lock()
 	spec := a.rulePortSpecLocked()
+	settings := a.cfg.Settings
 	cur := rulePortState{}
 	if a.rulesPort != nil {
 		cur = *a.rulesPort
@@ -417,8 +421,8 @@ func (a *App) reconcileRulesPortOnce() (retry bool) {
 		// 分流端口以前没有鉴权字段，打开「允许局域网」时必然被审查 #22 拦住。
 		// T2.3 补上可选账密：配齐了就与节点端口同款校验，没配就仍然匿名
 		// （此时要靠 RulePortLocalOnly 或 AllowLanAnonymous 才不会暴露到局域网）。
-		ListenUsername: a.cfg.Settings.RuleListenUsername,
-		ListenPassword: a.cfg.Settings.RuleListenPassword,
+		ListenUsername: settings.RuleListenUsername,
+		ListenPassword: settings.RuleListenPassword,
 	}
 	// 【前置传直连只是占位】规则入口的出口由规则表逐条决定（见 proxy.Handler.exitFor），
 	// 这个 Front 只用于"路由器没有做决定"的兜底路径。它会随 spec 变化一起重建，
@@ -428,17 +432,13 @@ func (a *App) reconcileRulesPortOnce() (retry bool) {
 	// "给我一个目标、我给你一条出口"，而出口池只是这件事的**实现细节**：
 	// App.Route 负责拿锁、查表、必要时建出口。把 router 对象直接交出去就等于
 	// 让 proxy 包知道池子的存在，那是白耦合。
-	// 【为什么空闲超时直接读 a.cfg.Settings 而不是调 a.Settings()】此刻持有的是
-	// **写锁**，再进去拿一次读锁虽然 Go 允许，但"在写锁里又拿一次同一把锁"是
-	// 一类将来很容易演变成自锁死的写法。已经有这份配置在手，就直接用它。
 	srv, err := proxy.NewRoutedServerWithOptions(
 		node,
 		config.Front{Type: config.FrontTypeDirect},
-		a.cfg.Settings.IdleTimeout(),
+		settings.IdleTimeout(),
 		a,
 		a.logfFor(rulePortName),
-		// 此刻持有写锁：直接用手里这份配置换算，别调 a.proxyOptions()（那会再拿一次锁）。
-		proxyOptionsFrom(a.cfg.Settings),
+		proxyOptionsFrom(settings),
 	)
 	if err != nil {
 		a.Logf("⚠️ 分流端口 %d 启动失败：%v", spec.Port, err)

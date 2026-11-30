@@ -103,38 +103,134 @@ func batchTransport(n config.Node) string {
 
 func batchTransportPolicy(n config.Node) batchPolicy {
 	// The single-node picker uses a shared list, but the outbound adapters do not.
+	if batchV2RayVariant(n) == "" {
+		return batchPolicy{}
+	}
 	choices := []string{"tcp", "ws", "grpc"}
 	switch n.Protocol {
 	case config.ProtocolVMess:
 		choices = append(choices, "http", "httpupgrade")
 	case config.ProtocolVLESS:
-		if n.Flow != "" {
-			return batchPolicy{"transport", batchOptions("tcp")}
+		if strings.TrimSpace(n.Flow) != "" {
+			return batchPolicy{} // Vision is TCP only; there is no meaningful transport edit.
 		}
 		choices = append(choices, "http", "httpupgrade", "xhttp")
+		if n.TLS.EnabledReality() {
+			// WebSocket and HTTPUpgrade use mihomo's WS TLS path, not Reality.
+			choices = slices.DeleteFunc(choices, batchWebSocket)
+		}
+		if batchXHTTPVersion(n) == "h3" && (!n.TLS.Enabled || n.TLS.EnabledReality() ||
+			batchTransport(n) != "xhttp" && n.FrontKind() != config.FrontDirect) {
+			choices = slices.DeleteFunc(choices, func(c string) bool { return c == "xhttp" })
+		}
 	case config.ProtocolTrojan:
 	default:
 		return batchPolicy{}
 	}
-	return batchPolicy{"transport", batchOptions(choices...)}
+	// Imported h2 has a legacy mapping that does not use the entered h2 opts.
+	if !slices.Contains(choices, batchTransport(n)) {
+		return batchPolicy{}
+	}
+	meaning := "transport/" + batchTLSMode(n)
+	if slices.Contains(choices, "xhttp") {
+		meaning += "/xhttp-" + batchXHTTPVersion(n)
+	}
+	return batchPolicy{meaning, batchOptions(choices...)}
 }
 
-func batchTransportText(n config.Node) batchPolicy {
-	switch network := batchTransport(n); network {
-	case "ws":
-		if batchV2Ray(n) && n.Flow == "" {
-			return batchPolicy{meaning: network}
-		}
-	case "http", "httpupgrade":
-		if n.Protocol == config.ProtocolVMess || n.Protocol == config.ProtocolVLESS && n.Flow == "" {
-			return batchPolicy{meaning: network}
-		}
-	case "xhttp":
-		if n.Protocol == config.ProtocolVLESS && n.Flow == "" {
-			return batchPolicy{meaning: network}
+func batchXHTTPVersion(n config.Node) string {
+	var selected string
+	for _, p := range n.TLS.ALPN {
+		if p = strings.TrimSpace(p); p != "" {
+			if selected != "" {
+				return "h2"
+			}
+			selected = p
 		}
 	}
+	if selected != "" {
+		switch selected {
+		case "h3":
+			return "h3"
+		case "http/1.1":
+			return "h1"
+		}
+	}
+	return "h2"
+}
+
+func batchTLSMode(n config.Node) string {
+	if n.Protocol == config.ProtocolVLESS && strings.TrimSpace(n.Flow) != "" {
+		if n.TLS.EnabledReality() {
+			return "reality-vision"
+		}
+		return "vision"
+	}
+	if n.Protocol == config.ProtocolVLESS && n.TLS.EnabledReality() {
+		return "reality"
+	}
+	if n.TLS.Enabled {
+		return "tls"
+	}
+	return "plain"
+}
+
+func batchV2RayVariant(n config.Node) string {
+	if !batchV2Ray(n) || n.Protocol == config.ProtocolVLESS && !n.TLS.Enabled &&
+		(strings.TrimSpace(n.TLS.RealityPublicKey) != "" || strings.TrimSpace(n.Flow) != "") {
+		return ""
+	}
+	network, mode := batchTransport(n), batchTLSMode(n)
+	if strings.HasSuffix(mode, "vision") && network != "tcp" || mode == "reality" && batchWebSocket(network) {
+		return ""
+	}
+	switch network {
+	case "tcp":
+	case "grpc", "ws":
+		if n.Protocol == config.ProtocolTrojan {
+			network = "trojan-" + network
+		}
+	case "http", "httpupgrade", "xhttp":
+		if n.Protocol == config.ProtocolTrojan {
+			return ""
+		}
+		if network == "xhttp" {
+			version := batchXHTTPVersion(n)
+			if n.Protocol != config.ProtocolVLESS || version == "h3" && mode != "tls" {
+				return ""
+			}
+			network += "-" + version
+		}
+	default:
+		return ""
+	}
+	return network + "/" + mode
+}
+
+func batchWebSocket(network string) bool { return network == "ws" || network == "httpupgrade" }
+
+func batchTransportText(n config.Node) batchPolicy {
+	switch batchTransport(n) {
+	case "ws", "http", "httpupgrade", "xhttp":
+		return batchPolicy{meaning: batchV2RayVariant(n)}
+	}
 	return batchPolicy{}
+}
+
+func batchHost(n config.Node) batchPolicy {
+	p := batchTransportText(n)
+	if p.meaning != "" && n.Protocol == config.ProtocolVLESS && !n.TLS.Enabled && batchWebSocket(batchTransport(n)) {
+		p.meaning += "/random-host-fallback"
+	}
+	return p
+}
+
+func batchPath(n config.Node) batchPolicy {
+	p := batchTransportText(n)
+	if p.meaning != "" && n.Protocol == config.ProtocolVLESS && batchTransport(n) == "http" {
+		p.meaning += "/explicit-empty-path"
+	}
+	return p
 }
 
 func batchV2Ray(n config.Node) bool {
@@ -154,44 +250,43 @@ func batchTLSName(n config.Node) batchPolicy {
 		return batchPolicy{}
 	}
 	if n.Protocol == config.ProtocolHysteria2 {
+		if strings.TrimSpace(n.PinSHA256) != "" {
+			return batchPolicy{meaning: "pinned-sni"}
+		}
 		return batchPolicy{meaning: "sni"}
 	}
-	if !batchV2RayTLS(n) {
+	variant := batchV2RayVariant(n)
+	if variant == "" {
 		return batchPolicy{}
 	}
-	switch {
-	case batchTransport(n) == "xhttp":
-		return batchPolicy{meaning: "xhttp-sni"}
-	case n.TLS.EnabledReality():
-		return batchPolicy{meaning: "reality-sni"}
-	case batchTransport(n) == "grpc":
-		return batchPolicy{meaning: "grpc-sni"}
-	case batchTransportText(n).meaning != "" && strings.TrimSpace(n.Transport.Host) == "":
-		return batchPolicy{meaning: "sni-and-host"}
-	case batchTransport(n) == "h2":
-		return batchPolicy{}
-	default:
+	if variant == "tcp/tls" {
 		return batchPolicy{meaning: "sni"}
 	}
+	if batchTransportText(n).meaning != "" && strings.TrimSpace(n.Transport.Host) == "" {
+		variant += "/also-host"
+	}
+	return batchPolicy{meaning: "sni/" + variant}
 }
 
 func batchFingerprint(n config.Node) batchPolicy {
-	if !batchV2RayTLS(n) || slices.Contains([]string{"grpc", "h2"}, batchTransport(n)) {
+	variant := batchV2RayVariant(n)
+	if !batchV2RayTLS(n) || variant == "" || batchTransport(n) == "grpc" ||
+		strings.HasPrefix(variant, "xhttp-h3/") {
 		return batchPolicy{}
 	}
 	choices := batchOptions(config.UTLSFingerprints()...)
-	meaning := "utls"
-	if batchTransport(n) == "xhttp" {
-		meaning = "xhttp-utls"
+	if n.Protocol == config.ProtocolTrojan && variant == "tcp/tls" {
+		variant = "trojan-" + variant
 	}
-	if n.TLS.EnabledReality() {
-		return batchPolicy{"reality-" + meaning, choices}
+	if n.Protocol == config.ProtocolVLESS && n.TLS.EnabledReality() {
+		return batchPolicy{"utls/" + variant, choices}
 	}
-	return batchPolicy{meaning, append([]BatchNodeOption{{"", "不使用"}}, choices...)}
+	return batchPolicy{"utls/" + variant, append([]BatchNodeOption{{"", "不使用"}}, choices...)}
 }
 
 func batchALPN(n config.Node) batchPolicy {
-	if !batchV2RayTLS(n) || n.TLS.EnabledReality() || batchTransport(n) != "tcp" {
+	if !batchV2RayTLS(n) || batchV2RayVariant(n) != "tcp/tls" ||
+		(n.TLS.Fingerprint != "" && n.TLS.Fingerprint != "none") {
 		return batchPolicy{}
 	}
 	meaning := "tls-alpn"
@@ -206,15 +301,46 @@ func batchVerify(n config.Node) batchPolicy {
 		if n.TLS.Enabled && strings.TrimSpace(n.PinSHA256) == "" {
 			return batchPolicy{meaning: "verify"}
 		}
-	} else if batchV2RayTLS(n) && !n.TLS.EnabledReality() {
-		switch batchTransport(n) {
-		case "xhttp":
-			return batchPolicy{meaning: "xhttp-verify"}
-		case "tcp", "ws", "grpc", "http", "httpupgrade":
+	} else if batchV2RayTLS(n) && !(n.Protocol == config.ProtocolVLESS && n.TLS.EnabledReality()) {
+		if variant := batchV2RayVariant(n); variant != "" {
+			if variant != "tcp/tls" {
+				return batchPolicy{meaning: "verify/" + variant}
+			}
 			return batchPolicy{meaning: "verify"}
 		}
 	}
 	return batchPolicy{}
+}
+
+func batchTLSToggle(n config.Node) batchPolicy {
+	if n.Protocol != config.ProtocolVMess && n.Protocol != config.ProtocolVLESS ||
+		n.Protocol == config.ProtocolVLESS && (strings.TrimSpace(n.TLS.RealityPublicKey) != "" || strings.TrimSpace(n.Flow) != "") ||
+		batchV2RayVariant(n) == "" || batchTransport(n) == "xhttp" && batchXHTTPVersion(n) == "h3" {
+		return batchPolicy{}
+	}
+	meaning := batchTransport(n)
+	if batchWebSocket(meaning) {
+		meaning += "/" + n.Protocol // Plain VLESS has a different Host fallback.
+	}
+	return batchPolicy{meaning: meaning}
+}
+
+func batchRealityVariant(n config.Node) batchPolicy {
+	if n.Protocol == config.ProtocolVLESS && n.TLS.EnabledReality() {
+		return batchPolicy{meaning: batchV2RayVariant(n)}
+	}
+	return batchPolicy{}
+}
+
+func batchFlow(n config.Node) batchPolicy {
+	if n.Protocol != config.ProtocolVLESS || !n.TLS.Enabled || batchTransport(n) != "tcp" {
+		return batchPolicy{}
+	}
+	meaning := "flow/tls"
+	if n.TLS.EnabledReality() {
+		meaning = "flow/reality"
+	}
+	return batchPolicy{meaning, []BatchNodeOption{{"", "不使用"}, {"xtls-rprx-vision", "xtls-rprx-vision"}}}
 }
 
 func batchPin(pin string) error {
@@ -272,17 +398,25 @@ func batchMTU(v int) error {
 }
 
 var (
-	batchAlways  = batchWhen(func(config.Node) bool { return true })
-	batchHy2     = batchWhen(batchProtocol(config.ProtocolHysteria2))
-	batchVMess   = batchWhen(batchProtocol(config.ProtocolVMess))
-	batchWG      = batchWhen(func(n config.Node) bool { return n.Protocol == config.ProtocolWireGuard && n.WireGuard != nil })
-	batchReality = batchWhen(func(n config.Node) bool {
-		return n.Protocol == config.ProtocolVLESS && n.TLS.EnabledReality()
-	})
+	batchAlways          = batchWhen(func(config.Node) bool { return true })
+	batchHy2             = batchWhen(batchProtocol(config.ProtocolHysteria2))
+	batchVMess           = batchWhen(batchProtocol(config.ProtocolVMess))
+	batchWG              = batchWhen(func(n config.Node) bool { return n.Protocol == config.ProtocolWireGuard && n.WireGuard != nil })
 	batchRealityKeyField = func() batchFieldSpec {
 		field := batchField("tls.realityPublicKey", "公钥 pbk", "text", "",
-			func(n *config.Node) *string { return &n.TLS.RealityPublicKey }, batchReality, batchRealityKey)
+			func(n *config.Node) *string { return &n.TLS.RealityPublicKey }, batchRealityVariant, batchRealityKey)
 		field.field.Required = true
+		return field
+	}()
+	batchTransportField = func() batchFieldSpec {
+		field := batchField("transport.network", "网络", "select", "",
+			func(n *config.Node) *string { return &n.Transport.Network }, batchTransportPolicy, func(value string) error {
+				if value == "" || value != strings.ToLower(strings.TrimSpace(value)) {
+					return fmt.Errorf("请选择有效的传输网络")
+				}
+				return nil
+			})
+		field.value = func(n config.Node) any { return batchTransport(n) }
 		return field
 	}()
 	batchFrontField = batchField("front", "前置节点", "select", "",
@@ -300,23 +434,22 @@ type batchFieldGroup struct {
 var batchFieldGroups = []batchFieldGroup{
 	{"链路", false, []batchFieldSpec{batchFrontField}},
 	{"传输层", true, []batchFieldSpec{
-		batchField("transport.network", "网络", "select", "",
-			func(n *config.Node) *string { return &n.Transport.Network }, batchTransportPolicy, nil),
+		batchTransportField,
 		batchField("transport.serviceName", "服务名", "text", "gRPC serviceName",
-			func(n *config.Node) *string { return &n.Transport.ServiceName },
-			batchWhen(func(n config.Node) bool { return batchV2Ray(n) && n.Flow == "" && batchTransport(n) == "grpc" }), nil),
+			func(n *config.Node) *string { return &n.Transport.ServiceName }, func(n config.Node) batchPolicy {
+				if batchTransport(n) == "grpc" {
+					return batchPolicy{meaning: batchV2RayVariant(n)}
+				}
+				return batchPolicy{}
+			}, nil),
 		batchField("transport.path", "路径", "text", "/path",
-			func(n *config.Node) *string { return &n.Transport.Path }, batchTransportText, nil),
+			func(n *config.Node) *string { return &n.Transport.Path }, batchPath, nil),
 		batchField("transport.host", "Host", "text", "留空则跟随 TLS 配置",
-			func(n *config.Node) *string { return &n.Transport.Host }, batchTransportText, nil),
+			func(n *config.Node) *string { return &n.Transport.Host }, batchHost, nil),
 	}},
 	{"TLS", true, []batchFieldSpec{
 		batchField("tls.enabled", "启用 TLS", "boolean", "",
-			func(n *config.Node) *bool { return &n.TLS.Enabled },
-			batchWhen(func(n config.Node) bool {
-				return n.Protocol == config.ProtocolVMess ||
-					n.Protocol == config.ProtocolVLESS && strings.TrimSpace(n.TLS.RealityPublicKey) == "" && n.Flow == ""
-			}), nil),
+			func(n *config.Node) *bool { return &n.TLS.Enabled }, batchTLSToggle, nil),
 		batchField("tls.serverName", "SNI", "text", "留空则用服务器地址",
 			func(n *config.Node) *string { return &n.TLS.ServerName }, batchTLSName, nil),
 		batchField("tls.fingerprint", "指纹", "select", "",
@@ -329,9 +462,9 @@ var batchFieldGroups = []batchFieldGroup{
 	{"Reality", true, []batchFieldSpec{
 		batchRealityKeyField,
 		batchField("tls.realityShortId", "ShortId", "text", "",
-			func(n *config.Node) *string { return &n.TLS.RealityShortID }, batchReality, batchRealityShortID),
+			func(n *config.Node) *string { return &n.TLS.RealityShortID }, batchRealityVariant, batchRealityShortID),
 		batchField("tls.realitySupportMlkem768", "支持 X25519MLKEM768", "boolean", "",
-			func(n *config.Node) *bool { return &n.TLS.RealitySupportMLKEM768 }, batchReality, nil),
+			func(n *config.Node) *bool { return &n.TLS.RealitySupportMLKEM768 }, batchRealityVariant, nil),
 	}},
 	{"VMess", true, []batchFieldSpec{
 		batchField("alterId", "AlterId", "integer", "0",
@@ -342,10 +475,7 @@ var batchFieldGroups = []batchFieldGroup{
 	}},
 	{"VLESS", true, []batchFieldSpec{
 		batchField("flow", "流控", "select", "",
-			func(n *config.Node) *string { return &n.Flow },
-			batchWhen(func(n config.Node) bool {
-				return n.Protocol == config.ProtocolVLESS && n.TLS.Enabled && batchTransport(n) == "tcp"
-			}, BatchNodeOption{"", "不使用"}, BatchNodeOption{"xtls-rprx-vision", "xtls-rprx-vision"}), nil),
+			func(n *config.Node) *string { return &n.Flow }, batchFlow, nil),
 	}},
 	{"Hysteria2", true, []batchFieldSpec{
 		batchField("upMbps", "上行 Mbps", "integer", "0 = 不限",
@@ -363,7 +493,9 @@ var batchFieldGroups = []batchFieldGroup{
 	}},
 	{"Hysteria2", false, []batchFieldSpec{
 		batchField("hopInterval", "跳跃间隔", "text", "例如 15 或 5-10；留空用默认值",
-			func(n *config.Node) *string { return &n.HopInterval }, batchHy2, config.ValidateHopInterval),
+			func(n *config.Node) *string { return &n.HopInterval }, batchWhen(func(n config.Node) bool {
+				return n.Protocol == config.ProtocolHysteria2 && strings.TrimSpace(n.Ports) != "" && config.ValidatePortRanges(n.Ports) == nil
+			}), config.ValidateHopInterval),
 	}},
 	{"WireGuard", true, []batchFieldSpec{
 		batchField("wireguard.allowedIPs", "允许 IP", "text", "0.0.0.0/0, ::/0",
@@ -373,6 +505,7 @@ var batchFieldGroups = []batchFieldGroup{
 		batchField("wireguard.mtu", "MTU", "integer", "0 = 默认 1420",
 			func(n *config.Node) *int { return &n.WireGuard.MTU }, batchWG, batchMTU),
 	}},
+	// Shadowsocks cipher changes can require a new password/key (especially SIP022).
 	{"其它", false, []batchFieldSpec{
 		batchField("remark", "备注", "text", "最多 200 字",
 			func(n *config.Node) *string { return &n.Remark }, batchAlways, func(s string) error {

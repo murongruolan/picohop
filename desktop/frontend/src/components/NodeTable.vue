@@ -38,7 +38,7 @@ import {
   formatWhen,
 } from '../columns'
 import { isColumnDragStart } from '../columndrag'
-import { headerMinWidth, fillSurplusWidths } from '../columnfit'
+import { headerMinWidth, fitPinnedColumnWidths } from '../columnfit'
 import { SORTABLE_KEYS, activeSort, nextSortState, sortRows } from '../nodesort'
 import {
   canDragRows,
@@ -57,6 +57,7 @@ import {
 import { notify } from '../api'
 import { Refresh, Top } from '@element-plus/icons-vue'
 import NodeCell from './NodeCell.vue'
+import ColumnResizeHandle from './ColumnResizeHandle.vue'
 
 const store = useStore()
 const ui = useUi()
@@ -126,56 +127,14 @@ const active = computed(() => activeSort(sortState.value, store.visibleColumns))
  */
 const canDrag = computed(() => canDragRows(active.value))
 
-/**
- * 自适应列宽：**只在"用户没自定义过列宽"时**生效。
- *
- * 两种模式互斥，界限只有一条：`store.columnWidths` 里有没有东西（用户拖过任何一列
- * 就会被写进那里，见 onHeaderDragEnd）。有 → 完全按用户的值来，一次都不重算；
- * 没有 → 按窗口可用宽度分配（columnfit.js），让每列表头都放得下、不换行。
- *
- * 【为什么不做成"逐列记住用户改过哪一列"】那样会出现混合状态：用户拖窄了「别名」，
- * 别的列还在自适应 —— 于是挂起列宽拖拽的那一列两边都在动，看起来就是"拖了又弹回去"。
- * 一刀切更好解释，也更好测。
- */
-const isUserSet = () => Object.keys(store.columnWidths || {}).length > 0
-/**
- * autoMode 是**粘性**的：它只在"用户真的拖过列宽"时被关掉。
- *
- * 【它为什么是组件本地状态，而不是由 store 反推】"当前有没有用户自定义宽度"这件事，
- * 看 store.columnWidths 只能得到**本次启动那一刻**的答案；启动之后用户拖了一下、
- * 又把「重置列宽」点掉，答案要在两次 store 变更之间来回翻。
- * 用本地 ref 表达"这一屏现在归谁管"只有一处会被改写（onHeaderDragEnd 里那一行），
- * 读起来不需要在 store 里再维护一个反向标记。
- *
- * 【为什么不能只看 autoColumnWidths 是否为空】清空一份自动宽度并不代表用户想放弃
- * 自己的自定义 —— 比如"隐藏一列"会让列集合变化、又恰好赶上某次重算把表清空，
- * 那就等于把用户拖好的宽度弄丢了。所以凭据只有 store.columnWidths。
- *
- * 【怎么重新打开】「重置列宽」（store.resetColumnWidths）会清掉用户那份记录；
- * 下面那条 watch 监听到"用户记录变空"就把自适应交还回来。
- */
-const autoMode = ref(!isUserSet())
+const autoMode = computed(() => cols.value.every((c) => store.columnWidths[c.key] == null))
 const wrapWidth = ref(0)
-/** 表格可用宽度 = 容器宽度 − 竖向滚动条。滚动条浮在内容之上，不扣就会多算一点，
- *  于是最后一列刚好被挤出一条缝。 */
 const SCROLLBAR_PX = 6
-
-const tailKey = computed(() => cols.value[cols.value.length - 1]?.key)
+const availableWidth = computed(() => Math.max(0, wrapWidth.value - SCROLLBAR_PX))
+const tailKey = computed(() => cols.value.at(-1)?.key)
 
 let layoutRAF = 0
-
-function applyFit() {
-  if (!autoMode.value) return
-  // 第三个参数是"现在排的是哪一列"：只有它表头多一个排序箭头，宽度下限才多留图标位。
-  // 没在排序时传 undefined → 空串，于是**任何列都不留图标位**（未排序的列头上不显示图标）。
-  const w = store.fitAutoColumnWidths(
-    Math.max(0, wrapWidth.value - SCROLLBAR_PX),
-    cols.value,
-    active.value?.key || '',
-  )
-  if (!w) return
-  // 宽度是写进 el-table-column 的 prop 的，列头/列宽要等下一次重排才跟上。
-  // 放在 rAF 里做：一帧内多次触发（缩放窗口时 ResizeObserver 会连续来）只排一次队。
+function scheduleColumnLayout() {
   if (layoutRAF) cancelAnimationFrame(layoutRAF)
   layoutRAF = requestAnimationFrame(() => {
     layoutRAF = 0
@@ -183,150 +142,47 @@ function applyFit() {
   })
 }
 
-// 容器尺寸（首帧、缩放窗口、明暗主题切换造成的滚动条出现/消失）、列集合
-// （勾选列、隐藏再显示）与 autoMode（点了「重置列宽」）任一变化都重算一次。
-// 用 ResizeObserver 而不是 window 的 resize 事件：它量的是**表格容器**本身，
-// 缩放、DPI 变化、以及"标题栏/底部栏高度变化把表格压窄"这些情况都能覆盖到，
-// 而 window.resize 在"界面内部占位变化"时根本不触发。
-//
-// 【为什么排序状态也要在依赖里】图标位只算给正在排序的那一列，所以"排的是哪一列"
-// 是这份布局的一个输入：换一列排序 = 另一列要多 16px。不监听它的话，排序切换后
-// 宽度还是按旧的那一列算的，新排序列的图标就会把那列表头挤窄（回到这次要修的病）。
+function applyFit() {
+  if (!autoMode.value) return
+  const w = store.fitAutoColumnWidths(
+    availableWidth.value,
+    cols.value,
+    active.value?.key || '',
+  )
+  if (w) scheduleColumnLayout()
+}
+
 watch(
-  [
-    wrapWidth,
-    () => cols.value.map((c) => c.key).join(','),
-    autoMode,
-    () => active.value?.key || '',
-  ],
+  [wrapWidth, cols, autoMode, () => active.value?.key || ''],
   applyFit,
   { immediate: true },
 )
 
-// 「重置列宽」之后重新交还给自适应。
-// 【为什么单独一条 watch】applyFit 只在"容器宽度 / 列集合"变化时才跑，
-// 而点「重置列宽」这两样都没变 —— 没有这条的话，界面上用户记录已经清空了，
-// 却还按着刚才那份用户宽度画，要等下一次缩放窗口才恢复（看起来像"点了没反应"）。
-watch(
-  () => Object.keys(store.columnWidths || {}).length,
-  (n) => {
-    if (n === 0) autoMode.value = true
-  },
-)
+const pinnedWidths = computed(() => autoMode.value ? null : fitPinnedColumnWidths({
+  available: availableWidth.value,
+  cols: cols.value,
+  pinned: store.columnWidths,
+  maxColWidth: MAX_COL_WIDTH,
+  sortKey: active.value?.key || '',
+}))
+watch(pinnedWidths, scheduleColumnLayout)
 
-/**
- * 宽屏"把剩余空间按权重铺满"（T2.9-A）。
- *
- * 【为什么要有这一层】`fitColumnWidths` 只在"用户从没拖过列宽"时生效；一旦拖过
- * 任意一列，`store.columnWidths` 就长期接管，而那份记录的总宽多半小于窗口宽度
- * —— 宽屏/全屏下右侧就是主人截图里那块白板。这里只处理这一种情形：
- * 总宽 < 可用宽度时按各列现有宽度做权重同比例放大，最后一列吃掉零头；
- * 总宽 >= 可用宽度时返回 null，一个像素都不动（窄窗照旧出横向滚动条）。
- *
- * 【为什么自适应模式下直接跳过】`fitColumnWidths` 已经把总宽算得精确等于
- * 可用宽度，再叠一层放大只会引入 1px 的取整抖动（而抖动会被 doLayout 放大成闪烁）。
- */
-const fillWidths = computed(() => {
-  if (autoMode.value) return null
-  if (!cols.value.length) return null
-  const items = cols.value.map((c) => ({
-    key: c.key,
-    // 权重取"这一列现在实际会用的宽度"：用户拖过的优先，其次目录默认
-    width: store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width ?? 120,
-    min: headerMinWidth(c, { minColWidth: MIN_COL_WIDTH, sortKey: active.value?.key || '' }),
-  }))
-  return fillSurplusWidths({
-    available: Math.max(0, wrapWidth.value - SCROLLBAR_PX),
-    items,
-    tailKey: tailKey.value,
-  })
-})
+function dragMin(c) {
+  return headerMinWidth(c, { minColWidth: MIN_COL_WIDTH, sortKey: active.value?.key || '' })
+}
 
-/** 铺满结果变化就重排一次（宽度是写进 el-table-column 的 prop，要等下次布局才生效）。 */
-watch(fillWidths, () => {
-  if (layoutRAF) cancelAnimationFrame(layoutRAF)
-  layoutRAF = requestAnimationFrame(() => {
-    layoutRAF = 0
-    tableRef.value?.doLayout?.()
-  })
-})
-
-/**
- * 某一列当前该用多宽。
- *
- * 返回 undefined 表示"这一列不写死宽度"：
- * Element Plus 判断一列是否弹性，依据正是 `!isNumber(column.width)`
- * （见 table-layout.mjs 的 updateColumnsWidth）。
- *
- * 【顺序很重要】用户的自定义永远优先（`store.columnWidths` 有值就是它）；
- * 其次是自适应算出来的（只在 autoMode 下存在）；最后才是目录里的默认 width。
- */
 function widthOf(c) {
-  // 填充列在**自适应**时不写死宽度：让它继续扮演"吸收剩余空间"的角色。
-  // 自适应已经把总宽算得正好等于可用宽度，所以此时它既是填充、又等于算出来的值；
-  // 而万一量出来的宽度有点偏差，它还能顺手把那一两像素吸收掉，不留白边。
-  if (c.key === tailKey.value && autoMode.value) return undefined // 填充列：宽度交给"剩余空间"
-  // 用户自定义模式下的宽屏铺满结果优先（见上面 fillWidths 的说明）
-  const filled = fillWidths.value
-  if (filled && filled[c.key] != null) return filled[c.key]
-  return store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width
+  // Only the auto-layout tail may absorb rounding/scrollbar differences.
+  if (c.key === tailKey.value && autoMode.value) return undefined
+  return pinnedWidths.value?.[c.key] ?? store.autoColumnWidths[c.key] ?? c.width
 }
 
-/**
- * 填充列的 min-width = 它的「最小宽度」。
- *
- * 于是它的实际宽度 = minWidth + 剩余空间（table-layout.mjs 第 109 行），
- * 也就是永远铺满右端。
- *
- * 用户拖过它就是用户的值；否则用自适应算出来的值当**下限** —— 下限的作用是
- * "中间某列被拖宽时不许把它压塌"（没有下限时它会被压到 0，几列直接叠在一起）。
- */
 function minWidthOf(c) {
-  // 铺满生效时每一列都有明确的 px 宽度（且总宽精确等于容器），不需要再给下限：
-  // 同时给 width 与 min-width 会让 Element Plus 走"弹性列"分支（见 table-layout.mjs），
-  // 反而把铺满算好的宽度再改一遍。
-  if (fillWidths.value) return undefined
-  if (c.key === tailKey.value) {
-    return store.columnWidths[c.key] ?? store.autoColumnWidths[c.key] ?? c.width ?? 120
-  }
-  return undefined
+  if (c.key === tailKey.value && autoMode.value) return store.autoColumnWidths[c.key] ?? dragMin(c)
 }
 
-/**
- * 拖拽列宽结束。
- *
- * 【为什么要自己钳制】Element Plus 内部只保证不低于 30px
- * （table-header/event-helper.mjs 里的 `columnRect.left - tableLeft + 30`），
- * 而单元格左右各有 10px 内边距，30px 只剩 10px 文字区 ——
- * 一个汉字（约 13px）会被切掉一半，看起来就像两列叠在一起。
- * 这里把下限抬到 MIN_COL_WIDTH，保证至少能完整显示一个汉字。
- */
-function onHeaderDragEnd(newWidth, oldWidth, column) {
-  const key = column?.property
-  if (!key) return
-  const clamped = Math.max(MIN_COL_WIDTH, Math.min(MAX_COL_WIDTH, Math.round(newWidth || 0)))
-
-  // 【用户一动列宽，自适应就永久让位】这一行必须在 setColumnWidth 之前：
-  // 下面 widthOf 会立刻改按用户的值来取宽度，而 store.setColumnWidth 同时会把
-  // autoColumnWidths 清掉。顺序反了的话，这一帧里 widthOf 还会读到那份自动宽度。
-  autoMode.value = false
-
-  if (key === tailKey.value) {
-    // 填充列：库刚刚把 column.width 写成了一个具体数字，那会让它不再是"弹性列"，
-    // 于是右端立刻冒出一条留白 —— 正是要避免的现象。
-    // 这里把宽度清掉，让它重新回到弹性状态（宽度重新由剩余空间决定）。
-    // 紧随其后的重排由 min-width 的 watcher 触发
-    // （watcher-helper.mjs 第 24-32 行会调 store.scheduleLayout），不需要我们手动排。
-    column.width = undefined
-    column.realWidth = undefined
-  } else if (clamped !== newWidth) {
-    // 直接改库内部列的宽度：此刻 handleMouseUp 里的 scheduleLayout 还排在
-    // 下一个 requestAnimationFrame，所以这次改写会被紧接着的那次重排采用，
-    // 不会先按超窄的宽度画一帧（否则会看到一次闪动）。
-    column.width = clamped
-    column.realWidth = clamped
-  }
-  store.setColumnWidth(key, clamped)
+function resizeColumn(key, width) {
+  store.setColumnWidth(key, width)
 }
 
 // ------------------------------------------------------------------
@@ -337,14 +193,7 @@ function onHeaderDragEnd(newWidth, oldWidth, column) {
  *   1. 进入排序的时机要由我们自己说了算（现在是"位移越过容差"）。原生拖放按住
  *      可拖元素移动几像素就自动开始，想控制只能在 dragstart 里补救，而那时浏览器
  *      已经进入拖放状态了；于是"只想划一下表头"也会被当成重排。
- *   2. **关键**：列宽拖拽是 Element Plus 用「表头上的 mousemove」(判断指针是否
- *      落在右边缘 8px 内、记下 draggingColumn) + 「同一个 th 的 mousedown」实现的
- *      （见 table-header/event-helper.mjs 的 handleMouseMove/handleMouseDown）。
- *      pointerdown 之后浏览器照例会派发 mousedown，所以只要我们自己不
- *      preventDefault / stopPropagation，它的列宽逻辑完全不受影响；反过来，
- *      原生 dragstart 一旦抢先开始，浏览器就不再派发 mousemove —— 列宽会当场拖不动。
- *   3. 指针事件能精确划出"从哪儿起不算"：按在右边缘热区里的那一下整个让给列宽，
- *      连状态都不进入。
+ *   2. 右边缘的 ColumnResizeHandle 自己接管指针，事件不会进入换序逻辑。
  *
  * 【曾经是"长按 260ms 才认"，现在改成"位移越过 3px 就认"】
  *   使用者反馈：按下之后和悬浮分不出来（不知道有没有捏住），而且捏住了还要等几秒才动。
@@ -360,12 +209,6 @@ function onHeaderDragEnd(newWidth, oldWidth, column) {
  */
 /** 表头单元格类名前缀，与模板里 el-table-column 的 label-class-name 对应。 */
 const COL_CLASS_PREFIX = 'cp-col-'
-/**
- * 表头右边缘这一段归 Element Plus 的列宽热区（它自己的判定是 8px：
- * `rect.right - event.clientX < 8`，且要求列宽 > 12px）。这里取 10px ——
- * 多留 2px 余量：宁可少排一次，也不能把列宽拖拽弄坏。
- */
-const RESIZE_HOT_PX = 10
 
 /**
  * 拖拽的临时状态。
@@ -545,8 +388,7 @@ function endColumnDrag() {
  *   （拖完没补 click 的浏览器也挡得住），也不会挡住后面任何一次真实点击。
  *   用定时器就得去猜 click 何时到达，两头都可能猜错。
  *
- * 这个监听不拦事件、不改坐标，只是清一个布尔位，所以列宽那套（靠紧随 pointerdown
- * 的 mousedown 起步）完全不受影响。
+ * 调整列宽的把手阻止冒泡，表头的排序和换序不参与。
  */
 function onHeaderPress() {
   colDrag.settledDrag = false
@@ -555,18 +397,12 @@ function onHeaderPress() {
 /**
  * 表头上按下指针。
  *
- * 固定三列直接返回（不是"拖了无效"，而是压根不进入这套逻辑）；右边缘热区也直接
- * 返回，把这一整段留给列宽拖拽。
+ * 固定三列直接返回；右边缘的列宽把手自己消费 pointerdown。
  *
  * 走到最后就是"已捏住"态：立刻加类，光标与底色当场变化。这一态**不代表**会换序 ——
  * 只有位移越过容差才会（见 onHeaderPointerMove）。
  *
- * 注意这里**不** preventDefault、**不** stopPropagation：Element Plus 的列宽靠
- * 紧随 pointerdown 的 mousedown 起步，拦掉它列宽就废了。
- *
- * 这个函数有三条提前 return 的路（固定三列 / 列宽热区 / 不是表头）：所以"新手势开始"
- * 的清理**不放在这里**，而是放在容器上那个更早触发、且没有分支的 onHeaderPress
- * （见那里的注释：有分支就会有漏清的路径）。
+ * 新手势的排序守卫由更早的 onHeaderPress 统一清除。
  */
 function onHeaderPointerDown(ev) {
   if (ev.button !== 0 || colDrag.pressed || colDrag.active) return
@@ -574,7 +410,6 @@ function onHeaderPointerDown(ev) {
   if (!th || !wrapRef.value?.contains(th)) return
   const key = headerKeyOf(th)
   if (!key || FIXED_LEADING.includes(key)) return
-  if (th.getBoundingClientRect().right - ev.clientX <= RESIZE_HOT_PX) return
 
   colDrag.key = key
   colDrag.th = th
@@ -1458,7 +1293,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="wrapRef" class="cp-table-wrap">
+  <div ref="wrapRef" class="cp-table-wrap" data-column-resize-table>
     <el-table
       ref="tableRef"
       :data="rows"
@@ -1473,10 +1308,8 @@ onBeforeUnmount(() => {
       @row-click="onRowClick"
       @row-contextmenu="onRowContextMenu"
       @row-dblclick="onRowDblClick"
-      @header-dragend="onHeaderDragEnd"
       @sort-change="handleSortChange"
       border
-      allow-drag-last-column
     >
       <el-table-column
         v-for="c in cols"
@@ -1489,7 +1322,19 @@ onBeforeUnmount(() => {
         :header-align="c.align || 'left'"
         :label-class-name="'cp-col-' + c.key"
         :sortable="SORTABLE_KEYS.includes(c.key) ? 'custom' : false"
+        :resizable="false"
       >
+        <template #header>
+          {{ c.label }}
+          <ColumnResizeHandle
+            v-if="c.key !== 'protocol'"
+            :label="c.label"
+            :width="widthOf(c) ?? minWidthOf(c)"
+            :min="dragMin(c)"
+            :max="MAX_COL_WIDTH"
+            @resize="resizeColumn(c.key, $event)"
+          />
+        </template>
         <template #default="{ row }">
           <!-- 组行：整行横跨，画成组头 -->
           <div
@@ -2071,10 +1916,7 @@ onBeforeUnmount(() => {
  * 任何条件：按下那一刻底色就压深一层，配合 styles.css 里的 grabbing 光标，
  * "捏住了"是当场可见的。它同时也是拖动前的准备态（真开始拖会换挂 .cp-col-dragging）。
  *
- * 【右下角那个列宽热区怎么办】这一态里指针若正好滑到右边缘 8px 内，Element Plus 会给
- * 它自己和子元素写 inline 的 col-resize；这里**不**去抢（没加 !important）——
- * 那一刻用户要的就是改列宽，让列宽光标露出来反而更诚实。真按下热区根本进不了这一态
- * （见 onHeaderPointerDown 的最后一道判断）。
+ * 列宽把手的按下事件不会开启换序。
  */
 .cp-table-wrap .el-table__header th.cp-col-pressing {
   background: var(--cp-brand-soft);

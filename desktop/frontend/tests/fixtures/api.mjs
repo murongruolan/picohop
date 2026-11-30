@@ -83,6 +83,7 @@ export const mockApi = {
 
   // 其余方法本用例用不到，给个安全默认值，避免"意外调用"静默变成 undefined
   saveSettings: (s) => Promise.resolve(s),
+  saveBottomPanelPrefs: () => Promise.resolve(),
   getSettings: () => Promise.resolve({}),
   getMeta: () => Promise.resolve({}),
   getFront: () => Promise.resolve({}),

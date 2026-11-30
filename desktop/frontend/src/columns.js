@@ -4,31 +4,11 @@
  * 默认显示的就是产品要求的 8 列（类型、别名、本地端口、地址、远程端口、
  * 传输协议、延迟、速度）；其余的通过「列显示」多选打开。
  *
- * 【宽度模型】
- *   - 每一列都有 `width`（初始宽度，可拖拽调整）
- *   - `min` 是拖拽下限（保证至少能看到一个汉字）
- *   - **最右边那一列是"填充列"**：它不吃 `width`，而是自动占满右侧剩余空间。
- *     这样任何一列被拖窄省出来的空间都会被它吸收，永远不会在表格右边
- *     冒出一条留白（见 NodeTable.vue 里的 widthOf / minWidthOf）。
- *     代价是"把它自己拖窄"在空间还有富余时看不出变化 —— 这是刻意的，
- *     拖它实际改的是它的最小宽度。
- *
- * 【首次打开为什么不直接用上面的 width】`width` 是按"够宽的大屏"定的：
- * 八列加满是 1142px，而在 1280 这类小屏上（扣掉竖向滚动条与边框）只剩 ~1265px，
- * 更小的窗口就更紧 —— 于是表头文字（比如「延迟(ms)」）会被挤成两行。
- * 现在的做法是：**没有用户自定义列宽时**按可用宽度重新分配，每列不透支
- * `columns.js` 里的 `min`（见 columnfit.js 的 fitColumnWidths）。
- * 一旦用户拖过列宽，就完全按用户的值来，不再参与自适应。
+ * `width` 是自适应的权重，`min` 保证表头或标签不被压塌。手动列宽只固定本列，
+ * 其余列继续自适应。类型列不提供把手。
  */
 
-/**
- * 拖拽列宽的下限。
- *
- * Element Plus 自己在拖拽时只做了 `Math.max(列左边界 + 30, ...)` 的钳制，
- * 也就是**允许把一列拖到只剩 30px**。30px 在左右各 10px 的单元格内边距下
- * 只剩 10px 文字区，一个汉字（约 13px）会被切掉一半 —— 看起来就是"列叠在一起"。
- * 所以下限由我们自己定，并在 header-dragend 里钳制（见 NodeTable.vue）。
- */
+/** 列宽的通用下限，实际还会为表头文字和排序箭头留空间。 */
 export const MIN_COL_WIDTH = 56
 /** 上限：避免手滑把一列拖到把其它列全挤出屏幕。 */
 export const MAX_COL_WIDTH = 900
@@ -132,7 +112,7 @@ export const FIXED_LEADING = ['protocol', 'name', 'listenPort']
 /** 全部可选列。 */
 export const ALL_COLUMNS = [
   { key: 'state', label: '状态', width: 88, min: 56, align: 'center' },
-  { key: 'protocol', label: '类型', width: PROTOCOL_COL_WIDTH, min: PROTOCOL_COL_MIN },
+  { key: 'protocol', label: '类型', width: PROTOCOL_COL_WIDTH, min: PROTOCOL_COL_MIN, maxAutoWidth: PROTOCOL_COL_WIDTH },
   { key: 'name', label: '别名', width: 208, min: 72 },
   { key: 'listenPort', label: '本地端口', width: 100, min: 90, align: 'right' },
   { key: 'server', label: '地址', width: 300, min: 80 },

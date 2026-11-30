@@ -5,7 +5,7 @@
  * 这几项原先埋在设置弹窗的「前置与网络」「运行」两页里 —— 按 docs/BOTTOM_PANEL.md
  * 第 6 步**迁到这里**（是搬家，不是复制：同一件事有两个入口，迟早改漏一处）。
  *
- * 保存走 SaveSettings，后端会整体重启节点让监听地址生效（见 app.SetSettings）；
+ * 保存走 SaveSettings；只有节点监听设置改变才会重建节点监听（见 app.SetSettings）；
  * 「全局节点端口」「分流端口」不依赖节点激活状态，由后端的状态机单独维持
  * （见 internal/app/globalport.go / rulesport.go）。
  * 文案规则：只放标签与值，解释一律进 tooltip。

@@ -1121,6 +1121,38 @@ func (a *App) RestartAll() {
 	}
 }
 
+func (a *App) nodeRunningLocked(id string) bool {
+	srv := a.servers[id]
+	return srv != nil && srv.Running()
+}
+
+// Restart only the requested running listeners, with their front nodes first.
+func (a *App) restartRunningNodes(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	order := ids
+	if plan, err := a.PlanActivation(ids); err == nil {
+		order = plan.Order
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	var failed []string
+	for _, id := range order {
+		if srv := a.serverOf(id); !want[id] || srv == nil || !srv.Running() {
+			continue
+		}
+		if err := a.restartNode(id); err != nil {
+			if n, ok := a.GetNode(id); ok {
+				failed = append(failed, fmt.Sprintf("「%s」：%v", n.Name, err))
+			}
+		}
+	}
+	return failed
+}
+
 // AutoActivate 按配置在启动后自动激活上次处于激活状态的节点。
 func (a *App) AutoActivate() {
 	a.mu.RLock()
@@ -1205,6 +1237,7 @@ func (a *App) startNode(id string) error {
 	// 【别再退回 node.Timeout()】那是拨号超时（固定 15s），拿它当空闲超时
 	// 会让这个设置彻底失效，并且 15 秒静默就掐断链路。
 	idle := a.cfg.Settings.IdleTimeout()
+	options := proxyOptionsFrom(a.cfg.Settings)
 	a.mu.Unlock()
 
 	if st := al.Check(n.ListenPort); !st.Free {
@@ -1214,7 +1247,7 @@ func (a *App) startNode(id string) error {
 		return fmt.Errorf("%s", st.Message)
 	}
 
-	srv, err := proxy.NewServerWithOptions(n, frontCfg, idle, a.logfFor(n.Name), a.proxyOptions())
+	srv, err := proxy.NewServerWithOptions(n, frontCfg, idle, a.logfFor(n.Name), options)
 	if err != nil {
 		a.mu.Lock()
 		a.setErrLocked(id, err.Error())

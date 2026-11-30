@@ -8,17 +8,34 @@
  *
  * 文案规则（docs/BOTTOM_PANEL.md）：只放标签与值，不写说明句。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useStore } from '../../store'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import api, { notify } from '../../api'
-import { formatBytes } from '../../columns'
-
-const store = useStore()
+import { formatBytes, MAX_COL_WIDTH } from '../../columns'
+import { headerMinWidth } from '../../columnfit'
+import {
+  CONNECTION_COLUMNS, CONNECTION_WIDTHS_KEY, connectionColumnWidths, loadConnectionWidths,
+} from '../../connectioncolumns'
+import ColumnResizeHandle from '../ColumnResizeHandle.vue'
 
 const tab = ref('active') // active / closed
 const filter = ref('')
 const rows = ref([])
 const busy = ref(false)
+const body = ref(null)
+const bodyWidth = ref(0)
+const pinned = ref(loadConnectionWidths(localStorage))
+const widths = computed(() => connectionColumnWidths(bodyWidth.value, pinned.value))
+const tableWidth = computed(() => Object.values(widths.value).reduce((sum, width) => sum + width, 0))
+let resizeObserver
+
+function resizeColumn(key, width) {
+  pinned.value = { ...pinned.value, [key]: width }
+  try {
+    localStorage.setItem(CONNECTION_WIDTHS_KEY, JSON.stringify(pinned.value))
+  } catch {
+    // The current view still honors widths when storage is disabled.
+  }
+}
 
 async function load() {
   try {
@@ -35,8 +52,18 @@ function restart() {
   load()
   timer = setInterval(load, 1000)
 }
-onMounted(restart)
-onBeforeUnmount(() => clearInterval(timer))
+onMounted(() => {
+  restart()
+  const el = body.value
+  const measure = () => { bodyWidth.value = el.clientWidth }
+  resizeObserver = new ResizeObserver(measure)
+  resizeObserver.observe(el)
+  measure()
+})
+onBeforeUnmount(() => {
+  clearInterval(timer)
+  resizeObserver?.disconnect()
+})
 
 const activeCount = computed(() => rows.value.filter((r) => r.state === 'active').length)
 const closedCount = computed(() => rows.value.filter((r) => r.state === 'closed').length)
@@ -64,6 +91,12 @@ function fmtDuration(ms) {
   const m = Math.floor(s / 60)
   if (m < 60) return `${m}m${String(s % 60).padStart(2, '0')}s`
   return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`
+}
+
+function displayValue(row, key) {
+  if (key === 'duration') return fmtDuration(row.duration)
+  if (key === 'up' || key === 'down') return formatBytes(row[key] || 0)
+  return row[key] || '—'
 }
 
 async function closeAll() {
@@ -95,27 +128,33 @@ async function closeAll() {
       <el-button size="small" :loading="busy" :disabled="!activeCount" @click="closeAll">关闭全部</el-button>
     </div>
 
-    <div class="cp-conn-head">
-      <span class="cp-c-host">主机</span>
-      <span class="cp-c-proto">协议</span>
-      <span class="cp-c-node">节点</span>
-      <span class="cp-c-port">源端口</span>
-      <span class="cp-c-time">时长</span>
-      <span class="cp-c-num">上传</span>
-      <span class="cp-c-num">下载</span>
-    </div>
-
-    <div class="cp-conn-body">
-      <div v-if="!shown.length" class="cp-conn-empty">—</div>
-      <div v-for="r in shown" :key="r.id" class="cp-conn-row">
-        <span class="cp-c-host cp-ellipsis" :title="r.target">{{ r.target }}</span>
-        <span class="cp-c-proto">{{ r.protocol }}</span>
-        <span class="cp-c-node cp-ellipsis">{{ r.node }}</span>
-        <span class="cp-c-port cp-num">{{ r.srcPort || '—' }}</span>
-        <span class="cp-c-time cp-num">{{ fmtDuration(r.duration) }}</span>
-        <span class="cp-c-num cp-num">{{ formatBytes(r.up || 0) }}</span>
-        <span class="cp-c-num cp-num">{{ formatBytes(r.down || 0) }}</span>
-      </div>
+    <div ref="body" class="cp-conn-body" data-column-resize-table>
+      <table class="cp-conn-table" :style="{ width: `${tableWidth}px` }" aria-label="连接列表">
+        <colgroup>
+          <col v-for="c in CONNECTION_COLUMNS" :key="c.key" :style="{ width: `${widths[c.key]}px` }" />
+        </colgroup>
+        <thead class="cp-conn-head">
+          <tr>
+            <th v-for="c in CONNECTION_COLUMNS" :key="c.key" scope="col" :class="{ 'cp-c-num': c.numeric }">
+              {{ c.label }}
+              <ColumnResizeHandle
+                :label="c.label"
+                :width="widths[c.key]"
+                :min="headerMinWidth(c)"
+                :max="MAX_COL_WIDTH"
+                @resize="resizeColumn(c.key, $event)"
+              />
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="!shown.length"><td class="cp-conn-empty" :colspan="CONNECTION_COLUMNS.length">—</td></tr>
+          <tr v-for="r in shown" :key="r.id" class="cp-conn-row">
+            <td v-for="c in CONNECTION_COLUMNS" :key="c.key" :class="{ 'cp-c-num cp-num': c.numeric }"
+              :title="displayValue(r, c.key)">{{ displayValue(r, c.key) }}</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </template>
@@ -164,23 +203,37 @@ async function closeAll() {
   min-width: 120px;
 }
 
-.cp-conn-head,
-.cp-conn-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.cp-conn-table {
+  table-layout: fixed;
+  border-spacing: 0;
   font-size: 12px;
 }
 .cp-conn-head {
-  flex: 0 0 auto;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--cp-panel);
   color: var(--cp-text-3);
-  padding-bottom: 4px;
+}
+.cp-conn-table :is(th, td) {
+  padding: 0 12px 0 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cp-conn-head th {
+  position: relative;
+  height: 24px;
+  text-align: left;
+  font-weight: 500;
   border-bottom: 1px solid var(--cp-border);
+  border-right: 1px solid var(--cp-border);
 }
 .cp-conn-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
 }
 .cp-conn-row {
   height: 22px;
@@ -195,26 +248,7 @@ async function closeAll() {
   padding-top: 4px;
 }
 
-.cp-c-host {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.cp-c-proto {
-  flex: 0 0 58px;
-}
-.cp-c-node {
-  flex: 0 0 96px;
-}
-.cp-c-port {
-  flex: 0 0 62px;
-  text-align: right;
-}
-.cp-c-time {
-  flex: 0 0 76px;
-  text-align: right;
-}
-.cp-c-num {
-  flex: 0 0 74px;
+.cp-conn-table .cp-c-num {
   text-align: right;
 }
 </style>

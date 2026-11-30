@@ -34,14 +34,14 @@ func TestResetSettingsKeepsBottomPanelLayout(t *testing.T) {
 
 	s := inst.Settings()
 	s.PortStart = 23456
-	s.BottomPanelOpen = true
-	s.BottomPanelView = "sites"
-	s.BottomPanelHeight = 333
 	if err := inst.SetSettings(s); err != nil {
 		t.Fatalf("改设置失败：%v", err)
 	}
 
 	api := &API{app: inst}
+	if err := api.SaveBottomPanelPrefs("sites", 333, true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := api.ResetSettings(); err != nil {
 		t.Fatalf("恢复默认设置失败：%v", err)
 	}

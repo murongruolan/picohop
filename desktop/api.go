@@ -554,6 +554,13 @@ func (a *API) GetSettings() config.Settings {
 	return s
 }
 
+func (a *API) SaveBottomPanelPrefs(view string, height int, open bool) error {
+	if a.app == nil {
+		return errNoApp
+	}
+	return a.app.SaveBottomPanelPrefs(view, height, open)
+}
+
 // SaveSettings 保存全局设置。
 func (a *API) SaveSettings(s config.Settings) error {
 	if a.app == nil {
@@ -590,11 +597,19 @@ func (a *API) SaveSettings(s config.Settings) error {
 	// 存之前归一化，让"空格键"这类写法在配置里就落成规范名字（Space）
 	s.ShortcutToggleWindow = normalizeAccel(s.ShortcutToggleWindow)
 	s.ShortcutToggleAll = normalizeAccel(s.ShortcutToggleAll)
+	old := a.GetSettings()
 	if err := a.app.SetSettings(s); err != nil {
 		return err
 	}
-	// 快捷键可能刚被改过：立刻按新配置重新注册，并逐条报告结果。
-	// 放在这里（而不是让前端额外再调一次）是为了让"保存了但没生效"不可能发生。
+	if !strings.EqualFold(old.ShortcutToggleWindow, s.ShortcutToggleWindow) ||
+		!strings.EqualFold(old.ShortcutToggleAll, s.ShortcutToggleAll) {
+		a.applySavedShortcuts()
+	}
+	a.app.Notify("success", "设置已保存", "")
+	return nil
+}
+
+func (a *API) applySavedShortcuts() {
 	if list := a.ApplyShortcuts(); len(list) > 0 {
 		a.reportShortcuts(list)
 		for _, st := range list {
@@ -604,8 +619,6 @@ func (a *API) SaveSettings(s config.Settings) error {
 			}
 		}
 	}
-	a.app.Notify("success", "设置已保存", "")
-	return nil
 }
 
 // ShortcutStatuses 返回当前快捷键的注册情况（界面用来显示"已生效 / 被占用"）。
@@ -655,21 +668,16 @@ func (a *API) ResetSettings() (config.Settings, error) {
 		a.app.Logf("恢复默认设置：先把系统代理还原成原来的设置")
 	}
 	d := config.Default().Settings
-	// 【底部栏的布局偏好不参与"恢复默认"】
-	//
-	// 这三项不是"设置项"，而是"上次看到哪儿"：展开/收起、停在哪个页签、拖了多高。
-	// 用 Default().Settings 整个盖上就等于让用户点一次按钮就永久丢掉它，
-	// 现象与"偏好根本没落盘"一模一样（用户实报过：重启后不是展开的、也不是上次那个页签）。
-	// 所以只重置真正的行为设置，布局偏好原样带过去。
-	cur := a.app.Settings()
-	d.BottomPanelOpen = cur.BottomPanelOpen
-	d.BottomPanelView = cur.BottomPanelView
-	d.BottomPanelHeight = cur.BottomPanelHeight
+	cur := a.GetSettings()
 	if err := a.app.SetSettings(d); err != nil {
 		return d, err
 	}
+	if !strings.EqualFold(cur.ShortcutToggleWindow, normalizeAccel(d.ShortcutToggleWindow)) ||
+		!strings.EqualFold(cur.ShortcutToggleAll, normalizeAccel(d.ShortcutToggleAll)) {
+		a.applySavedShortcuts()
+	}
 	a.app.Notify("success", "设置已恢复默认", "")
-	return d, nil
+	return a.GetSettings(), nil
 }
 
 // GetFront 返回全局前置代理配置。

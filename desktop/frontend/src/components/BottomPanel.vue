@@ -64,37 +64,16 @@ watch(
   { immediate: true },
 )
 
-// 只在"动作结束"时写配置：拖拽期间连写会把 SaveSettings 打爆
-// （它会重新注册全局快捷键，拖一次能触发上百次）。
+let pendingPrefs = Promise.resolve()
 function persist() {
-  const s = {
-    ...store.settings,
-    bottomPanelView: view.value,
-    bottomPanelHeight: height.value,
-    bottomPanelOpen: open.value,
-  }
-  store.settings = s
-
-  // 【门闩 1：设置没加载完，不许写回】
-  //
-  // 这一条防的是"自我擦除"：设置是异步加载的，加载完之前 store.settings 是空对象，
-  // 这时 persist() 拼出来的"设置"只有面板三项、其余全是零值。
-  // 后端 SaveSettings 会因 portStart=0 拒绝它（错误被下面的 catch 吞掉，磁盘侥幸没被改），
-  // 但那次 store.settings 的赋值已经让面板再也读不到真实配置了 ——
-  // 表现就是"这一轮开机后，上次的展开状态与页签莫名其妙丢了"。
-  // 与其依赖后端的校验兜底，不如在源头就不写。
-  if (!store.settingsLoaded) return
-
-  // 【门闩 2：自测入口驱动时不写】
-  //
-  // `-open <面板名>`（见 App.vue 的 handleDevOpen）为了截图会把面板切到某个视图，
-  // 而它走的就是 persist() 这条路 —— 也就是说**验证脚手架会改写用户的偏好**，
-  // 实测：`-open globaltag` 在"面板本来就停在日志"时会把 bottomPanelOpen 写成 false，
-  // 用户下次启动就是收起的；`-open bottompanel` 会把视图改成日志。
-  // 这类自测不是用户意图，只改界面、不落盘。
-  if (ui.devDriven) return
-
-  api.saveSettings(s).catch(() => {})
+  if (!store.settingsLoaded || ui.devDriven) return
+  const next = [view.value, height.value, open.value]
+  // Keep rapid tab changes in order, and never send a stale full settings snapshot.
+  pendingPrefs = pendingPrefs.then(async () => {
+    await api.saveBottomPanelPrefs(...next)
+    const [bottomPanelView, bottomPanelHeight, bottomPanelOpen] = next
+    Object.assign(store.settings, { bottomPanelView, bottomPanelHeight, bottomPanelOpen })
+  }).catch((err) => console.warn('保存底部面板布局失败', err))
 }
 
 function toggle(next) {

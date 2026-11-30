@@ -78,16 +78,16 @@ func TestRulePortAnonymousLanStillRejectedWithoutAuth(t *testing.T) {
 func TestRulePortDigestTracksAuthAndLocalOnly(t *testing.T) {
 	s := config.Default().Settings
 	s.RulePort = 10889
-	base := rulePortDigest(s, func(string) (config.Node, bool) { return config.Node{}, false })
+	base := rulePortDigest(s, nil)
 
 	s.RuleListenUsername, s.RuleListenPassword = "u", "p"
-	withAuth := rulePortDigest(s, func(string) (config.Node, bool) { return config.Node{}, false })
+	withAuth := rulePortDigest(s, nil)
 	if withAuth == base {
 		t.Fatal("配了账密之后指纹没变：监听器不会重建，新凭据永远不生效")
 	}
 
 	s.RulePortLocalOnly = true
-	withLocal := rulePortDigest(s, func(string) (config.Node, bool) { return config.Node{}, false })
+	withLocal := rulePortDigest(s, nil)
 	if withLocal == withAuth {
 		t.Fatal("勾选「仅本机监听」之后指纹没变：监听地址会停在 0.0.0.0")
 	}
