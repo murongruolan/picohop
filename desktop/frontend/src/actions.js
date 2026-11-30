@@ -140,6 +140,12 @@ export function useActions() {
     }
   }
 
+  async function updateNodesBatch(ids, changes) {
+    const count = await api.updateNodesBatch(ids, changes)
+    if (count) notify('success', '批量编辑已保存', `已更新 ${count} 个节点`)
+    else notify('info', '节点配置没有变化', '')
+  }
+
   async function cloneNode(node) {
     if (!node) return
     try {
@@ -371,6 +377,7 @@ export function useActions() {
 
     addNode,
     editNode,
+    updateNodesBatch,
     cloneNode,
     removeNodes,
     removeInvalid,

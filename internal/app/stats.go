@@ -534,10 +534,8 @@ func (a *App) persistStats(force bool) {
 		return
 	}
 	a.dirty = false
-	cfg := a.cfg
-	path := a.cfgPath
 	a.mu.Unlock()
-	if err := cfg.Save(path); err != nil {
+	if err := a.Save(); err != nil {
 		a.Logf("保存统计失败：%v", err)
 	}
 }

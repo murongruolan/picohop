@@ -49,6 +49,7 @@ type Event struct {
 // App 是整个应用的运行体。
 type App struct {
 	mu      sync.RWMutex
+	saveMu  sync.Mutex // Serialize config writes; acquire before mu.
 	cfg     *config.Config
 	cfgPath string
 
@@ -414,6 +415,8 @@ func (a *App) ConfigPath() string { return a.cfgPath }
 
 // Save 把当前配置落盘。
 func (a *App) Save() error {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
 	// 【锁内序列化，锁外落盘】
 	// 原先这里是 `cfg := a.cfg`（只是复制指针）然后就放锁、跑到锁外 json.Marshal ——
 	// 而每秒的统计协程持写锁改 UpBytes/DownBytes，两者并发读写同一份数据。

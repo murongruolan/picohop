@@ -58,6 +58,14 @@ test('吸顶单行工具条：sticky 在滚动容器直接孩子上，且容器�
   assert.match(net, /padding: 0/, '有 padding-top 就会在吸顶时漏缝')
 })
 
+test('网络设置工具条跟随浅色/深色面板，不回退到硬编码黑底', () => {
+  const theme = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8')
+  const bar = slice('.cp-net-bar {', '.cp-bar-cells')
+  assert.match(bar, /background: var\(--cp-panel-2\)/)
+  assert.equal((theme.match(/--cp-panel-2:/g) || []).length, 2)
+  assert.match(code, /\.cp-bar-link:focus-visible/)
+})
+
 test('保存按钮在右上角：bar-save 里有 save，最底部旧保存行已撤', () => {
   const bar = slice('class="cp-net-bar"', 'class="cp-net-body"')
   const save = bar.slice(bar.indexOf('class="cp-bar-save"'))

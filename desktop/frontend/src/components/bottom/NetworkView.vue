@@ -15,6 +15,7 @@
  * 才能被 `node --test` 那 314 条门禁真正覆盖。
  */
 import { computed, onMounted, ref, watch } from 'vue'
+import { ArrowRight, Connection, Monitor, SetUp, Share, Star } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
 import { useStore } from '../../store'
 import { useUi } from '../../ui'
@@ -130,6 +131,7 @@ const overview = computed(() =>
  * 有单测钉着），组件只挑要渲染的两格，避免另写一套口径。
  */
 const barCells = computed(() => (overview.value || []).filter((r) => r.key === 'mode' || r.key === 'global'))
+const barIcons = { mode: Monitor, global: Star, front: Connection, rules: Share, more: SetUp }
 
 /** 顶部快捷直达栏（与总览卡的分工：卡说"现在什么样"，栏说"去哪儿改"）。 */
 const quickLinks = computed(() =>
@@ -357,23 +359,29 @@ async function save() {
         <button
           v-for="row in barCells"
           :key="row.key"
+          type="button"
           class="cp-bar-cell"
-          :class="`is-${row.action}`"
+          :class="{ 'is-on': row.key === 'mode' && store.settings?.systemProxy }"
+          :aria-pressed="row.key === 'mode' ? !!store.settings?.systemProxy : undefined"
           :title="row.hint"
           @click="onOverviewClick(row)"
         >
+          <el-icon aria-hidden="true"><component :is="barIcons[row.key]" /></el-icon>
           <span class="cp-bar-label">{{ row.label }}</span>
           <span class="cp-bar-value">{{ row.value }}</span>
         </button>
         <button
           v-for="q in quickLinks"
           :key="q.key"
+          type="button"
           class="cp-bar-link"
-          :title="q.text"
+          :title="`${q.label} · ${q.text}`"
           @click="openSettingsTab(q.tab)"
         >
+          <el-icon aria-hidden="true"><component :is="barIcons[q.key]" /></el-icon>
           <span class="cp-bar-link-label">{{ q.label }}</span>
           <span class="cp-bar-link-text" :class="`is-${q.kind || 'off'}`">{{ q.text }}</span>
+          <el-icon class="cp-bar-arrow" aria-hidden="true"><ArrowRight /></el-icon>
         </button>
       </div>
       <div class="cp-bar-save">
@@ -600,10 +608,10 @@ async function save() {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  flex: 0 0 auto;
   padding: 6px 10px;
-  background: var(--cp-bg-2, rgb(28 28 30 / 96%));
-  border-bottom: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
-  backdrop-filter: blur(8px);
+  background: var(--cp-panel-2);
+  border-bottom: 1px solid var(--cp-border);
 }
 .cp-bar-cells {
   display: flex;
@@ -616,42 +624,67 @@ async function save() {
 .cp-bar-cell,
 .cp-bar-link {
   display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-  border: 1px solid var(--cp-border, rgb(255 255 255 / 8%));
-  background: transparent;
-  border-radius: 5px;
-  padding: 2px 8px;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--cp-border);
+  background: var(--cp-panel);
+  border-radius: var(--cp-radius-sm);
+  min-height: 26px;
+  padding: 0 7px;
   cursor: pointer;
   color: var(--cp-text-2);
-  font-size: 12px;
+  font: inherit;
+  font-size: 11.5px;
   max-width: 260px;
+  transition: background-color .15s, border-color .15s;
 }
 .cp-bar-cell:hover,
 .cp-bar-link:hover {
-  border-color: var(--cp-brand, rgb(255 255 255 / 24%));
+  background: var(--cp-brand-soft);
+  border-color: var(--cp-brand);
+}
+.cp-bar-cell:focus-visible,
+.cp-bar-link:focus-visible {
+  outline: 2px solid var(--cp-brand);
+  outline-offset: 1px;
+}
+.cp-bar-cell.is-on {
+  background: var(--cp-brand-soft);
+  border-color: var(--cp-brand);
+}
+.cp-bar-cell .el-icon,
+.cp-bar-link .el-icon {
+  flex: 0 0 auto;
+  font-size: 13px;
+}
+.cp-bar-link .cp-bar-arrow {
+  font-size: 10px;
 }
 .cp-bar-label,
 .cp-bar-link-label {
-  color: var(--cp-text-3);
+  color: var(--cp-text);
+  font-weight: 600;
   flex: 0 0 auto;
 }
 .cp-bar-value,
 .cp-bar-link-text {
-  color: var(--cp-text-1, var(--cp-text-2));
+  color: var(--cp-text-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cp-bar-link-text {
-  color: var(--cp-text-3);
-  font-size: 11.5px;
-}
+.cp-bar-cell.is-on .el-icon,
 .cp-bar-link-text.is-ok {
-  color: var(--cp-success);
+  color: color-mix(in srgb, var(--cp-success), var(--cp-text) 35%);
 }
 .cp-bar-link-text.is-warn {
-  color: var(--cp-danger);
+  color: color-mix(in srgb, var(--cp-danger), var(--cp-text) 25%);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cp-bar-cell,
+  .cp-bar-link {
+    transition: none;
+  }
 }
 .cp-bar-save {
   display: flex;

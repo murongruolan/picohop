@@ -20,6 +20,7 @@ import BottomPanel from './components/BottomPanel.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import Notifications from './components/Notifications.vue'
 import NodeDialog from './components/dialogs/NodeDialog.vue'
+import BatchNodeDialog from './components/dialogs/BatchNodeDialog.vue'
 import PortOnlyDialog from './components/dialogs/PortOnlyDialog.vue'
 import ShareDialog from './components/dialogs/ShareDialog.vue'
 import SettingsDialog from './components/dialogs/SettingsDialog.vue'
@@ -1192,7 +1193,7 @@ function onKeydown(e) {
     ui.closeContextMenu()
     return
   }
-  if (typing) return
+  if (typing || ui.batchNodeIds.length) return
 
   if (e.key === 'Enter') {
     // 有对话框开着时不触发，否则会在点"确定"的同时又去激活节点
@@ -1234,6 +1235,7 @@ function onKeydown(e) {
     <Notifications />
 
     <NodeDialog />
+    <BatchNodeDialog />
     <PortOnlyDialog />
     <ShareDialog />
     <SettingsDialog />

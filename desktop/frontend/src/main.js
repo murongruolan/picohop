@@ -9,6 +9,7 @@ import 'element-plus/theme-chalk/dark/css-vars.css'
 import './styles.css'
 
 import App from './App.vue'
+import { useNativeResize } from './nativeframe.mjs'
 
 // 【同一个前端，两种挂载方式】
 //
@@ -21,6 +22,7 @@ import App from './App.vue'
 // 少一份入口就少一份会走样的地方。
 const params = new URLSearchParams(window.location.search)
 const floatKind = params.get('float') || ''
+useNativeResize(window, floatKind)
 if (floatKind) {
   // 这个 class 让 styles.css 把主界面藏起来、让对话框铺满整个窗口，
   // 并在标题栏上打开无边框窗口的拖动区。

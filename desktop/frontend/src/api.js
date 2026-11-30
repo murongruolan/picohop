@@ -141,6 +141,8 @@ export const api = {
   // 节点
   addNode: (n) => call('AddNode', n),
   updateNode: (n) => call('UpdateNode', n),
+  getBatchNodeEdit: (ids) => call('GetBatchNodeEdit', ids),
+  updateNodesBatch: (ids, changes) => call('UpdateNodesBatch', ids, changes),
   deleteNodes: (ids) => call('DeleteNodes', ids),
   cloneNode: (id) => call('CloneNode', id),
   getNode: (id) => call('GetNode', id),

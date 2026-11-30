@@ -425,6 +425,7 @@ const isGlobal = computed(() => !!node.value && store.settings?.globalNodeId ===
 const doSetGlobal = run(() => actions.setGlobalNode(node.value))
 
 const doEdit = run(() => actions.editNode(node.value))
+const doBatchEdit = run(() => ui.openBatchNodeDialog(store.selectedIds))
 const doClone = run(() => actions.cloneNode(node.value))
 const doRemove = run(() => actions.removeNodes(store.selectedIds, node.value))
 const doRemoveInvalid = run(() => actions.removeInvalid())
@@ -814,6 +815,10 @@ const doGroupDeleteWithNodes = run(() => deleteGroup(true))
       <el-icon><Remove /></el-icon>
       <span>端口置于未分配</span>
     </div>
+    <button v-if="count > 1" type="button" class="cp-menu-item cp-batch-menu-item" @click="doBatchEdit">
+      <el-icon><Edit /></el-icon>
+      <span>批量编辑</span>
+    </button>
 
     <!-- 移到分组：只有"手动添加的节点"能进来 —— 订阅节点的归属由订阅决定，
          移了也会在下次订阅刷新时被覆盖回去。用一个就地展开的子菜单，而不是
@@ -989,6 +994,17 @@ const doGroupDeleteWithNodes = run(() => deleteGroup(true))
 </template>
 
 <style scoped>
+.cp-batch-menu-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+.cp-batch-menu-item:focus-visible {
+  outline: 2px solid var(--cp-brand);
+  outline-offset: -2px;
+}
 .cp-menu-title {
   display: flex;
   flex-direction: column;

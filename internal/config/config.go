@@ -821,10 +821,10 @@ func (c *Config) Validate() []Issue {
 			if strings.TrimSpace(n.Obfs) != "" && n.ObfsPassword == "" {
 				add(scope, "obfsPassword", "启用了混淆就必须填写混淆密码")
 			}
-			if err := validatePortRanges(n.Ports); err != nil {
+			if err := ValidatePortRanges(n.Ports); err != nil {
 				add(scope, "ports", "端口跳跃写法有误：%v", err)
 			}
-			if err := validateHopInterval(n.HopInterval); err != nil {
+			if err := ValidateHopInterval(n.HopInterval); err != nil {
 				add(scope, "hopInterval", "跳跃间隔写法有误：%v", err)
 			}
 		}
@@ -1721,10 +1721,10 @@ func SortNodesByCreated(list []Node) {
 // 而不是延迟到构造出站时以一句 mihomo 内部报错冒出来。
 const maxPortRangeSegments = 28
 
-// validatePortRanges 校验端口跳跃的端口集合写法（例如 "1000-2000,3000"）。
+// ValidatePortRanges 校验端口跳跃的端口集合写法（例如 "1000-2000,3000"）。
 //
 // 空串合法 —— 表示不做端口跳跃。逗号与 / 等价（mihomo 会把 ',' 当成 '/'）。
-func validatePortRanges(s string) error {
+func ValidatePortRanges(s string) error {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil
@@ -1776,11 +1776,11 @@ func cutRange(seg string) (lo, hi string, ok bool) {
 	return head, tail, true
 }
 
-// validateHopInterval 校验端口跳跃间隔（"15" 或 "5-10"）。
+// ValidateHopInterval 校验端口跳跃间隔（"15" 或 "5-10"）。
 //
 // 【为什么不允许逗号】mihomo 只按 '-' 把它切成 1~2 段（`common/utils/range.go`），
 // 写成 "5,10" 会被它当成一个数去解析而报错；这里提前给出人话。
-func validateHopInterval(s string) error {
+func ValidateHopInterval(s string) error {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil

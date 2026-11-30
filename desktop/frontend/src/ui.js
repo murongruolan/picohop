@@ -38,6 +38,7 @@ export const useUi = defineStore('cp-ui', {
     devDriven: false,
     /** 添加/编辑节点对话框 */
     nodeDialog: { open: false, mode: 'add', node: null, fromImport: false },
+    batchNodeIds: [],
     /**
      * 「添加/编辑节点」对话框关闭后的回调。
      *
@@ -87,6 +88,13 @@ export const useUi = defineStore('cp-ui', {
       // nodeDialog 对象，挂在里面会被冲掉。浮动窗口模式靠它把结果回传给 Go。
       const cb = this.onNodeDialogClosed
       if (cb) cb(result)
+    },
+
+    openBatchNodeDialog(ids) {
+      if (ids.length > 1) this.batchNodeIds = [...ids]
+    },
+    closeBatchNodeDialog() {
+      this.batchNodeIds = []
     },
 
     openPortDialog(pending, source) {
