@@ -6,12 +6,11 @@
  * 原因是绝大多数节点的协议参数一次填好就再也不动了，
  * 而端口是天天要看的 —— 用户改端口时不该先滚过一整屏协议配置。
  */
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { CopyDocument, Key, MagicStick, Refresh } from '@element-plus/icons-vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { useStore } from '../../store'
 import { useUi } from '../../ui'
-import { useActions } from '../../actions'
 import api, { notify } from '../../api'
 import {
   PENDING_PORT,
@@ -38,7 +37,7 @@ import { stripRuntimeFields } from '../../nodeform.mjs'
 
 const store = useStore()
 const ui = useUi()
-const actions = useActions()
+const emit = defineEmits(['ready'])
 
 const dlg = computed(() => ui.nodeDialog)
 const isEdit = computed(() => dlg.value.mode === 'edit')
@@ -48,7 +47,7 @@ const meta = computed(() => store.meta || {})
 const visible = computed({
   get: () => dlg.value.open,
   set: (v) => {
-    if (!v) ui.closeNodeDialog()
+    if (!v && !saving.value) ui.closeNodeDialog()
   },
 })
 
@@ -119,6 +118,8 @@ const advanced = ref([])
 const portStatus = ref(null)
 const portError = ref('')
 const saving = ref(false)
+let formEpoch = 0
+let portCheck = 0
 
 /** 当前协议的元信息，决定显示哪些字段。 */
 const pinfo = computed(
@@ -209,9 +210,10 @@ const groupHint = computed(() => {
 })
 
 /** 把 candidate 当前置，是否会绕回正在编辑的这个节点。 */
+const nodesById = computed(() => new Map(store.nodes.map((n) => [n.id, n])))
 function wouldCycle(candidateId) {
   if (!form.id) return false
-  const byId = new Map(store.nodes.map((n) => [n.id, n]))
+  const byId = nodesById.value
   let cur = byId.get(candidateId)
   const seen = new Set()
   while (cur) {
@@ -227,7 +229,10 @@ function wouldCycle(candidateId) {
 // ---------------------------------------------------------------------------
 // 打开时初始化
 // ---------------------------------------------------------------------------
-watch(visible, async (v) => {
+watch(visible, async (v, _old, onCleanup) => {
+  const epoch = ++formEpoch
+  ++portCheck
+  onCleanup(() => { ++formEpoch; ++portCheck })
   if (!v) return
   // 【为什么要先删光再赋 blankForm】`Object.assign(form, blankForm())` 只覆盖
   // blankForm 里有的键；上一个节点带进来、blankForm 里没有的键（realMs / speedMBps
@@ -264,12 +269,17 @@ watch(visible, async (v) => {
   // 新增时给一个默认端口
   if (!isEdit.value || !form.listenPort) {
     try {
-      form.listenPort = await api.suggestPort(form.id)
+      const port = await api.suggestPort(form.id)
+      if (epoch !== formEpoch || !visible.value) return
+      form.listenPort = port
       await checkPort()
     } catch {
+      if (epoch !== formEpoch || !visible.value) return
       form.listenPort = store.meta?.defaultPortStart || 10810
     }
   }
+  await nextTick()
+  if (epoch === formEpoch && visible.value) emit('ready')
 })
 
 // 切换协议时补默认值（例如把 TLS 默认打开），不去覆盖用户已经填的内容
@@ -290,6 +300,9 @@ watch(
 // 端口
 // ---------------------------------------------------------------------------
 async function checkPort() {
+  const check = ++portCheck
+  const epoch = formEpoch
+  const rawPort = form.listenPort
   portError.value = ''
   // 「未分配」不是错误：留空 / 0 都是合法状态（保存后不占用端口、也起不来）。
   // 这里必须**先**判它，否则下面的占用检测会把 0 送去做一次无意义的探测。
@@ -306,9 +319,11 @@ async function checkPort() {
   }
   try {
     const st = await api.checkPort(p, form.id)
+    if (check !== portCheck || epoch !== formEpoch || rawPort !== form.listenPort) return
     portStatus.value = st
     if (!st.free) portError.value = st.message || '端口不可用'
   } catch (e) {
+    if (check !== portCheck || epoch !== formEpoch || rawPort !== form.listenPort) return
     portStatus.value = null
     portError.value = String(e?.message || e)
   }
@@ -379,7 +394,30 @@ async function copyText(t, label) {
 // ---------------------------------------------------------------------------
 // 保存
 // ---------------------------------------------------------------------------
+function requestClose(done) {
+  if (saving.value) return
+  if (!ui.floatMode && typeof done === 'function') done()
+  else ui.closeNodeDialog()
+}
+
 async function save() {
+  if (saving.value) return
+  saving.value = true
+  try {
+    if (ui.floatMode) {
+      await api.setFloatSaving(store.editorSession, true)
+      await store.refreshEditorContext()
+    }
+    await saveForm()
+  } catch (e) {
+    notify('error', '保存失败', String(e?.message || e))
+  } finally {
+    if (ui.floatMode) await api.setFloatSaving(store.editorSession, false).catch(() => {})
+    saving.value = false
+  }
+}
+
+async function saveForm() {
   // 轻量前端校验，真正的校验以后端为准（那里有完整的协议规则）
   if (!form.name.trim()) {
     notify('warning', '请填写别名', '别名用于在列表里区分节点')
@@ -491,7 +529,6 @@ async function save() {
   payload.wireguard.mtu = Number(payload.wireguard.mtu) || 0
   if (payload.protocol !== 'wireguard') payload.wireguard = null
 
-  saving.value = true
   try {
     // 【分组归属为什么不在 UpdateNode 里改】internal/app 的 normalizeGroupLocked 会把
     // 订阅节点带回来的 Group 清成空（它的归属只能由 SubID 推导）—— 如果只靠 UpdateNode，
@@ -509,8 +546,6 @@ async function save() {
     ui.closeNodeDialog({ submitted: true, edit: isEdit.value, name: payload.name })
   } catch (e) {
     notify('error', isEdit.value ? '保存失败' : '添加失败', String(e?.message || e))
-  } finally {
-    saving.value = false
   }
 }
 
@@ -536,9 +571,12 @@ const flowOptions = [
     top="4vh"
     :draggable="!ui.floatMode"
     :close-on-click-modal="false"
+    :before-close="requestClose"
+    :close-on-press-escape="!saving"
+    :show-close="!saving"
     append-to-body
   >
-    <el-form class="cp-form" label-width="104px" label-position="right" @submit.prevent>
+    <el-form class="cp-form" label-width="104px" label-position="right" :disabled="saving" @submit.prevent>
       <div class="cp-section">基本信息</div>
 
       <el-row :gutter="14">
@@ -1052,7 +1090,7 @@ const flowOptions = [
     </el-form>
 
     <template #footer>
-      <el-button type="warning" @click="ui.closeNodeDialog()">取消</el-button>
+      <el-button type="warning" :disabled="saving" @click="requestClose">取消</el-button>
       <el-button type="primary" :loading="saving" @click="save">
         {{ isEdit ? '保存' : '添加' }}
       </el-button>

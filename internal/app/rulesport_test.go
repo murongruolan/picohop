@@ -81,7 +81,8 @@ func waitRulesPortSettled(t *testing.T, a *App) RulesPortStatus {
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		st := a.GetRulesPortStatus()
-		if st.Running || st.Error != "" {
+		// The initial placeholder is not a completed startup attempt.
+		if st.Running || (st.Error != "" && st.Error != "尚未开始监听") {
 			return st
 		}
 		time.Sleep(20 * time.Millisecond)

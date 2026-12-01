@@ -6,6 +6,7 @@
  */
 import { defineStore } from 'pinia'
 import api, { notify, subscribeAll } from './api'
+import { applyEditorContext } from './floateditor.mjs'
 import {
   DEFAULT_VISIBLE,
   DEFAULT_ORDER,
@@ -30,6 +31,7 @@ import { confirmSubExtraction } from './nodedrag'
 // 判据与理由收在 rowidentity.js（详见那里的说明）。
 import { shiftRangeIds } from './rowidentity'
 
+const editorRequests = new WeakMap()
 const LS_COLUMNS = 'cp.visibleColumns'
 const LS_COL_ORDER = 'cp.columnOrder'
 const LS_COL_WIDTHS = 'cp.columnWidths'
@@ -150,6 +152,7 @@ function loadColumnWidths() {
 export const useStore = defineStore('cp', {
   state: () => ({
     ready: false,
+    editorSession: '',
     /**
      * settingsLoaded 表示 store.settings 里装的是**从后端读回来的真实配置**，
      * 而不是"还没加载完时的空对象"。
@@ -333,6 +336,15 @@ export const useStore = defineStore('cp', {
   },
 
   actions: {
+    refreshEditorContext() {
+      if (!this.editorSession) return Promise.reject(new Error('编辑窗口会话无效'))
+      if (editorRequests.has(this)) return editorRequests.get(this)
+      const request = api.getFloatContext(this.editorSession)
+        .then((context) => applyEditorContext(this, context))
+        .finally(() => editorRequests.delete(this))
+      editorRequests.set(this, request)
+      return request
+    },
     // -----------------------------------------------------------------
     // 初始化
     // -----------------------------------------------------------------
@@ -437,6 +449,7 @@ export const useStore = defineStore('cp', {
     },
 
     async refresh() {
+      if (this.editorSession) return this.refreshEditorContext()
       if (!this.ready && !this.meta?.version) {
         // init 还没跑完，等它
       }

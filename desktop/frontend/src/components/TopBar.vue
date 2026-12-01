@@ -125,7 +125,7 @@ const themeTip = computed(() => {
       </template>
     </el-dropdown>
 
-    <el-button type="primary" :icon="Plus" :disabled="!!busy" @click="actions.addNode()">
+    <el-button type="primary" :icon="Plus" :loading="ui.nodeEditorOpening" :disabled="!!busy" @click="actions.addNode()">
       添加节点
     </el-button>
 

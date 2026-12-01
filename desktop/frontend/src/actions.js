@@ -4,7 +4,7 @@
  * 所有"点一下会发生什么"都收敛在这里：右侧组件只负责把事件转成
  * 对这里某个函数的调用，不自己写业务逻辑。
  */
-import api, { notify } from './api'
+import api, { notify, onEvent } from './api'
 import { useStore } from './store'
 import { useUi } from './ui'
 
@@ -110,6 +110,9 @@ export function useActions() {
    * 复用同一个对话框组件，所以校验、端口检测、保存逻辑都没变。
    */
   async function openNodeDialogFloating(payload) {
+    if (ui.nodeEditorOpening) return
+    ui.nodeEditorOpening = true
+    const off = onEvent('floatReady', () => { ui.nodeEditorOpening = false })
     try {
       const result = await api.openFloatDialog('node', JSON.stringify(payload || {}))
       if (result) {
@@ -123,6 +126,9 @@ export function useActions() {
     } catch (e) {
       // 已经开着一个浮动窗口时会走到这里，提示一下就够，不必当成错误弹窗
       fail('打开节点对话框失败', e)
+    } finally {
+      ui.nodeEditorOpening = false
+      off()
     }
   }
 

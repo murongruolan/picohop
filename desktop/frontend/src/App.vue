@@ -31,54 +31,8 @@ const store = useStore()
 const ui = useUi()
 const actions = useActions()
 
-/**
- * 浮动窗口模式：非空表示"这个窗口是某个对话框的独立窗口"。
- *
- * 同一个 App 组件被两种方式挂载（见 main.js）：
- *   - 主窗口：floatKind 为空，显示整套界面
- *   - 浮动窗口：floatKind = 'node' 之类，只打开那一个对话框，
- *     并由 CSS（body.cp-float-window）把主界面藏起来、让对话框铺满窗口
- */
-const props = defineProps({
-  floatKind: { type: String, default: '' },
-})
-
 let unbind = null
 let mediaQuery = null
-
-/**
- * 浮动窗口模式下的初始化：只做"打开指定对话框 + 结束时把结果交回 Go"。
- *
- * 之所以能这么短，是因为复用了同一个对话框组件 —— 它的校验、端口检测、
- * 保存逻辑统统不用重写，差别只有"关掉时通知 Go"这一步。
- */
-async function enterFloatMode(kind) {
-  // 告诉对话框"拖动由整个窗口负责"：浮动窗口里必须关掉 Element Plus 的
-  //   draggable，否则两套位移叠加 —— 卡片跟着鼠标跑、松开还黏在鼠标上。
-  ui.floatMode = true
-  let payload = {}
-  try {
-    const raw = await api.getFloatPayload()
-    if (raw) payload = JSON.parse(raw)
-  } catch (e) {
-    // 没有初始数据也能开（例如"新增"）
-    console.warn('读取浮动对话框初始数据失败：', e)
-  }
-
-  if (kind !== 'node') {
-    // 未知类型：立刻回传，别让主窗口那侧一直 await 着
-    api.submitFloatDialog('').catch(() => {})
-    return
-  }
-
-  // 对话框只要一关（确定或取消）就回传结果。
-  // 必须"两条路都回传"，否则 Go 侧的 <-result 会永远挂着。
-  ui.onNodeDialogClosed = (result) => {
-    const payloadOut = result || { submitted: false }
-    api.submitFloatDialog(JSON.stringify(payloadOut)).catch(() => {})
-  }
-  ui.openNodeDialog(payload.mode === 'edit' ? 'edit' : 'add', payload.node || null)
-}
 
 onMounted(async () => {
   if (!hasBridge()) {
@@ -117,42 +71,6 @@ onMounted(async () => {
     },
     true,
   )
-
-  // 浮动窗口：只打开那一个对话框就够了
-  if (props.floatKind) {
-    await enterFloatMode(props.floatKind)
-
-    // 自测参数（由主窗口透传过来）：等对话框挂好之后跑一遍，
-    // 用来验证"在浮动窗口里结束对话框 → 结果回传 → Go 唤醒等待方"这条链路。
-    const devParam = new URLSearchParams(window.location.search).get('devopen')
-    const runDev = async () => {
-      if (!devParam) return
-      await new Promise((r) => setTimeout(r, 900))
-      try {
-        await handleDevOpen(devParam)
-      } catch (e) {
-        notify('error', '浮动窗口自测出错', `${devParam}：${String(e?.message || e)}`, 0)
-      }
-    }
-
-    // 【复用同一个浮动窗口时的入口】
-    //
-    // 窗口建一次就留着（关闭只隐藏），下次打开时 Go 侧调这个全局函数唤醒我们，
-    // 而不是重新建窗口、重新加载整个前端 —— 那两步正是"打开卡一下"的来源。
-    // 这里重新走一遍 enterFloatMode：它会重置浮动模式、重新取新的 payload、
-    // 再把对话框打开，等于"这个窗口又弹了一次"。
-    //
-    // 自测参数也要重跑一遍：否则复用打开时没人去结束这个对话框，
-    // 主窗口那侧就会一直 await 着（自测会表现为"卡住不返回"）。
-    window.__cpFloatReopen = () => {
-      enterFloatMode(props.floatKind)
-        .then(runDev)
-        .catch((e) => notify('error', '浮动窗口复用失败', String(e?.message || e), 0))
-    }
-
-    await runDev()
-    return
-  }
 
   // 开发期自测（-open <面板名>）放在**最后**：它可能依赖上面刚注册的监听器。
   // 踩过一次：enterkey 那一项要在合成回车事件之前就装好 keydown 监听，
@@ -889,35 +807,19 @@ async function handleDevOpen(name) {
       break
     }
 
-    // 连开两次浮动对话框：第一次是新建（要建 WebView2 + 加载前端），
-    // 第二次应该走**复用**（窗口已在、不重新加载）。
-    // 这是用户报的“打开还是卡”那条，两边的耗时在 Go 日志里（"~前端就绪 Xms"~
+    // Keep the old self-test name; each cycle now creates and releases a window.
     case 'floatreuse': {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms))
       const payload = JSON.stringify({ mode: 'add', node: null })
       const out = []
+      let ok = true
       for (let i = 1; i <= 2; i++) {
         const t0 = performance.now()
         // devopen=floatsubmit：浮动窗口里的前端会自动提交，所以这一次能自己结束
         const r = await api.openFloatDialog('node', payload, 'floatsubmit')
         out.push(`第 ${i} 次：${Math.round(performance.now() - t0)}ms → ${String(r).slice(0, 40)}`)
-        if (i === 1) {
-          // 第一次结束后把窗口挪到左上角，看看第二次打开会不会复位到主窗口中央。
-          // 用户实报："关闭后再次打开，不要在上次关闭的位置打开"。
-          await api.moveFloatWindow(60, 60)
-          await wait(400)
-          const moved = await api.floatWindowBounds()
-          out.push(`  挪到：(${moved.x},${moved.y})`)
-        }
+        ok &&= String(r).includes('float-self-test') && Object.keys(await api.floatWindowBounds()).length === 0
       }
-      const main = await api.mainWindowBounds()
-      const f = await api.floatWindowBounds()
-      const wantX = Math.round(main.x + (main.width - f.width) / 2)
-      const wantY = Math.round(main.y + (main.height - f.height) / 2)
-      const ok = Math.abs(f.x - wantX) <= 2 && Math.abs(f.y - wantY) <= 2
-      out.push(`主窗口：(${main.x},${main.y}) ${main.width}x${main.height}`)
-      out.push(`最终位置：(${f.x},${f.y})，居中应为：(${wantX},${wantY})`)
-      notify(ok ? 'success' : 'error', '浮动窗口复用 + 居中', out.join('\n'), 0)
+      notify(ok ? 'success' : 'error', '浮动窗口重复创建与释放', out.join('\n'), 0)
       break
     }
 

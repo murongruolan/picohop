@@ -284,18 +284,16 @@ func startNeverAnsweringUDPSocksFront(t *testing.T) (proxy.Front, *net.UDPConn) 
 // TestDialFrontIfAvailableSkipsWhenFrontUnreachable 钉住测试侧的**跳过快路径**：
 // 前置不可达时必须很快 Skip，而不是在探测阶段就耗满 TCP 超时、更不能挂住。
 //
-// 这里刻意写死一个"本机一定没人监听"的端口：它把"前置不可达"这件事变成
-// 确定性输入，不依赖用户机器上 10808 此刻有没有在听（否则这条测试会随着
-// 前置的启停时红时绿 —— 那正是这次事故的成因：前置在跑，用例从 Skip 变成真跑 UDP）。
+// Destination port zero cannot have a TCP listener. Do not assume a fixed
+// nonzero port is unused: it may belong to the user's running client.
 func TestDialFrontIfAvailableSkipsWhenFrontUnreachable(t *testing.T) {
-	// 127.0.0.1:10810：与本机主流客户端 10808 / 管理口 10809 都不同，且实测无人监听。
 	start := time.Now()
-	_ = dialFrontAt(t, "127.0.0.1", 10810)
+	_ = dialFrontAt(t, "127.0.0.1", 0)
 	elapsed := time.Since(start)
 
 	// 走到这里说明探测把"连不上"当成了"可用"——那正是本次事故的形态：
 	// 用例不再 Skip，于是真的去跑网络往返，然后永久阻塞。
-	t.Fatalf("前置 127.0.0.1:10810 不可达时必须 Skip（探测用时 %v）", elapsed)
+	t.Fatalf("前置 127.0.0.1:0 不可达时必须 Skip（探测用时 %v）", elapsed)
 }
 
 var errNotImplemented = errors.New("not implemented")

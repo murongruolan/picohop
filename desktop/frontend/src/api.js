@@ -12,6 +12,7 @@
  *   - 判定"是否在 Wails 里"：v3 的宿主通道是 window.chrome.webview.postMessage
  */
 import { Call, Events } from '@wailsio/runtime'
+import { notify } from './notify'
 
 /** 后端服务的全限定名前缀：v3 的格式是 `<包名>.<类型名>.<方法名>`。 */
 const SERVICE = 'main.API'
@@ -47,7 +48,7 @@ async function call(name, ...args) {
  * 会重叠）。这里只做转发，保持 notify(level, title, message, duration)
  * 这个签名不变，调用方一行都不用改。
  * ---------------------------------------------------------------------- */
-export { notify } from './notify'
+export { notify }
 
 /* -------------------------------------------------------------------------
  * 事件订阅
@@ -218,8 +219,13 @@ export const api = {
   // 所以主窗口这边就是一个普通的 await。
   openFloatDialog: (kind, payload, devOpen) =>
     call('OpenFloatDialog', kind, payload || '', devOpen || ''),
-  getFloatPayload: () => call('GetFloatPayload'),
-  submitFloatDialog: (resultJSON) => call('SubmitFloatDialog', resultJSON || ''),
+  getFloatContext: (id) => call('GetFloatContext', id),
+  setFloatSaving: (id, saving) => call('SetFloatSaving', id, saving),
+  readyFloatDialog: (id) => call('ReadyFloatDialog', id),
+  failFloatDialog: (id) => call('FailFloatDialog', id),
+  floatPainted: (id) => call('FloatPainted', id),
+  submitFloatDialog: (resultJSON, id = new URLSearchParams(location.search).get('session') || '') =>
+    call('SubmitFloatDialog', id, resultJSON || ''),
   // 几何信息由 Go 侧回答：从前端查"另一个窗口"会拿到当前窗口自己的数据
   floatWindowBounds: () => call('FloatWindowBounds'),
   mainWindowBounds: () => call('MainWindowBounds'),

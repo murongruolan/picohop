@@ -53,9 +53,10 @@ func TestTestDoneIsBroadcastPerNodeBeforeBatchEnds(t *testing.T) {
 
 	var mu sync.Mutex
 	var events []Event // 事件顺序：后面用它验"结果广播都排在批次结束之前"
-	var gateOnce, fastOnce, releaseOnce sync.Once
+	var gateOnce, fastOnce, batchOnce, releaseOnce sync.Once
 	slowGated := make(chan struct{})
 	fastDone := make(chan struct{})
+	batchDone := make(chan struct{})
 	releaseSlow := make(chan struct{})
 	release := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
 
@@ -86,6 +87,9 @@ func TestTestDoneIsBroadcastPerNodeBeforeBatchEnds(t *testing.T) {
 		if e.Kind == EventTestDone && e.Text == "fast\x00"+TestTCP {
 			fastOnce.Do(func() { close(fastDone) })
 		}
+		if e.Kind == EventNodes {
+			batchOnce.Do(func() { close(batchDone) })
+		}
 	})
 	defer unsub()
 
@@ -110,13 +114,8 @@ func TestTestDoneIsBroadcastPerNodeBeforeBatchEnds(t *testing.T) {
 
 	// 放行「慢」，等整批结束。
 	release()
-	deadline := time.Now().Add(10 * time.Second)
-	for a.Testing() {
-		if time.Now().After(deadline) {
-			t.Fatal("放行之后整批迟迟没有结束")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	// Testing becomes false before persistence and the final nodes event.
+	waitSignal(t, batchDone, "批次结束的 nodes 事件")
 
 	mu.Lock()
 	defer mu.Unlock()

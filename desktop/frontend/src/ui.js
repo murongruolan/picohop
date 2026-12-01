@@ -9,7 +9,7 @@ import { defineStore } from 'pinia'
 export const useUi = defineStore('cp-ui', {
   state: () => ({
     /**
-     * 当前窗口是不是"浮动对话框窗口"（由 App.vue 的 enterFloatMode 置位）。
+     * 当前窗口是不是"浮动对话框窗口"（由 FloatApp.vue 置位）。
      *
      * 它决定对话框**由谁来拖**：窗口内浮层靠 Element Plus 的 draggable
      * （移动对话框卡片），浮动窗口里则靠整个 OS 窗口移动。
@@ -17,6 +17,7 @@ export const useUi = defineStore('cp-ui', {
      * 因为两套位移叠加在一起。详见 NodeDialog 里 :draggable 的注释。
      */
     floatMode: false,
+    nodeEditorOpening: false,
   // 由外部（自测入口）指定底部栏要展开到哪个视图 / 日志页签；
   // 组件内部状态没法从外面驱动，所以走"意向"再让组件消费一次。
   bottomLogTab: '',
@@ -42,7 +43,7 @@ export const useUi = defineStore('cp-ui', {
     /**
      * 「添加/编辑节点」对话框关闭后的回调。
      *
-     * 浮动窗口模式用它把结果回传给 Go（见 App.vue 的 enterFloatMode）。
+     * 浮动窗口模式用它把结果回传给 Go（见 FloatApp.vue）。
      * 放在 store 顶层而不是塞进 nodeDialog：openNodeDialog 会整个替换
      * nodeDialog 对象，挂在里面会被冲掉。
      */
@@ -83,6 +84,11 @@ export const useUi = defineStore('cp-ui', {
       this.nodeDialog = { open: true, mode: 'add', node, fromImport: true }
     },
     closeNodeDialog(result) {
+      // Keep the populated form visible until Go hides and destroys its window.
+      if (this.floatMode && this.onNodeDialogClosed) {
+        this.onNodeDialogClosed(result)
+        return
+      }
       this.nodeDialog.open = false
       // 关闭回调放在 store 顶层而不是 nodeDialog 里：openNodeDialog 会整个替换
       // nodeDialog 对象，挂在里面会被冲掉。浮动窗口模式靠它把结果回传给 Go。

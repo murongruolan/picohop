@@ -40,7 +40,8 @@ type API struct {
 	// mainWin 是主窗口。托盘/快捷键的"显示窗口"、导入时的隐藏/恢复都靠它。
 	mainWin application.Window
 
-	unsub func()
+	unsub  func()
+	floats floatSessions
 
 	// clipGuard 负责「敏感内容（分享链接 / 凭据）复制后延迟清理剪贴板」。
 	// 见 clipboard_guard.go 顶部：为什么全项目只有这一类复制要清，以及
@@ -158,6 +159,7 @@ func (a *API) ServiceStartup(ctx context.Context, options application.ServiceOpt
 
 // ServiceShutdown 是 Wails v3 的服务关闭钩子（v2 里是 OnShutdown）。
 func (a *API) ServiceShutdown() error {
+	a.closeFloatDialogs()
 	// 退出前一定要把系统代理还回去：这是**进程外**的状态，漏了就是用户整机断网。
 	//
 	// 【判据不是设置里的开关】SystemProxy 只是"用户想开全局代理"的意图，它会被
@@ -238,6 +240,7 @@ func (a *API) reportShellStatus(inst *app.App) {
 
 // Quit 退出程序（界面上的"退出"按钮、托盘菜单的"退出"）。
 func (a *API) Quit() {
+	a.closeFloatDialogs()
 	if a.app != nil {
 		a.app.Close()
 	}
