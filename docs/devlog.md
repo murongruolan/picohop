@@ -648,3 +648,26 @@
   - 隔离 GUI 双向实证：旧版报告 `.cache/batch-gui-4041313bf52e412cbeac43e5a40d7547/node-id-report.json` 有重复且改到原节点；新版 `.cache/batch-gui-a0cd526a80484e5b874acc3f58d35219/node-id-report.json` 新增表单为空、新 ID 唯一且未激活，改名后原节点仍保持原名。脚本为 `.cache/node-id-gui.mjs`；测试日志 `.cache/node-id-{gui-before,gui-after,frontend-tests,go-gate,vite,build}.log`。
   - 正式 GUI/CLI 与 Dev 已重编，最终产物不含临时 CDP 注入；未启动或替换正式版。仓库配置 SHA256 仍为 `E670B85E…C1F31`，在用 PID 与启动时间未变。
   - **未在线修复现有重复数据**。换新版不会自动拆开这对 ID；需先备份，再确认保留旧 HY2 身份及相关引用，仅给新增记录独立身份并清理继承状态。正式客户端仍会周期写盘，不能直接在线改文件；修复前避免对这对节点做编辑、批量或删除操作。
+
+## 3.7 节点相邻链路只读审计
+
+### 任务 T3.7：检查身份串用、克隆继承与过期操作的隐藏问题
+
+- **执行人**：ChatGPT 6.2 Sol
+- **时间**：2026-12-03 00:00（北京时间）
+- **任务需求**：在新增节点身份修复后，检查还有没有同类隐藏问题。用户确认本轮只读检查及隔离回归，不改业务代码、在用客户端、真实配置或系统代理。
+- **执行过程**：
+  1. 核对 `feat/ux-refine` 和干净工作区，追踪 `AddNode/CloneNode/UpdateNode/DeleteNodes`、批量选择器、订阅合并/刷新/删除，以及浮窗保存时的上下文刷新。当前 `main` 没有超出特性分支的本地提交，不更新远端。
+  2. 在 `.cache/hidden-node-audit/audit_test.go` 编写七条审计不变量，通过 Go overlay 注入测试编译，不在 `internal/app` 创建文件。编译为 `PicoHopDevAudit.test.exe` 后在独立数据目录运行；所有监听仅回环，服务器/凭据均为合成数据，无实网节点请求。
+  3. **发现一，克隆隔离不完整（major）**：`CloneNode` 复制 `SubID/SubMissing/NameFromSub`，订阅合并按远端身份只保留最后一个下标；克隆后刷新把仍存在的原节点误标下架，继续 `ClearMissingNodes` 实测删掉原节点。另一条回归确认克隆仍继承 `TestFailed/TestedAt/TestedAddr`，未测的副本会进入「移除测试无效项」名单。这是两个独立状态族的缺口，不能只清数值。
+  4. **发现二，旧编辑快照恢复已删除归属（major）**：读取订阅节点作表单初值，删除订阅但保留节点，再仅修改旧快照备注并保存，`UpdateNode` 把旧 `SubID` 写回；订阅数为零，节点又指向已不存在的订阅。浮窗保存前刷新上下文不会合并或拒绝过期的表单。应使用版本/冲突检查或明确字段补丁，不把整份旧快照当最新配置。
+  5. **发现三，迟到订阅刷新违背删除结果（major）**：回环 HTTP 假服务先阻塞刷新响应，删除订阅后再放行；刷新提交前没有锁内重查订阅是否仍存在，实测订阅数零却新增一颗带旧 `SubID` 的节点。应在提交点验证订阅身份和请求版本，删除后拒绝迟到结果。
+  6. **发现四，装饰性保存仍断连接（major）**：分别只改别名、只改备注、完全不改再保存，`UpdateNode` 都无条件重启运行中的节点。回环 SOCKS 握手后的连接均收到 EOF，原监听服务已停止并被替换。此处应比较实际网络配置变化；不能只给删除/面板操作加防重启而漏掉普通编辑。
+  7. **复核已知遗留，歧义 ID 防护不完整（major）**：单条 `UpdateNode` 已拒绝重复 ID，但批量选择器的 map 取最后一条，批量编辑仍成功改该条；删除按 ID 筛选，选择一个重复 ID 实测两条一起删除。仅在合成重复数据上验证，未操作现场那对节点；这不是新的重复 ID 生成路径，也不是本轮修复。
+- **踩过的坑**：现有身份/分组/批量回归正常，不代表覆盖了这些跨操作序列。新增审计断言的失败是产品确实违反不变量，不应当成门禁偶发红或通过重跑掩盖；本轮没有修改产品实现来把这些断言刷绿。
+- **备注**：
+  - 关联提交：`docs(audit): 记录节点相邻链路的五类隐藏风险`（COMMIT_HISTORY 第 112 条）。只提交文档，不修业务、不重新打包、不推送。
+  - 七条顶层审计连续十轮均复现（70 条顶层失败；装饰性保存含三个子场景），每轮从新合成配置开始。既有相关 Go 顶层回归 16/16、前端专项 17/17 通过。未声称全量门禁或 GUI 点击验收已重跑。
+  - 证据：`.cache/hidden-node-audit/{audit_test.go,overlay.json,repeat-10.log,existing-go.log}`。重放：加载 `scripts/env.ps1`，`go test -c -overlay .cache/hidden-node-audit/overlay.json -o .cache/hidden-node-audit/PicoHopDevAudit.test.exe ./internal/app`，再以独立 `TEMP/TMP/PICOHOP_DATA_DIR` 从 `internal/app` 运行该二进制的 `-test.run=^TestHiddenAudit -test.count=10 -test.timeout=60s -test.v`；当前源码下预期退出码为 1。
+  - 建议先防止误删/误更新，再补过期操作的提交校验与无关重启判断。克隆应独立为手动节点还是继续随订阅，需要修复时明确策略；现有重复数据仍需另行协调备份和维护窗口，不能在线猜测改号。
+  - 收尾核对：文档 UTF-8 无 BOM、LF、无异常控制字符，`git diff --check` 和历史登记检查通过；前端输出保存到 `.cache/hidden-node-audit/frontend-17.log`。仓库配置 SHA256 仍为 `E670B85E…C1F31`，三个 `dist` 产物哈希均与第 111 条一致；正式客户端仍为 PID 17860、2026-12-01 01:43:29 启动，无 Dev 或审计进程遗留。
