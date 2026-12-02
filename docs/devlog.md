@@ -671,3 +671,29 @@
   - 证据：`.cache/hidden-node-audit/{audit_test.go,overlay.json,repeat-10.log,existing-go.log}`。重放：加载 `scripts/env.ps1`，`go test -c -overlay .cache/hidden-node-audit/overlay.json -o .cache/hidden-node-audit/PicoHopDevAudit.test.exe ./internal/app`，再以独立 `TEMP/TMP/PICOHOP_DATA_DIR` 从 `internal/app` 运行该二进制的 `-test.run=^TestHiddenAudit -test.count=10 -test.timeout=60s -test.v`；当前源码下预期退出码为 1。
   - 建议先防止误删/误更新，再补过期操作的提交校验与无关重启判断。克隆应独立为手动节点还是继续随订阅，需要修复时明确策略；现有重复数据仍需另行协调备份和维护窗口，不能在线猜测改号。
   - 收尾核对：文档 UTF-8 无 BOM、LF、无异常控制字符，`git diff --check` 和历史登记检查通过；前端输出保存到 `.cache/hidden-node-audit/frontend-17.log`。仓库配置 SHA256 仍为 `E670B85E…C1F31`，三个 `dist` 产物哈希均与第 111 条一致；正式客户端仍为 PID 17860、2026-12-01 01:43:29 启动，无 Dev 或审计进程遗留。
+
+## 3.8 节点相邻链路修复与事务回归
+
+### 任务 T3.8：隔离克隆身份，拒绝过期编辑和刷新，补全歧义 ID 防护
+
+- **执行人**：ChatGPT 6.2 Sol
+- **时间**：2026-12-03（北京时间）
+- **任务需求**：用户要求修复 T3.7 的五类隐藏问题，并明确订阅节点的克隆副本应独立为手动节点、仍留在原分组。遵守分支、文档、隔离测试和 Dev 启动约定，不修改正在使用的客户端、真实数据或系统代理。
+- **执行过程**：
+  1. **克隆隔离**：`internal/app/nodes.go` 在锁内分配唯一 ID，端口探测回来再次核对；副本取原 `GroupKey()`，清空 `SubID/SubOrder/SubMissing/NameFromSub`、激活、测试结论整族、统计和最近使用时间。深拷贝 TLS ALPN、WireGuard 配置及 DNS 列表，返回值也不与存储共享这些嵌套字段。提交时重新确认目标组存在，删除订阅不会顺带删除独立副本，只清理已不存在的分组引用。
+  2. **编辑版本与原子提交**：新增 `node_edit.go`，桌面 `GetNode/UpdateNode` 使用带 `editToken/targetGroup/confirmUnassign` 的平铺 DTO；这些字段不落入配置。token 对配置及归属快照取 SHA256，但忽略流量、测速、Active 等运行态。保存持 `saveMu → mu`，先核对唯一性、版本、归属、目标组、端口和前置，再将字段编辑、提取/换组及确认后的未分配状态一次落盘；成功后才发布内存、摘取旧监听实例并在锁外停止。冲突或写盘失败不先停用、不先换组，窗口和输入保留。编辑原本未分配的节点不再自动填入建议端口。
+  3. **刷新提交校验**：新增 `subscription_transaction.go`，请求开始冻结有效 UA 并分配递增序号；网络请求不持配置锁，提交时按相同锁序检查订阅仍在、该请求仍最新、URL/有效 UA/ViaProxy/Disabled 未失效、上下文未取消。后发请求优先，迟到成功和迟到失败均不能覆盖新结果；删除、来源设置变化和取消都不会恢复孤立节点或写入旧错误。订阅元数据、删除订阅及节点、清理下架节点共用原子配置提交。
+  4. **无关保存不断流**：复用实际出站指纹，加上生效的本地监听地址、端口和鉴权；只改别名、备注或原样保存不重启节点、全局口和分流口。地址、凭据、监听鉴权等实际网络参数改变仍按需重建；不为避免断流而让新参数不生效。
+  5. **歧义 ID 防护**：新增 `node_identity.go` 的定向唯一性检查，覆盖编辑、克隆、移动、批量、删除、激活及依赖、停用/未分配、测速写回、统计重置、前置解析、全局及分流引用；有歧义时在副作用前拒绝，前置候选也排除歧义节点及不安全依赖。只检查操作涉及的 ID，不因无关历史坏数据阻止正常节点。新增 `node_delete.go`，删除先构造配置并写盘，成功后才移除运行态和停止捕获的旧服务实例。
+  6. **回归**：将修前七条审计提升为正式 `TestNodeLifecycle*`，补充版本冲突、运行态变化不误报、磁盘失败、依赖停用、深拷贝、网络配置生效和订阅乱序/删除/取消等场景。前端真实桥接与组件接线验证事务元信息保留、新增剥离、冲突传播，以及不再先调用 Deactivate 或二次 MoveNodes。
+- **踩过的坑**：
+  1. 克隆测试曾给 HY2 源节点人为塞入 WireGuard 指针，导致 `IdentityKey` 多出分隔段，与订阅返回身份不同；测试前提本身变了。改为在订阅克隆用例仅验证 TLS ALPN 拷贝，WireGuard 深拷贝另用真实 WG 类型合成节点测试，没有修改业务查重规则来迎合断言。
+  2. GUI 脚本点击 `.el-select` 外层时 `aria-expanded` 仍为 false，并非产品无法换组；检查实际 DOM 后改点 `.el-select__wrapper`，未为脚本改产品交互。
+  3. 曾额外收紧 `SetGlobalNode`，要求所指 ID 当场存在，导致三条既有 API 用例失败；暂存缺失引用原本是允许的，与本轮拒绝歧义不是一回事。撤除这项不必要的语义改变，保留实际使用入口的歧义校验，最终门禁通过。
+- **备注**：
+  - 关联提交：`fix(node): 修复克隆归属与并发保存并补全歧义 ID 防护`（COMMIT_HISTORY 第 113 条）。本地提交，未推送；不改写第 112 条在修前时点的审计结论。
+  - 专项 **22 条顶层用例 × 10 轮全部通过**，同组 **race × 10 轮通过**；前端 **413/413**、Vite、gofmt、`go vet -unsafeptr=false ./...` 和 **13 个 Go 测试包**通过。测试均编译为落盘二进制、独立数据目录和回环服务，仅排除依赖宿主前置的实网项 `TestSocksUDPAssociateThroughFront`。日志：`.cache/node-fix-{special-10,race-10,frontend-all,frontend-special,vite,go-gate-final,build-final}.log`；Go 门禁脚本仍为 `.cache/float-test-gate.ps1`。
+  - 隔离 Dev 在独立 Windows 桌面验证实际 Wails 平铺 DTO、零端口保存、旧表单冲突保留输入、独立克隆及刷新清理、提取事务、删除订阅后旧表单不能恢复归属；另重跑「编辑 → 原生关闭 → 手动新增 SOCKS5 → 改名」，新 ID 唯一且原名不变。报告分别为 `.cache/batch-gui-7bb5f9d63dff466d81b0334a57aaf878/node-lifecycle-report.json`、`.cache/batch-gui-0d2c51b99c854766848933f1fbefd0c6/node-id-report.json`，脚本为 `.cache/node-lifecycle-gui.mjs`、`.cache/node-id-gui.mjs`。没有宣称重做所有历史 GUI 视觉验收。
+  - 最终构建去掉临时 CDP 入口，正式版只构建未启动：`dist/PicoHop.exe` / `dist/PicoHopDev.exe` 各 **38,865,920 B**，SHA256 `9DFBD300D8805C342785E94E9F5970C86C2890A05406E8FE94B67DA58F3C731E`；`dist/picohop-cli.exe` **26,024,448 B**，SHA256 `993E8DEE6E736CC34464BB34BFD9B76354B51A55B3D1DF6F63103210CF4A1D32`。
+  - 在用 `F:\picohop\PicoHop.exe` 仍为 PID **17860**、**2026-12-01 01:43:29** 启动，未替换或重启；仓库 `data/config.json` SHA256 仍为 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`，无 Dev/测试进程遗留。
+  - **取舍与遗留**：旧表单遇到配置/归属变化明确拒绝，不自动合并覆盖；统计、测速或激活变化不造成编辑冲突。仅改名不重建 handler，因此既有连接的底层日志名可能沿用启动时名称，避免无锁改名造成 race。现场已有重复 ID **未在线拆分**，新版不会自动修复坏数据，仍需先备份并协调维护窗口；不能把本轮通过当成全应用零缺陷承诺。

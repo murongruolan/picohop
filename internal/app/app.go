@@ -48,10 +48,12 @@ type Event struct {
 
 // App 是整个应用的运行体。
 type App struct {
-	mu      sync.RWMutex
-	saveMu  sync.Mutex // Serialize config writes; acquire before mu.
-	cfg     *config.Config
-	cfgPath string
+	mu              sync.RWMutex
+	saveMu          sync.Mutex // Serialize config writes; acquire before mu.
+	refreshSeq      uint64
+	refreshRequests map[string]uint64 // Latest request per subscription; protected by mu.
+	cfg             *config.Config
+	cfgPath         string
 	// Serialize changes that can rebuild listeners, independently of layout writes.
 	listenerSettingsMu sync.Mutex
 

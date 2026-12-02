@@ -198,8 +198,8 @@ func (a *App) rulePortSpecLocked() rulePortSpec {
 		return rulePortSpec{}
 	}
 	exitFingerprint := func(id string) [32]byte {
-		idx := a.cfg.Index(id)
-		if idx < 0 {
+		idx, identityErr := a.uniqueNodeIndexLocked(id)
+		if identityErr != nil || idx < 0 {
 			return [32]byte{} // Missing references still affect the digest when restored.
 		}
 		n := a.cfg.Nodes[idx]
@@ -501,7 +501,7 @@ func (a *App) setRulesPortErr(msg string) {
 func (a *App) ruleExitNodesLocked() []config.Node {
 	var out []config.Node
 	for _, id := range ruleReferencedNodeIDs(a.cfg.Settings) {
-		if idx := a.cfg.Index(id); idx >= 0 {
+		if idx, err := a.uniqueNodeIndexLocked(id); err == nil && idx >= 0 {
 			out = append(out, a.cfg.Nodes[idx])
 		}
 	}
@@ -610,7 +610,10 @@ func (a *App) routeLocked(target string) (proxy.RouteDecision, error) {
 		return proxy.RouteDecision{Direct: true, Label: "直连"}, nil
 	}
 
-	idx := a.cfg.Index(action)
+	idx, identityErr := a.uniqueNodeIndexLocked(action)
+	if identityErr != nil {
+		return proxy.RouteDecision{}, identityErr
+	}
 	if idx < 0 {
 		// 【为什么不兜底直连】规则指名了一个已经不存在的节点。退回直连会让流量
 		// 从本机 IP 出去，而用户明明配了节点 —— 那是本项目最不能接受的失败方式。

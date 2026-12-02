@@ -745,11 +745,11 @@ func (a *API) AddNode(n config.Node) (config.Node, error) {
 }
 
 // UpdateNode 更新节点。
-func (a *API) UpdateNode(n config.Node) (config.Node, error) {
+func (a *API) UpdateNode(n app.NodeEdit) (config.Node, error) {
 	if a.app == nil {
 		return config.Node{}, fmt.Errorf("应用尚未就绪")
 	}
-	out, err := a.app.UpdateNode(n)
+	out, err := a.app.UpdateNodeForEdit(n)
 	if err != nil {
 		return config.Node{}, err
 	}
@@ -804,15 +804,11 @@ func (a *API) CloneNode(id string) (config.Node, error) {
 }
 
 // GetNode 按 ID 取节点完整配置（编辑对话框用）。
-func (a *API) GetNode(id string) (config.Node, error) {
+func (a *API) GetNode(id string) (app.NodeEdit, error) {
 	if a.app == nil {
-		return config.Node{}, fmt.Errorf("应用尚未就绪")
+		return app.NodeEdit{}, fmt.Errorf("应用尚未就绪")
 	}
-	n, ok := a.app.GetNode(id)
-	if !ok {
-		return config.Node{}, fmt.Errorf("未找到该节点")
-	}
-	return n, nil
+	return a.app.GetNodeForEdit(id)
 }
 
 // Validate 返回当前配置的全部问题。

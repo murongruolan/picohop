@@ -35,6 +35,12 @@ func (a *App) TestNodes(ids []string, kind string) error {
 	default:
 		return fmt.Errorf("未知的测试类型 %q", kind)
 	}
+	a.mu.RLock()
+	_, identityErr := a.nodeIndexesLocked(ids)
+	a.mu.RUnlock()
+	if identityErr != nil {
+		return identityErr
+	}
 
 	a.testMu.Lock()
 	if a.testRunning {
@@ -864,8 +870,8 @@ type measured struct {
 func (a *App) updateTest(id, kind string, unreachable bool, m measured) {
 	now := time.Now()
 	a.mu.Lock()
-	idx := a.indexOfLocked(id)
-	if idx >= 0 {
+	idx, identityErr := a.uniqueNodeIndexLocked(id)
+	if identityErr == nil && idx >= 0 {
 		node := &a.cfg.Nodes[idx]
 		node.TestFailed = unreachable
 		node.TestedAt = now

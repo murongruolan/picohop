@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,59 +142,23 @@ func (a *App) ImportSubscription(ctx context.Context, req ImportSubscriptionRequ
 
 // RefreshSubscription 重新抓取并增量合并某条订阅。
 func (a *App) RefreshSubscription(ctx context.Context, id string) (SubscriptionReport, error) {
-	a.mu.RLock()
-	idx := -1
-	for i := range a.cfg.Subscriptions {
-		if a.cfg.Subscriptions[i].ID == id {
-			idx = i
-			break
-		}
-	}
-	var sub config.Subscription
-	if idx >= 0 {
-		sub = a.cfg.Subscriptions[idx]
-	}
-	a.mu.RUnlock()
-	if idx < 0 {
-		return SubscriptionReport{}, errors.New("订阅不存在")
-	}
-	if strings.TrimSpace(sub.URL) == "" {
-		return SubscriptionReport{}, errors.New("这条订阅没有链接")
-	}
-
-	resp, nodes, sk, err := a.fetchAndParse(ctx, sub)
+	sub, seq, err := a.beginSubscriptionRefresh(id)
 	if err != nil {
-		a.mu.Lock()
-		if i := a.subIndexLocked(id); i >= 0 {
-			a.cfg.Subscriptions[i].LastError = err.Error()
-		}
-		a.mu.Unlock()
-		_ = a.Save()
 		return SubscriptionReport{}, err
 	}
-	if len(nodes) == 0 {
-		msg := fmt.Sprintf("这条订阅没有解析出可用节点（%s）", describeSketch(sk))
-		a.mu.Lock()
-		if i := a.subIndexLocked(id); i >= 0 {
-			a.cfg.Subscriptions[i].LastError = msg
-		}
-		a.mu.Unlock()
-		_ = a.Save()
-		return SubscriptionReport{}, errors.New(msg)
+	resp, nodes, sk, fetchErr := a.fetchAndParse(ctx, sub)
+	if fetchErr == nil && len(nodes) == 0 {
+		fetchErr = fmt.Errorf("这条订阅没有解析出可用节点（%s）", describeSketch(sk))
+	}
+	stats, err := a.commitSubscriptionRefresh(ctx, sub, seq, resp, nodes, sk, fetchErr)
+	if err != nil {
+		return SubscriptionReport{}, err
 	}
 	preview := a.buildPreview(sub, resp, nodes, sk)
-
-	a.mu.Lock()
-	stats := mergeSubNodes(a.cfg, id, nodes)
-	a.applyResponseMetaLocked(id, resp, sk, stats)
-	a.mu.Unlock()
-
 	a.Logf("已更新订阅「%s」：新增 %d、刷新 %d、恢复 %d、标记下架 %d（%s）",
 		sub.Name, stats.Added, stats.Updated, stats.Restored, stats.Missing, describeSketch(sk))
 	a.emit(EventNodes, "")
-	if err := a.Save(); err != nil {
-		return SubscriptionReport{}, err
-	}
+	a.emit(EventSubscriptions, "")
 	return SubscriptionReport{Preview: preview, MergeStats: stats}, nil
 }
 
@@ -202,13 +167,16 @@ func (a *App) SaveSubscriptionMeta(sub config.Subscription) (config.Subscription
 	if strings.TrimSpace(sub.ID) == "" {
 		return config.Subscription{}, errors.New("订阅 ID 为空")
 	}
+	a.saveMu.Lock()
 	a.mu.Lock()
 	i := a.subIndexLocked(sub.ID)
 	if i < 0 {
 		a.mu.Unlock()
+		a.saveMu.Unlock()
 		return config.Subscription{}, errors.New("订阅不存在")
 	}
 	cur := a.cfg.Subscriptions[i]
+	oldSource := subscriptionSource(cur, a.cfg.Settings.SubscriptionUserAgent)
 	cur.Name = strings.TrimSpace(sub.Name)
 	if cur.Name == "" {
 		cur.Name = "订阅"
@@ -218,13 +186,24 @@ func (a *App) SaveSubscriptionMeta(sub config.Subscription) (config.Subscription
 	cur.UpdateMinutes = sub.UpdateMinutes
 	cur.Disabled = sub.Disabled
 	cur.Sort = sub.Sort
-	a.cfg.Subscriptions[i] = cur
+	next := *a.cfg
+	next.Subscriptions = slices.Clone(a.cfg.Subscriptions)
+	next.Subscriptions[i] = cur
+	ua := cur.EffectiveUA(a.cfg.Settings.SubscriptionUserAgent)
+	err := a.commitConfigLocked(&next)
+	if err == nil && subscriptionSource(cur, a.cfg.Settings.SubscriptionUserAgent) != oldSource {
+		delete(a.refreshRequests, sub.ID)
+	}
 	a.mu.Unlock()
+	a.saveMu.Unlock()
+	if err != nil {
+		return config.Subscription{}, err
+	}
 
 	a.Logf("已更新订阅设置「%s」（UA=%s，间隔=%d 分钟，经代理=%v）",
-		cur.Name, cur.EffectiveUA(a.cfg.Settings.SubscriptionUserAgent), cur.UpdateMinutes, cur.ViaProxy)
+		cur.Name, ua, cur.UpdateMinutes, cur.ViaProxy)
 	a.emit(EventSubscriptions, "")
-	return cur, a.Save()
+	return cur, nil
 }
 
 // DeleteSubscription 删除一条订阅；alsoNodes 为真时连它的节点一起删。
@@ -232,98 +211,30 @@ func (a *App) SaveSubscriptionMeta(sub config.Subscription) (config.Subscription
 // 【为什么默认行为要问清楚】订阅节点可能是用户精心配过前置/端口的，删订阅顺手删节点
 // 属于破坏性操作，所以由调用方明确决定，而不是"删了就一起没"。
 func (a *App) DeleteSubscription(id string, alsoNodes bool) error {
-	a.mu.RLock()
-	i := -1
-	for k := range a.cfg.Subscriptions {
-		if a.cfg.Subscriptions[k].ID == id {
-			i = k
-			break
-		}
+	name, result, err := a.deleteSubscription(id, alsoNodes)
+	if err != nil {
+		return err
 	}
-	var name string
-	var nodeIDs []string
-	if i >= 0 {
-		name = a.cfg.Subscriptions[i].Name
-		for _, n := range a.cfg.Nodes {
-			if n.SubID == id {
-				nodeIDs = append(nodeIDs, n.ID)
-			}
-		}
-	}
-	a.mu.RUnlock()
-	if i < 0 {
-		return errors.New("订阅不存在")
-	}
-
-	if alsoNodes && len(nodeIDs) > 0 {
-		if err := a.DeleteNodes(nodeIDs); err != nil {
-			return err
-		}
-	}
-
-	a.mu.Lock()
-	kept := make([]config.Subscription, 0, len(a.cfg.Subscriptions))
-	for _, s := range a.cfg.Subscriptions {
-		if s.ID != id {
-			kept = append(kept, s)
-		}
-	}
-	a.cfg.Subscriptions = kept
-	if !alsoNodes {
-		// 保留节点时把它们变成"手动节点"（清掉归属），否则它们会挂在一个不存在的订阅上。
-		for k := range a.cfg.Nodes {
-			if a.cfg.Nodes[k].SubID == id {
-				a.cfg.Nodes[k].SubID = ""
-				a.cfg.Nodes[k].SubMissing = false
-			}
-		}
-		// 手动节点里"被用户放进这条订阅分组"的那些也要放回手动组：那条分组
-		// 马上就不存在了，留着这个 ID 会让它们挂在一条死路径上（界面只能怀疑
-		// 自己的分组表）。这些节点本身不动 —— 用户手工建的节点只是换个组。
-		//
-		// 【为什么不需要再判 alsoNodes】这一段就在 !alsoNodes 分支里；为真时订阅节点
-		// 已经连同订阅一起被删掉，没有旧归属可清。上面那段刚把订阅节点的 SubID 清空，
-		// 不存在"同一次清理要跑两遍"的问题：那种节点的 Group 本来就该是空的
-		// （SetGroup 不接受订阅节点），真有残留也一并清掉才是对的。
-		for k := range a.cfg.Nodes {
-			if a.cfg.Nodes[k].Group == id {
-				a.cfg.Nodes[k].Group = ""
-			}
-		}
-	}
-	a.mu.Unlock()
+	a.finishNodeDeletion(result)
 
 	a.Logf("已删除订阅「%s」%s", name, map[bool]string{true: "（连同它的节点）", false: "（节点保留为手动节点）"}[alsoNodes])
 	a.emit(EventNodes, "")
 	a.emit(EventSubscriptions, "")
-	return a.Save()
+	return nil
 }
 
 // ClearMissingNodes 清理某条订阅里"机场已下架"的节点，返回清理数量。
 func (a *App) ClearMissingNodes(id string) (int, error) {
-	a.mu.RLock()
-	var ids []string
-	for _, n := range a.cfg.Nodes {
-		if n.SubID == id && n.SubMissing {
-			ids = append(ids, n.ID)
-		}
-	}
-	a.mu.RUnlock()
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	if err := a.DeleteNodes(ids); err != nil {
+	result, err := a.clearMissingNodes(id)
+	if err != nil {
 		return 0, err
 	}
-	a.Logf("已清理 %d 个「机场已移除」的订阅节点", len(ids))
-	// 归零记录里的计数
-	a.mu.Lock()
-	if i := a.subIndexLocked(id); i >= 0 {
-		a.cfg.Subscriptions[i].Missing = 0
+	a.finishNodeDeletion(result)
+	if len(result.nodes) > 0 {
+		a.Logf("已清理 %d 个「机场已移除」的订阅节点", len(result.nodes))
+		a.emit(EventSubscriptions, "")
 	}
-	a.mu.Unlock()
-	_ = a.Save()
-	return len(ids), nil
+	return len(result.nodes), nil
 }
 
 // EnableSubscriptionNode 给订阅节点分配本地端口并启动它。
@@ -359,7 +270,10 @@ func (a *App) applyResponseMetaLocked(id string, resp *subscribe.Response, sk su
 	if i < 0 {
 		return
 	}
-	s := &a.cfg.Subscriptions[i]
+	applyResponseMeta(&a.cfg.Subscriptions[i], resp, sk, st)
+}
+
+func applyResponseMeta(s *config.Subscription, resp *subscribe.Response, sk subscribe.Sketch, st MergeStats) {
 	s.LastUpdate = time.Now()
 	s.LastError = ""
 	s.UserInfo = resp.UserInfo

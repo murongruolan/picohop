@@ -55,7 +55,7 @@ test('backend notification dispatch uses a local notify binding and unsubscribes
 test('all create bindings strip source identity but edit bindings preserve it', async () => {
   calls.length = 0
   respond(() => undefined)
-  const node = { id: 'existing', name: 'new', active: true, createdAt: 'old', subId: 'sub', latencyMs: 12, server: '127.0.0.1', port: 1080 }
+  const node = { id: 'existing', name: 'new', active: true, createdAt: 'old', subId: 'sub', latencyMs: 12, server: '127.0.0.1', port: 1080, editToken: 'version', targetGroup: '', confirmUnassign: true }
   await api.addNode(node)
   await api.updateNode(node)
   assert.deepEqual(calls, [
@@ -64,6 +64,21 @@ test('all create bindings strip source identity but edit bindings preserve it', 
   ])
   assert.equal(node.id, 'existing')
   assert.equal(node.active, true)
+})
+
+test('real editor bridge preserves version and transaction metadata, and propagates conflicts', async () => {
+  calls.length = 0
+  const node = { id: 'n', name: 'node', editToken: 'version' }
+  respond(name => name.endsWith('.GetNode') ? node : Promise.reject(new Error('节点配置或归属已变化')))
+  const edit = await api.getNode('n')
+  edit.targetGroup = ''
+  edit.confirmUnassign = true
+  await assert.rejects(api.updateNode(edit), /已变化/)
+  assert.deepEqual(calls, [
+    { name: 'main.API.GetNode', args: ['n'] },
+    { name: 'main.API.UpdateNode', args: [{ id: 'n', name: 'node', editToken: 'version', targetGroup: '', confirmUnassign: true }] },
+  ])
+  assert.equal(edit.name, 'node')
 })
 
 test('editor store deduplicates context requests and can recover after failure', async () => {

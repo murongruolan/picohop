@@ -67,6 +67,12 @@ func needsGlobalNodePortAlloc(s config.Settings, newID string) bool {
 // 起始值同样跟着设置里的 portStart 走（见 ports.Allocator.Next / SuggestPort）。
 func (a *App) EnsureGlobalNodePort(newNodeID string) (int, bool, error) {
 	a.mu.RLock()
+	if newNodeID != "" {
+		if _, err := a.uniqueNodeIndexLocked(newNodeID); err != nil {
+			a.mu.RUnlock()
+			return 0, false, err
+		}
+	}
 	need := needsGlobalNodePortAlloc(a.cfg.Settings, newNodeID)
 	a.mu.RUnlock()
 	if !need {
@@ -209,8 +215,8 @@ func resolveGlobalPortSpec(s config.Settings, lookup func(id string) (config.Nod
 func (a *App) globalPortSpecLocked() globalPortSpec {
 	s := a.cfg.Settings
 	spec := resolveGlobalPortSpec(s, func(id string) (config.Node, bool) {
-		idx := a.cfg.Index(id)
-		if idx < 0 {
+		idx, identityErr := a.uniqueNodeIndexLocked(id)
+		if identityErr != nil || idx < 0 {
 			return config.Node{}, false
 		}
 		return a.cfg.Nodes[idx], true

@@ -421,8 +421,8 @@ func (a *App) tickStats() {
 	// 同一个节点同时有这两个口时，各自算各自的增量，再一起加到该节点头上。
 	for key, srv := range a.statsSourcesLocked() {
 		id := statsSourceNode(key)
-		idx := a.indexOfLocked(id)
-		if idx < 0 {
+		idx, identityErr := a.uniqueNodeIndexLocked(id)
+		if identityErr != nil || idx < 0 {
 			continue
 		}
 		st := srv.Stats()
@@ -552,6 +552,17 @@ func (a *App) persistStats(force bool) {
 // ResetTodayStats 把指定节点（传空表示全部）的今日统计清零。
 func (a *App) ResetTodayStats(ids []string) error {
 	a.mu.Lock()
+	check := ids
+	if len(check) == 0 {
+		check = make([]string, len(a.cfg.Nodes))
+		for i, n := range a.cfg.Nodes {
+			check[i] = n.ID
+		}
+	}
+	if _, err := a.nodeIndexesLocked(check); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	want := map[string]bool{}
 	for _, id := range ids {
 		want[id] = true

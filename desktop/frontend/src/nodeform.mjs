@@ -51,6 +51,7 @@ export function stripRuntimeFields(node) {
 const CREATE_OWNED_FIELDS = [
   'id', 'active', 'createdAt', 'lastUsed', 'statsDay', 'upBytes', 'downBytes',
   'subId', 'subOrder', 'subMissing', 'nameFromSub',
+  'editToken', 'targetGroup', 'confirmUnassign',
 ]
 
 // A new record must not inherit identity or lifecycle state from its source.

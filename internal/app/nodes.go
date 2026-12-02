@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -139,19 +140,31 @@ func (a *App) findDuplicateLocked(n config.Node) (config.Node, bool) {
 //
 // 如果该节点正在运行且关键字段变了，就重启它（保持运行状态）。
 func (a *App) UpdateNode(n config.Node) (config.Node, error) {
+	return a.updateNode(n, nil)
+}
+
+func (a *App) updateNode(n config.Node, edit *NodeEdit) (config.Node, error) {
+	a.saveMu.Lock()
 	a.mu.Lock()
-	idx := a.indexOfLocked(n.ID)
+	unlocked := false
+	unlock := func() { a.mu.Unlock(); a.saveMu.Unlock(); unlocked = true }
+	defer func() {
+		if !unlocked {
+			unlock()
+		}
+	}()
+	idx, err := a.uniqueNodeIndexLocked(n.ID)
+	if err != nil {
+		return config.Node{}, err
+	}
 	if idx < 0 {
-		a.mu.Unlock()
 		return config.Node{}, fmt.Errorf("未找到要更新的节点")
 	}
-	for i := idx + 1; i < len(a.cfg.Nodes); i++ {
-		if a.cfg.Nodes[i].ID == n.ID {
-			a.mu.Unlock()
-			return config.Node{}, fmt.Errorf("节点内部 ID 重复，无法安全编辑；请先备份并修复重复 ID")
-		}
-	}
 	old := a.cfg.Nodes[idx]
+	if edit != nil && edit.EditToken != nodeEditToken(old) || n.SubID != old.SubID {
+		return config.Node{}, fmt.Errorf("节点配置或归属已变化，请保留当前输入并重新打开编辑窗口后重试")
+	}
+	n.SubID, n.SubOrder, n.SubMissing, n.NameFromSub = old.SubID, old.SubOrder, old.SubMissing, old.NameFromSub
 	// 编辑对话框可能把监听地址清空、或送来一个空协议；补默认值是**写路径**的活
 	// （Validate 已改成只读，不会再替我们补，见 config.NormalizeNode）。
 	a.cfg.NormalizeNode(&n)
@@ -188,42 +201,129 @@ func (a *App) UpdateNode(n config.Node) (config.Node, error) {
 	n.TestFailed = old.TestFailed
 	n.TestedAt = old.TestedAt
 	n.TestedAddr = old.TestedAddr
-	a.cfg.Nodes[idx] = n
-	a.mu.Unlock()
+	if edit != nil && edit.TargetGroup != nil {
+		target := strings.TrimSpace(*edit.TargetGroup)
+		if target != "" && a.cfg.FindSubscription(target) == nil {
+			return config.Node{}, fmt.Errorf("目标分组已不存在，请重新选择")
+		}
+		if old.SubID != "" && old.SubID != target {
+			n.SubID, n.SubMissing, n.SubOrder, n.NameFromSub = "", false, 0, ""
+		}
+		if n.SubID == "" {
+			n.Group = target
+		}
+	}
+	if n.ListenPort < 0 || n.ListenPort > 65535 {
+		return config.Node{}, fmt.Errorf("本地端口应为 0-65535")
+	}
+	if fid := n.FrontNodeID(); fid != "" {
+		if _, err := a.uniqueNodeIndexLocked(fid); err != nil {
+			return config.Node{}, err
+		}
+	}
+	if n.ListenPort != 0 && n.ListenPort != old.ListenPort {
+		if owner, used := a.allocatorLocked(n.ID).Project[n.ListenPort]; used {
+			return config.Node{}, fmt.Errorf("本地端口 %d 已被「%s」占用", n.ListenPort, owner)
+		}
+	}
+	networkChanged := a.nodeListenerSpecLocked(old) != a.nodeListenerSpecLocked(n)
+	var stop []string
+	if n.ListenPort == 0 {
+		stop, err = a.deactivationIDsLocked([]string{n.ID})
+		if err != nil {
+			return config.Node{}, err
+		}
+		if edit != nil && !edit.ConfirmUnassign {
+			for _, id := range stop {
+				if a.nodeRunningLocked(id) || id == n.ID && old.Active {
+					return config.Node{}, fmt.Errorf("运行状态已变化，请重新确认停用并置为未分配")
+				}
+			}
+		}
+		n.Active = false
+	}
+	next := *a.cfg
+	next.Nodes = slices.Clone(a.cfg.Nodes)
+	next.Nodes[idx] = copyNode(n)
+	for i := range next.Nodes {
+		if slices.Contains(stop, next.Nodes[i].ID) {
+			next.Nodes[i].Active = false
+		}
+	}
+	if edit != nil && old.SubID != "" && n.SubID == "" {
+		var anchor []config.Node
+		slots := make([]bool, len(a.cfg.Nodes))
+		for i, current := range a.cfg.Nodes {
+			slots[i] = current.ID == n.ID || nodeBelongsInGroup(current, n.Group)
+			if current.ID != n.ID && nodeBelongsInGroup(current, n.Group) {
+				anchor = append(anchor, current)
+			}
+		}
+		next.Nodes = moveNodesInConfig(next.Nodes, slots, []string{n.ID}, anchor, "")
+	}
+	data, err := next.Encode()
+	if err == nil {
+		err = config.WriteAtomic(a.cfgPath, data)
+	}
+	if err != nil {
+		return config.Node{}, err
+	}
+	a.cfg.Nodes = next.Nodes
+	var stopped []*proxy.Server
+	for _, id := range stop {
+		if srv := a.servers[id]; srv != nil {
+			stopped = append(stopped, srv)
+		}
+		delete(a.servers, id)
+		delete(a.errs, id)
+	}
+	unlock()
 
 	a.Logf("已更新节点「%s」", n.Name)
 	a.emit(EventNodes, "")
-	if err := a.Save(); err != nil {
-		return n, err
+	// Stop only the instances detached by this commit, not a newer activation.
+	for _, srv := range stopped {
+		_ = srv.Stop()
+		a.Logf("「%s」已停止，端口 %d 已释放", srv.Name(), srv.ListenPort())
 	}
 
-	// 正在运行就直接重启，让新配置立刻生效
-	if a.serverOf(n.ID) != nil {
+	// Cosmetic edits must not interrupt a running stream.
+	if networkChanged && n.ListenPort != 0 && a.serverOf(n.ID) != nil {
 		if err := a.restartNode(n.ID); err != nil {
 			a.Notify("error", "重启节点失败", fmt.Sprintf("「%s」：%v", n.Name, err))
 		}
 	}
 	// 改的可能就是**全局节点自己**（地址/凭据/前置），全局节点端口那条链路
 	// 必须跟着重建才会用上新配置 —— 它是一条独立链路，节点重启不会顺带刷新它。
-	a.syncGlobalNodePort()
+	if networkChanged {
+		a.syncGlobalNodePort()
+	}
 	// 域名分流的规则表可以指名任意节点：改了这个节点（地址/凭据/前置）之后，
 	// 分流端口上那条出口链路同样要重建才会用上新配置。指纹里含被引用节点的
 	// 配置，所以这一句只在"真的与规则有关"时才动手（见 rulePortDigest）。
-	a.syncRulesPort()
+	if networkChanged {
+		a.syncRulesPort()
+	}
 	return n, nil
 }
 
 // CloneNode 克隆一个节点（新 ID、新端口、名字加"副本"）。
 func (a *App) CloneNode(id string) (config.Node, error) {
 	a.mu.Lock()
-	idx := a.indexOfLocked(id)
+	idx, err := a.uniqueNodeIndexLocked(id)
+	if err != nil {
+		a.mu.Unlock()
+		return config.Node{}, err
+	}
 	if idx < 0 {
 		a.mu.Unlock()
 		return config.Node{}, fmt.Errorf("未找到要克隆的节点")
 	}
 	src := a.cfg.Nodes[idx]
-	dup := src
-	dup.ID = config.NewID()
+	dup := copyNode(src)
+	dup.ID = a.newNodeIDLocked()
+	dup.Group = src.GroupKey()
+	dup.SubID, dup.SubOrder, dup.SubMissing, dup.NameFromSub = "", 0, false, ""
 	dup.Active = false
 	dup.CreatedAt = time.Now()
 	dup.LastUsed = time.Time{}
@@ -233,6 +333,7 @@ func (a *App) CloneNode(id string) (config.Node, error) {
 	// 显示成"失败"（审查 #19 引入的字段，克隆路径同样得跟上）。
 	dup.LatencyAt, dup.SpeedAt = time.Time{}, time.Time{}
 	dup.LatencyFailed, dup.SpeedFailed = false, false
+	dup.TestFailed, dup.TestedAt, dup.TestedAddr = false, time.Time{}, ""
 	dup.UpBytes, dup.DownBytes, dup.StatsDay = 0, 0, config.Today()
 	a.mu.Unlock()
 
@@ -244,9 +345,13 @@ func (a *App) CloneNode(id string) (config.Node, error) {
 	// 名字也留到那一步在锁内最终定 —— 放锁期间另一个克隆可能已经拿走了
 	// 「XX-副本」这个名字。
 	if _, err := a.allocPort("", func(port int) {
+		if a.cfg.Index(dup.ID) >= 0 {
+			dup.ID = a.newNodeIDLocked()
+		}
+		dup.Group = a.normalizeGroupLocked(dup)
 		dup.ListenPort = port
 		dup.Name = a.uniqueNameLocked(src.Name + "-副本")
-		a.cfg.Nodes = append(a.cfg.Nodes, dup)
+		a.cfg.Nodes = append(a.cfg.Nodes, copyNode(dup))
 	}); err != nil {
 		if errors.Is(err, errNoFreePort) {
 			return config.Node{}, fmt.Errorf("本机没有可用的本地端口（已扫到 65535），请先释放一个端口再克隆")
@@ -318,6 +423,14 @@ func (a *App) MoveNodes(ids []string, targetGroup string, beforeID string) error
 
 	a.mu.Lock()
 	// 先全部校验存在性：找到一部分就动手的话，剩下的报错会留下"搬了一半"的配置。
+	checkIDs := slices.Clone(ordered)
+	if beforeID != "" {
+		checkIDs = append(checkIDs, beforeID)
+	}
+	if _, err := a.nodeIndexesLocked(checkIDs); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	for _, id := range ordered {
 		if a.cfg.Index(id) < 0 {
 			a.mu.Unlock()
@@ -681,72 +794,23 @@ func (a *App) DeleteNodes(ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	want := map[string]bool{}
-	for _, id := range ids {
-		want[id] = true
+	result, err := a.deleteNodes(ids)
+	if err != nil {
+		return err
 	}
-
-	// 先停掉正在运行的
-	a.mu.RLock()
-	running := make([]*proxy.Server, 0, len(ids))
-	for _, id := range ids {
-		if s := a.servers[id]; s != nil {
-			running = append(running, s)
-		}
-	}
-	a.mu.RUnlock()
-	for _, s := range running {
-		_ = s.Stop()
-	}
-
-	a.mu.Lock()
-	kept := make([]config.Node, 0, len(a.cfg.Nodes))
-	var names []string
-	for _, n := range a.cfg.Nodes {
-		if want[n.ID] {
-			names = append(names, n.Name)
-			delete(a.servers, n.ID)
-			delete(a.errs, n.ID)
-			delete(a.baseUp, n.ID)
-			delete(a.baseDown, n.ID)
-			// 顺带清掉它的流量历史：不清的话每删一个节点就残留约 86KB
-			delete(a.trafficByNode, n.ID)
-			continue
-		}
-		kept = append(kept, n)
-	}
-	a.cfg.Nodes = kept
-
-	// 修掉指向已删除节点的前置引用
-	var orphans []string
-	for i := range a.cfg.Nodes {
-		fid := a.cfg.Nodes[i].FrontNodeID()
-		if fid != "" && want[fid] {
-			a.cfg.Nodes[i].Front = config.FrontDirect
-			orphans = append(orphans, a.cfg.Nodes[i].Name)
-		}
-	}
-	a.mu.Unlock()
-
-	a.Logf("已删除 %d 个节点：%s", len(names), strings.Join(names, "、"))
-	if len(orphans) > 0 {
-		a.Notify("warning", "前置已被删除", fmt.Sprintf("这些节点的前置已改回「直连」：%s", strings.Join(orphans, "、")))
-	}
-	a.emit(EventNodes, "")
-	// 删掉的如果正是全局节点，它的固定端口必须跟着停 ——
-	// 「该不该监听」的判据里就有"这个节点还在不在"，这里只是把变化告诉状态机。
-	a.syncGlobalNodePort()
-	// 删掉的节点也可能正被某条分流规则指名：那时出口必须停掉，而且这个口要
-	// 进入"规则指向的节点不存在"的如实报错状态（绝不悄悄退回直连）。
-	a.syncRulesPort()
-	return a.Save()
+	a.finishNodeDeletion(result)
+	return nil
 }
 
 // GetNode 按 ID 取出节点副本。
 func (a *App) GetNode(id string) (config.Node, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.cfg.Find(id)
+	idx, err := a.uniqueNodeIndexLocked(id)
+	if err != nil || idx < 0 {
+		return config.Node{}, false
+	}
+	return copyNode(a.cfg.Nodes[idx]), true
 }
 
 // NodeConfigs 返回节点配置副本（顺序与配置一致）。
@@ -756,7 +820,9 @@ func (a *App) NodeConfigs() []config.Node {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	out := make([]config.Node, len(a.cfg.Nodes))
-	copy(out, a.cfg.Nodes)
+	for i, n := range a.cfg.Nodes {
+		out[i] = copyNode(n)
+	}
 	return out
 }
 
@@ -827,7 +893,10 @@ func (a *App) resolveFrontLocked(n config.Node) (config.Front, error) {
 		}
 		return f, nil
 	default:
-		idx := a.cfg.Index(n.FrontNodeID())
+		idx, err := a.uniqueNodeIndexLocked(n.FrontNodeID())
+		if err != nil {
+			return config.Front{}, err
+		}
 		if idx < 0 {
 			return config.Front{}, fmt.Errorf("前置节点不存在，请重新选择前置")
 		}
@@ -871,8 +940,10 @@ func (a *App) PlanActivation(ids []string) (ActivationPlan, error) {
 	defer a.mu.RUnlock()
 
 	byID := map[string]config.Node{}
+	counts := map[string]int{}
 	for _, n := range a.cfg.Nodes {
 		byID[n.ID] = n
+		counts[n.ID]++
 	}
 
 	const (
@@ -893,6 +964,9 @@ func (a *App) PlanActivation(ids []string) (ActivationPlan, error) {
 
 	var visit func(id string, chain []string) error
 	visit = func(id string, chain []string) error {
+		if counts[id] > 1 {
+			return ambiguousNodeID()
+		}
 		switch state[id] {
 		case black:
 			return nil
@@ -1024,25 +1098,15 @@ func (a *App) Deactivate(ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	want := map[string]bool{}
-	for _, id := range ids {
-		want[id] = true
-	}
-
-	// 把"依赖这些节点"的节点找出来，连带一起停
 	a.mu.RLock()
-	for changed := true; changed; {
-		changed = false
-		for _, n := range a.cfg.Nodes {
-			if want[n.ID] {
-				continue
-			}
-			fid := n.FrontNodeID()
-			if fid != "" && want[fid] && a.servers[n.ID] != nil {
-				want[n.ID] = true
-				changed = true
-			}
-		}
+	closure, err := a.deactivationIDsLocked(ids)
+	if err != nil {
+		a.mu.RUnlock()
+		return err
+	}
+	want := make(map[string]bool, len(closure))
+	for _, id := range closure {
+		want[id] = true
 	}
 	dependents := make([]string, 0)
 	names := make([]string, 0)
@@ -1220,7 +1284,11 @@ func (a *App) AutoActivate() {
 
 func (a *App) startNode(id string) error {
 	a.mu.Lock()
-	idx := a.indexOfLocked(id)
+	idx, identityErr := a.uniqueNodeIndexLocked(id)
+	if identityErr != nil {
+		a.mu.Unlock()
+		return identityErr
+	}
 	if idx < 0 {
 		a.mu.Unlock()
 		return fmt.Errorf("节点不存在")

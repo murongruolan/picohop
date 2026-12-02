@@ -579,6 +579,7 @@ async function moveNodesToGroup(target) {
       const full = await api.getNode(n.id)
       // 界面上的"手动节点"那一组用哨兵值表示，落盘要写回空串（见 nodegroup.js）。
       full.group = groupValueToField(target)
+      full.targetGroup = full.group
       await api.updateNode(full)
       done++
     } catch (e) {

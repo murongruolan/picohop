@@ -99,6 +99,22 @@ func TestNonNetworkChangesKeepOpenProxyStreams(t *testing.T) {
 		do   func() error
 	}{
 		{"before", func() error { return nil }},
+		{"rename active node", func() error {
+			n := editForTest(t, a, "primary")
+			n.Name = "Renamed direct"
+			_, err := a.UpdateNodeForEdit(n)
+			return err
+		}},
+		{"remark active node", func() error {
+			n := editForTest(t, a, "primary")
+			n.Remark = "cosmetic only"
+			_, err := a.UpdateNodeForEdit(n)
+			return err
+		}},
+		{"save identical node", func() error {
+			_, err := a.UpdateNodeForEdit(editForTest(t, a, "primary"))
+			return err
+		}},
 		{"switch tab", func() error { return a.SaveBottomPanelPrefs("connections", 260, true) }},
 		{"finish resize", func() error { return a.SaveBottomPanelPrefs("connections", 315, true) }},
 		{"collapse", func() error { return a.SaveBottomPanelPrefs("connections", 315, false) }},

@@ -235,9 +235,10 @@ test('契约：对话框与右键菜单确实用上了这套判据', () => {
   // 那正是最容易分叉的地方（换组的落点见 nodedrag.js 的 nodeGroup*AfterDialogSave）。
   assert.match(dlg, /nodeGroupChangeNeedsExtract/)
   assert.match(dlg, /confirmSubExtraction/)
-  // 【保存路径必须复用拖动那一条】提取真的发生，靠的是 store.moveNodes（= 后端 MoveNodes），
-  // 而不是把 Group 塞进 UpdateNode（那条路会被 normalizeGroupLocked 清掉）。
-  assert.match(dlg, /store\.moveNodes\(\[id\], targetGroup, '', \{ skipExtractConfirm: true \}\)/)
+  // Editing and extraction now share one version-checked backend transaction.
+  assert.match(dlg, /payload\.targetGroup = groupValueToField\(form\.group\)/)
+  assert.doesNotMatch(dlg, /await store\.moveNodes/)
+  assert.doesNotMatch(dlg, /await api\.deactivate/)
 
   const menu = src('../src/components/ContextMenu.vue')
   assert.match(menu, /移到分组/)

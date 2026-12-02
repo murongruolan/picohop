@@ -267,7 +267,7 @@ watch(visible, async (v, _old, onCleanup) => {
   if (!form.transport.network) form.transport.network = 'tcp'
 
   // 新增时给一个默认端口
-  if (!isEdit.value || !form.listenPort) {
+  if (!isEdit.value) {
     try {
       const port = await api.suggestPort(form.id)
       if (epoch !== formEpoch || !visible.value) return
@@ -471,6 +471,7 @@ async function saveForm() {
   // 端口，静默超时）。所以这里拦一次，把下游名字都列出来再让用户决定。
   // 只拦"编辑 + 未分配 + 当前 active"：新增节点还不存在运行态，未运行节点置未分配
   // 本来就是日常操作，不该被打扰。
+  let confirmUnassign = false
   if (isEdit.value && listenPort === PENDING_PORT) {
     const current = (store.nodes || []).find((n) => n.id === form.id) || {}
     const impact = unassignImpact({ node: current, nodes: store.nodes || [] })
@@ -491,25 +492,20 @@ async function saveForm() {
       } catch {
         return // 取消：留在编辑框，一个字段都不写
       }
-      try {
-        await api.deactivate([form.id])
-      } catch (e) {
-        // 停用失败就不该继续保存：否则会出现"配置写着未分配、实际还在跑"的错位
-        notify('error', '停用失败，未保存', String(e?.message || e))
-        return
-      }
+      confirmUnassign = true
     }
   }
 
   // 【发送前先摘掉运行时字段】form 里可能还粘着上一个节点的测速结果（见上面的
   // 复位说明）；即便复位补全了，这里再摘一道，保证"编辑什么时候都不改测试结果"。
   const payload = stripRuntimeFields(JSON.parse(JSON.stringify(form)))
-  // 【分组字段怎么落盘】订阅节点的 Group 由**订阅归属**决定（internal/app 的
-  // normalizeGroupLocked 会把它带回来的值清空），所以：
-  //   - 订阅节点原地不动：交给后端清（保持与改动前完全一样）；
-  //   - 订阅节点换组：这里写目标值，真正的归属变更在下面走 MoveNodes（清 SubID）。
-  // 手动节点直接把 Group 写进去，不需要多一次 IPC。
+  // Editing, ownership changes and confirmed unassign commit together after
+  // the backend checks the edit version. Never stop or move a stale form first.
   payload.group = isSub.value && !extracts ? '' : groupValueToField(form.group)
+  if (isEdit.value) {
+    payload.targetGroup = groupValueToField(form.group)
+    payload.confirmUnassign = confirmUnassign
+  }
   // 校验放在真正要落盘的取值上。
   if (isSub.value && !extracts) {
     // 订阅节点原地不动：分组不受这次保存影响，没什么可校验的
@@ -530,18 +526,8 @@ async function saveForm() {
   if (payload.protocol !== 'wireguard') payload.wireguard = null
 
   try {
-    // 【分组归属为什么不在 UpdateNode 里改】internal/app 的 normalizeGroupLocked 会把
-    // 订阅节点带回来的 Group 清成空（它的归属只能由 SubID 推导）—— 如果只靠 UpdateNode，
-    // 订阅节点换组就是"能选、保存后没反应"的假功能。所以先按原样保存所有字段，
-    // 再让**与拖动同一个** MoveNodes 去改归属（提取：清 SubID、置 Group、复位 SubMissing）。
-    const saved = isEdit.value ? await api.updateNode(payload) : await api.addNode(payload)
-    const id = String(saved?.id || form.id || '')
-    // 只有真的换到别的组才多走这一步：原地不动（选了自己那条订阅）必须是零副作用。
-    if (id && nodeGroupChangeNeedsExtract(form, form.group)) {
-      // skipExtractConfirm：上面已经问过了。这里不能问第二遍（用户会以为要操作两次），
-      // 也不能不问 —— 问的那一次必须发生在**任何写入之前**，否则取消就晚了。
-      await store.moveNodes([id], targetGroup, '', { skipExtractConfirm: true })
-    }
+    if (isEdit.value) await api.updateNode(payload)
+    else await api.addNode(payload)
     // 把结果一并交出去：浮动窗口模式下要靠它告诉 Go"用户确认了"
     ui.closeNodeDialog({ submitted: true, edit: isEdit.value, name: payload.name })
   } catch (e) {

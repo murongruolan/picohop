@@ -21,15 +21,15 @@ type batchSelection struct {
 }
 
 func (a *App) batchSelectionLocked(ids []string) (batchSelection, error) {
-	byID := make(map[string]int, len(a.cfg.Nodes))
-	for i, n := range a.cfg.Nodes {
-		byID[n.ID] = i
+	byID, err := a.nodeIndexesLocked(ids)
+	if err != nil {
+		return batchSelection{}, err
 	}
 	var selected batchSelection
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		i, ok := byID[id]
-		if !ok || id == "" {
+		i := byID[id]
+		if i < 0 || id == "" {
 			return batchSelection{}, fmt.Errorf("所选节点已不存在，请刷新后重新选择")
 		}
 		if !seen[id] {
@@ -147,8 +147,10 @@ func (a *App) batchFrontChoicesLocked(nodes []config.Node) []BatchNodeOption {
 		options = append(options, BatchNodeOption{config.FrontGlobal, "全局前置代理"})
 	}
 	byID := make(map[string]config.Node, len(a.cfg.Nodes))
+	counts := make(map[string]int, len(a.cfg.Nodes))
 	for _, n := range a.cfg.Nodes {
 		byID[n.ID] = n
+		counts[n.ID]++
 	}
 	protocols := make(map[string]config.ProtocolInfo)
 	for _, p := range config.Protocols() {
@@ -171,7 +173,7 @@ func (a *App) batchFrontChoicesLocked(nodes []config.Node) []BatchNodeOption {
 		safe[key] = false
 		n, ok := byID[id]
 		p := protocols[n.Protocol]
-		if !ok || selected[id] || n.ListenPort < 1 || n.ListenPort > 65535 || p.Value == "" ||
+		if !ok || counts[id] != 1 || selected[id] || n.ListenPort < 1 || n.ListenPort > 65535 || p.Value == "" ||
 			udp && !p.SupportsUDP ||
 			running && !a.nodeRunningLocked(id) {
 			return false

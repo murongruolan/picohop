@@ -73,7 +73,7 @@ test('stripRuntimeFields：空值/非对象一律原样返回，不炸', () => {
 })
 
 test('new records strip source identity, ownership and runtime fields without changing input', () => {
-  const owned = ['id', 'active', 'createdAt', 'lastUsed', 'statsDay', 'upBytes', 'downBytes', 'subId', 'subOrder', 'subMissing', 'nameFromSub', ...RUNTIME_TEST_FIELDS]
+  const owned = ['id', 'active', 'createdAt', 'lastUsed', 'statsDay', 'upBytes', 'downBytes', 'subId', 'subOrder', 'subMissing', 'nameFromSub', 'editToken', 'targetGroup', 'confirmUnassign', ...RUNTIME_TEST_FIELDS]
   const source = Object.fromEntries(owned.map(key => [key, 'source-only']))
   Object.assign(source, { name: 'new', server: '127.0.0.1', port: 1080, group: 'manual-group', front: 'front-node', listenPort: 12345 })
   const snapshot = structuredClone(source)
@@ -98,7 +98,7 @@ test('组件接线：复位要删光键，保存要走剥离', () => {
 
 test('后端同向保留：UpdateNode 必须显式保留测试结果族（双层各拦一道）', () => {
   const go = readFileSync(new URL('../../../internal/app/nodes.go', import.meta.url), 'utf8')
-  const i = go.indexOf('func (a *App) UpdateNode')
+  const i = go.indexOf('func (a *App) updateNode')
   assert.ok(i > 0, '找不到 UpdateNode')
   const body = go.slice(i, i + 3000)
   for (const f of ['RealMs', 'SpeedMBps', 'LatencyKind', 'LatencyAt', 'SpeedAt', 'TestFailed', 'TestedAddr']) {
