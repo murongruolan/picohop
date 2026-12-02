@@ -47,3 +47,16 @@ export function stripRuntimeFields(node) {
   for (const key of RUNTIME_TEST_FIELDS) delete out[key]
   return out
 }
+
+const CREATE_OWNED_FIELDS = [
+  'id', 'active', 'createdAt', 'lastUsed', 'statsDay', 'upBytes', 'downBytes',
+  'subId', 'subOrder', 'subMissing', 'nameFromSub',
+]
+
+// A new record must not inherit identity or lifecycle state from its source.
+export function prepareNewNode(node) {
+  const out = stripRuntimeFields(node)
+  if (!out || typeof out !== 'object') return out
+  for (const key of CREATE_OWNED_FIELDS) delete out[key]
+  return out
+}

@@ -33,7 +33,7 @@ import {
 import { confirmSubExtraction, nodeGroupChangeNeedsExtract } from '../../nodedrag'
 // 测试结果一族（realMs / speedMBps / *_At / *Failed…）由测试链路独占写，
 // 编辑表单不许把它们带进 UpdateNode：见 src/nodeform.mjs 的 bug 记录。
-import { stripRuntimeFields } from '../../nodeform.mjs'
+import { prepareNewNode, stripRuntimeFields } from '../../nodeform.mjs'
 
 const store = useStore()
 const ui = useUi()
@@ -248,7 +248,7 @@ watch(visible, async (v, _old, onCleanup) => {
   const src = dlg.value.node
   if (src) {
     // 深拷贝，避免直接改到 store 里的对象
-    const copy = JSON.parse(JSON.stringify(src))
+    const copy = JSON.parse(JSON.stringify(isEdit.value ? src : prepareNewNode(src)))
     Object.assign(form, copy)
     // 补齐可能缺失的嵌套对象
     form.transport = Object.assign(blankForm().transport, copy.transport || {})

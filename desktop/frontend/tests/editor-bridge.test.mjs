@@ -52,6 +52,20 @@ test('backend notification dispatch uses a local notify binding and unsubscribes
   }
 })
 
+test('all create bindings strip source identity but edit bindings preserve it', async () => {
+  calls.length = 0
+  respond(() => undefined)
+  const node = { id: 'existing', name: 'new', active: true, createdAt: 'old', subId: 'sub', latencyMs: 12, server: '127.0.0.1', port: 1080 }
+  await api.addNode(node)
+  await api.updateNode(node)
+  assert.deepEqual(calls, [
+    { name: 'main.API.AddNode', args: [{ name: 'new', server: '127.0.0.1', port: 1080 }] },
+    { name: 'main.API.UpdateNode', args: [node] },
+  ])
+  assert.equal(node.id, 'existing')
+  assert.equal(node.active, true)
+})
+
 test('editor store deduplicates context requests and can recover after failure', async () => {
   setActivePinia(createPinia())
   const store = useStore()

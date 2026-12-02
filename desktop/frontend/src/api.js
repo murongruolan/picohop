@@ -13,6 +13,7 @@
  */
 import { Call, Events } from '@wailsio/runtime'
 import { notify } from './notify'
+import { prepareNewNode } from './nodeform.mjs'
 
 /** 后端服务的全限定名前缀：v3 的格式是 `<包名>.<类型名>.<方法名>`。 */
 const SERVICE = 'main.API'
@@ -141,7 +142,7 @@ export const api = {
   testFront: () => call('TestFront'),
 
   // 节点
-  addNode: (n) => call('AddNode', n),
+  addNode: (n) => call('AddNode', prepareNewNode(n)),
   updateNode: (n) => call('UpdateNode', n),
   getBatchNodeEdit: (ids) => call('GetBatchNodeEdit', ids),
   updateNodesBatch: (ids, changes) => call('UpdateNodesBatch', ids, changes),

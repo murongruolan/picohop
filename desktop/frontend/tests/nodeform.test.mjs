@@ -8,7 +8,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { RUNTIME_TEST_FIELDS, stripRuntimeFields } from '../src/nodeform.mjs'
+import { RUNTIME_TEST_FIELDS, prepareNewNode, stripRuntimeFields } from '../src/nodeform.mjs'
 
 const src = readFileSync(new URL('../src/components/dialogs/NodeDialog.vue', import.meta.url), 'utf8')
 
@@ -70,6 +70,18 @@ test('stripRuntimeFields：空值/非对象一律原样返回，不炸', () => {
   assert.equal(stripRuntimeFields(undefined), undefined)
   assert.equal(stripRuntimeFields('x'), 'x')
   assert.deepEqual(stripRuntimeFields({}), {})
+})
+
+test('new records strip source identity, ownership and runtime fields without changing input', () => {
+  const owned = ['id', 'active', 'createdAt', 'lastUsed', 'statsDay', 'upBytes', 'downBytes', 'subId', 'subOrder', 'subMissing', 'nameFromSub', ...RUNTIME_TEST_FIELDS]
+  const source = Object.fromEntries(owned.map(key => [key, 'source-only']))
+  Object.assign(source, { name: 'new', server: '127.0.0.1', port: 1080, group: 'manual-group', front: 'front-node', listenPort: 12345 })
+  const snapshot = structuredClone(source)
+  const result = prepareNewNode(source)
+  assert.deepEqual(result, { name: 'new', server: '127.0.0.1', port: 1080, group: 'manual-group', front: 'front-node', listenPort: 12345 })
+  assert.deepEqual(source, snapshot)
+  assert.equal(prepareNewNode(null), null)
+  assert.match(code, /isEdit\.value \? src : prepareNewNode\(src\)/)
 })
 
 test('组件接线：复位要删光键，保存要走剥离', () => {

@@ -19,17 +19,18 @@ import (
 // 端口为 0 时自动分配一个空闲端口（规则见 internal/ports）。
 func (a *App) AddNode(n config.Node) (config.Node, error) {
 	a.mu.Lock()
-	// 【归一化必须在这里做，别指望 Validate】校验是读路径、不再回写配置
-	// （见 config.NormalizeNode 与 config.Validate 的注释）。补协议/监听地址/ID
-	// 只能由写入路径显式做，而且必须在下面按 ID 分配端口之前 ——
-	// 端口分配器的 key 就是节点 ID。
+	// A create request may contain a stale edit form. Identity, ownership and
+	// runtime state belong to this new record, never to the caller's source.
+	n.ID = a.newNodeIDLocked()
+	n.Active = false
+	n.CreatedAt, n.LastUsed = time.Now(), time.Time{}
+	n.SubID, n.SubOrder, n.SubMissing, n.NameFromSub = "", 0, false, ""
+	n.StatsDay, n.UpBytes, n.DownBytes = config.Today(), 0, 0
+	n.LatencyKind, n.LatencyMs, n.RealMs, n.SpeedMBps = "", 0, 0, 0
+	n.LatencyAt, n.SpeedAt, n.TestedAt = time.Time{}, time.Time{}, time.Time{}
+	n.LatencyFailed, n.SpeedFailed, n.TestFailed, n.TestedAddr = false, false, false, ""
+	// 校验是只读路径；协议、监听地址等默认值由写入路径显式补齐。
 	a.cfg.NormalizeNode(&n)
-	if n.CreatedAt.IsZero() {
-		n.CreatedAt = time.Now()
-	}
-	if n.StatsDay == "" {
-		n.StatsDay = config.Today()
-	}
 	// 分组归属也要在写入路径上校验并归一化（理由同上面那句：Validate 是只读的
 	// 读路径，不会替我们把非法值挡在配置之外）。新增的节点必然是手动节点
 	// （SubID 为空，订阅节点只由 mergeSubNodes 产生），所以这里一定能设。
@@ -88,7 +89,11 @@ func (a *App) AddNode(n config.Node) (config.Node, error) {
 		//
 		// 【审查 #28】探测（最多 512 次 net.Listen）在 allocPort 里放到锁外做，
 		// 落盘前它会带着最新的占用表复查一次这个端口还没被别人抢走。
-		if _, err := a.allocPort(n.ID, func(port int) {
+		if _, err := a.allocPort("", func(port int) {
+			// Port probing released the lock; recheck identity at commit too.
+			if a.cfg.Index(n.ID) >= 0 {
+				n.ID = a.newNodeIDLocked()
+			}
 			n.ListenPort = port
 			if autoName {
 				n.Name = a.suggestNameLocked(n.Protocol)
@@ -105,6 +110,15 @@ func (a *App) AddNode(n config.Node) (config.Node, error) {
 	a.Logf("已新增节点「%s」（%s，本地端口 %d）", n.Name, config.ProtocolLabel(n.Protocol), n.ListenPort)
 	a.emit(EventNodes, "")
 	return n, a.Save()
+}
+
+func (a *App) newNodeIDLocked() string {
+	for {
+		id := config.NewID()
+		if a.cfg.Index(id) < 0 {
+			return id
+		}
+	}
 }
 
 // findDuplicateLocked 在已持写锁的前提下，找出和 n 是**同一个远端入口**的已有节点。
@@ -130,6 +144,12 @@ func (a *App) UpdateNode(n config.Node) (config.Node, error) {
 	if idx < 0 {
 		a.mu.Unlock()
 		return config.Node{}, fmt.Errorf("未找到要更新的节点")
+	}
+	for i := idx + 1; i < len(a.cfg.Nodes); i++ {
+		if a.cfg.Nodes[i].ID == n.ID {
+			a.mu.Unlock()
+			return config.Node{}, fmt.Errorf("节点内部 ID 重复，无法安全编辑；请先备份并修复重复 ID")
+		}
 	}
 	old := a.cfg.Nodes[idx]
 	// 编辑对话框可能把监听地址清空、或送来一个空协议；补默认值是**写路径**的活

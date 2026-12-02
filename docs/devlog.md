@@ -626,3 +626,25 @@
   - 最终前端 **410/410**、Vite、gofmt、`go vet -unsafeptr=false ./...`、13 个有测试的 Go 包通过；浮窗 lifecycle 的 `-race -test.count=5` 通过。全量 Go 门禁只排除依赖宿主前置端口的实网项 `TestSocksUDPAssociateThroughFront`，改用独立数据目录及落盘测试二进制运行。
   - 本地证据：`.cache/float-go-gate-final.log`、`.cache/float-final-frontend-tests.log`、`.cache/float-final-vite.log`；GUI 报告见 `.cache/batch-gui-69fa09863baf4e84b09e12474755b573/`，旧基线见 `.cache/batch-gui-786570709db04cc3a7e47d714cf55151/`。验收脚本 `.cache/batch-gui-dev-verify.ps1` / `.cache/float-gui-cdp.mjs` 需要临时 QA CDP 构建，最终产物不包含该注入。
   - 正式 GUI/CLI 只构建未启动；最终 Dev 已覆盖为无临时调试入口的构建。在用 `F:\picohop\PicoHop.exe` 仍为 PID 17860、01:43:29 启动，仓库 `data/config.json` SHA256 仍为 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`。
+
+## 3.6 新增节点身份串用修复
+
+### 任务 T3.6：新增后改名不得影响已有节点
+
+- **执行人**：ChatGPT 6.2 Sol
+- **时间**：2026-12-02 23:46（北京时间）
+- **任务需求**：用户手动「添加节点」后，新节点和已有节点联动改名；定位真实原因，修复新增身份边界，不操作正在运行的正式客户端或在线配置。
+- **执行过程**：
+  1. 先只读核对运行文件、配置和相关日志。在用文件仍是旧构建（SHA256 `16572E7D…FE75D2F`），PID 17860、2026-12-01 01:43:29 启动。配置十条节点中有一对 HY2 / SOCKS5 共用 ID，连创建时间和激活标记也相同；日志的新增和后续改名、10823 重启与用户描述吻合。未打印或复制节点凭据到仓库。
+  2. 在独立桌面的旧复用实现上复现：编辑合成 HY2 → 原生关闭窗口 → 点添加 → 表单仍带旧 ID → 改成 SOCKS5 保存 → 两条同 ID；再编辑新增行，`GetNode/UpdateNode` 按 ID 命中第一条，实际改了原节点。根因是原生关闭只隐藏，前端 `open` 仍为 true，后续 true → true 不触发表单初始化；后端新增又信任输入 ID。
+  3. T3.5 的销毁重建已去掉窗口复用路径，本轮再在两端加身份边界：新增初值和统一 `api.addNode` 发送前剥离 ID、生命周期、订阅归属及统计；后端 `AddNode` 无条件生成独立 ID，锁内验唯一，自动分配端口不排除任何旧节点，端口探测后的提交点再校核 ID。
+  4. 后端独立重置新增的激活、创建时间、最近使用、测速、流量和订阅来源，不靠前端自觉。遇到既有重复 ID，`UpdateNode` 明确拒绝编辑，不再静默改第一条；不会擅自改号或猜测前置、全局节点及规则引用。
+- **踩过的坑**：
+  1. 不能只修名称字段，也不能只随机一个新本地端口；真正作为索引的是内部 ID。不能把新增收到的旧 `Active=true` 和创建时间当成可信输入。
+  2. UI 验收第一次等待原生关闭请求返回，但新实现已销毁该 WebView，CDP 上下文随之消失；改为先返回、再触发关闭，并以 target 真正消失为判据。该处只改验收脚本。
+- **备注**：
+  - 关联提交：`fix(node): 新增节点隔离身份并阻止重复 ID 误更新`（COMMIT_HISTORY 第 111 条）。
+  - 新增 Go 用例修前全红，修后连续 20 轮、race 连续 10 轮通过，覆盖显式/自动端口、同一输入 ID 的 12 路并发创建、重命名独立、持久化，以及既有歧义 ID 编辑不写内存/磁盘。前端新增真实桥接和纯函数回归，总计 **412/412**；Vite、gofmt、go vet 和 13 个 Go 测试包通过，仅排除依赖宿主前置的实网项 `TestSocksUDPAssociateThroughFront`。
+  - 隔离 GUI 双向实证：旧版报告 `.cache/batch-gui-4041313bf52e412cbeac43e5a40d7547/node-id-report.json` 有重复且改到原节点；新版 `.cache/batch-gui-a0cd526a80484e5b874acc3f58d35219/node-id-report.json` 新增表单为空、新 ID 唯一且未激活，改名后原节点仍保持原名。脚本为 `.cache/node-id-gui.mjs`；测试日志 `.cache/node-id-{gui-before,gui-after,frontend-tests,go-gate,vite,build}.log`。
+  - 正式 GUI/CLI 与 Dev 已重编，最终产物不含临时 CDP 注入；未启动或替换正式版。仓库配置 SHA256 仍为 `E670B85E…C1F31`，在用 PID 与启动时间未变。
+  - **未在线修复现有重复数据**。换新版不会自动拆开这对 ID；需先备份，再确认保留旧 HY2 身份及相关引用，仅给新增记录独立身份并清理继承状态。正式客户端仍会周期写盘，不能直接在线改文件；修复前避免对这对节点做编辑、批量或删除操作。
