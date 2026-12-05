@@ -19,5 +19,7 @@ export function parseEditorPayload(raw) {
   if (!['add', 'edit'].includes(mode) || (mode === 'edit' && !payload.node?.id)) {
     throw new Error('编辑节点数据已失效，请重新打开')
   }
-  return { mode, node: payload.node || null }
+  const navigation = Array.isArray(payload.navigation)
+    ? [...new Set(payload.navigation.filter(id => typeof id === 'string' && id))] : []
+  return { mode, node: payload.node || null, navigation }
 }

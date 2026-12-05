@@ -39,9 +39,20 @@ type floatSessions struct {
 	current *floatSession
 	next    uint64
 	closed  bool
+	last    floatBounds
 }
 
-var floatSizes = map[string][2]int{"node": {820, 680}}
+var floatSizes = map[string][2]int{"node": {1060, 720}}
+
+type floatBounds struct{ x, y, width, height int }
+
+func clampFloatBounds(b, area floatBounds) floatBounds {
+	b.width = min(max(560, b.width), area.width)
+	b.height = min(max(360, b.height), area.height)
+	b.x = max(area.x, min(b.x, area.x+area.width-b.width))
+	b.y = max(area.y, min(b.y, area.y+area.height-b.height))
+	return b
+}
 
 // Take the session lock on the UI thread, never while waiting for that thread.
 // Wails also invokes ServiceShutdown there; the opposite order can deadlock
@@ -119,11 +130,11 @@ func (a *API) OpenFloatDialog(kind, payloadJSON, devOpen string) (string, error)
 		if s.closing.Load() {
 			return
 		}
-		x, y := a.floatPosition(size[0], size[1])
+		b := a.floatGeometry(size[0], size[1])
 		win := a.wapp.Window.NewWithOptions(application.WebviewWindowOptions{
 			Name: "float-" + kind + "-" + s.id, Title: mainWindowTitle + " · 添加 / 编辑节点",
-			Width: size[0], Height: size[1], MinWidth: 560, MinHeight: 360,
-			Hidden: true, Frameless: true, InitialPosition: application.WindowXY, X: x, Y: y,
+			Width: b.width, Height: b.height, MinWidth: 560, MinHeight: 360,
+			Hidden: true, Frameless: true, InitialPosition: application.WindowXY, X: b.x, Y: b.y,
 			BackgroundColour: application.NewRGB(20, 22, 28),
 			URL:              floatURL(kind, s.id, devOpen),
 			Windows: application.WindowsWindow{
@@ -244,9 +255,16 @@ func (a *API) SetFloatSaving(id string, saving bool) error {
 
 func (a *API) cancelFloat(s *floatSession) {
 	a.withFloat(s, func() {
-		if !s.saving {
-			a.finishFloatLocked(s, "", nil)
+		if s.saving || s.closing.Load() {
+			return
 		}
+		if s.ready {
+			// Ask the live form, not an asynchronously cached dirty bit. This also
+			// covers Alt+F4 immediately after typing. App shutdown bypasses it.
+			a.Emit("cp:floatCloseRequested", s.id)
+			return
+		}
+		a.finishFloatLocked(s, "", nil)
 	})
 }
 
@@ -282,6 +300,15 @@ func (a *API) finishFloatLocked(s *floatSession, result string, err error) {
 		s.timer.Stop()
 	}
 	if s.window != nil {
+		if s.ready {
+			x, y := s.window.Position()
+			w, h := s.window.Size()
+			if w >= 560 && h >= 360 {
+				a.floats.mu.Lock()
+				a.floats.last = floatBounds{x, y, w, h}
+				a.floats.mu.Unlock()
+			}
+		}
 		// Hide the populated form before releasing its controller, avoiding a
 		// blank last frame. Never terminate shared WebView browser processes.
 		s.window.Hide()
@@ -314,7 +341,8 @@ func floatURL(kind, id, devOpen string) string {
 	return "/?" + q.Encode()
 }
 
-func (a *API) floatPosition(w, h int) (int, int) {
+// Geometry is session-local UI state; no node data or config writes are involved.
+func (a *API) floatGeometry(w, h int) floatBounds {
 	x, y := 240, 180
 	if a.mainWin != nil {
 		mx, my := a.mainWin.Position()
@@ -325,17 +353,29 @@ func (a *API) floatPosition(w, h int) (int, int) {
 			x, y = mx+80, my+60
 		}
 	}
+	a.floats.mu.Lock()
+	b := a.floats.last
+	a.floats.mu.Unlock()
+	if b.width == 0 {
+		b = floatBounds{x, y, w, h}
+	}
 	if a.wapp == nil {
-		return x, y
+		return b
 	}
 	s := a.wapp.Screen.GetPrimary()
+	for _, screen := range a.wapp.Screen.GetAll() {
+		wa := screen.WorkArea
+		cx, cy := b.x+b.width/2, b.y+b.height/2
+		if cx >= wa.X && cx < wa.X+wa.Width && cy >= wa.Y && cy < wa.Y+wa.Height {
+			s = screen
+			break
+		}
+	}
 	if s == nil || s.WorkArea.Width <= 0 || s.WorkArea.Height <= 0 {
-		return x, y
+		return b
 	}
 	wa := s.WorkArea
-	x = max(wa.X+12, min(x, wa.X+wa.Width-w-12))
-	y = max(wa.Y+12, min(y, wa.Y+wa.Height-h-12))
-	return x, y
+	return clampFloatBounds(b, floatBounds{wa.X, wa.Y, wa.Width, wa.Height})
 }
 
 func (a *API) FloatWindowBounds() map[string]int {

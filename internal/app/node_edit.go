@@ -36,6 +36,12 @@ func nodeEditToken(n config.Node) string {
 	return hex.EncodeToString(hash[:])
 }
 
+// NodeEditSnapshot versions the committed value, not a possibly newer second read.
+func NodeEditSnapshot(n config.Node) NodeEdit {
+	n = copyNode(n)
+	return NodeEdit{Node: n, EditToken: nodeEditToken(n)}
+}
+
 func (a *App) GetNodeForEdit(id string) (NodeEdit, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -46,8 +52,7 @@ func (a *App) GetNodeForEdit(id string) (NodeEdit, error) {
 	if idx < 0 {
 		return NodeEdit{}, fmt.Errorf("未找到该节点")
 	}
-	n := copyNode(a.cfg.Nodes[idx])
-	return NodeEdit{Node: n, EditToken: nodeEditToken(n)}, nil
+	return NodeEditSnapshot(a.cfg.Nodes[idx]), nil
 }
 
 func (a *App) UpdateNodeForEdit(edit NodeEdit) (config.Node, error) {

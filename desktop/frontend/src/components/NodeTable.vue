@@ -40,6 +40,7 @@ import {
 import { isColumnDragStart } from '../columndrag'
 import { headerMinWidth, fitPinnedColumnWidths } from '../columnfit'
 import { SORTABLE_KEYS, activeSort, nextSortState, sortRows } from '../nodesort'
+import { editorNodeIds } from '../editorflow.mjs'
 import {
   canDragRows,
   isNodeDragStart,
@@ -990,6 +991,10 @@ const rows = computed(() =>
       })
     : store.tableRows,
 )
+
+watch(() => editorNodeIds(rows.value), ids => {
+  if (ids.join('\0') !== ui.nodeEditorOrder.join('\0')) ui.nodeEditorOrder = ids
+}, { immediate: true })
 
 /**
  * 列头点击后由 Element Plus 告知"排哪列、往哪边"。

@@ -138,9 +138,10 @@ export function useActions() {
 
   async function editNode(node) {
     if (!node) return
+    const navigation = [...ui.nodeEditorOrder]
     try {
       const full = await api.getNode(node.id)
-      await openNodeDialogFloating({ mode: 'edit', node: full })
+      await openNodeDialogFloating({ mode: 'edit', node: full, navigation })
     } catch (e) {
       fail('读取节点失败', e)
     }

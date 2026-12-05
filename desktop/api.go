@@ -745,16 +745,16 @@ func (a *API) AddNode(n config.Node) (config.Node, error) {
 }
 
 // UpdateNode 更新节点。
-func (a *API) UpdateNode(n app.NodeEdit) (config.Node, error) {
+func (a *API) UpdateNode(n app.NodeEdit) (app.NodeEdit, error) {
 	if a.app == nil {
-		return config.Node{}, fmt.Errorf("应用尚未就绪")
+		return app.NodeEdit{}, fmt.Errorf("应用尚未就绪")
 	}
 	out, err := a.app.UpdateNodeForEdit(n)
 	if err != nil {
-		return config.Node{}, err
+		return app.NodeEdit{}, err
 	}
 	a.app.Notify("success", "已保存节点", "「"+out.Name+"」")
-	return out, nil
+	return app.NodeEditSnapshot(out), nil
 }
 
 // MoveNodes 调整节点的顺序与分组归属（界面上的"拖拽排序 + 拖到别的分组"）。

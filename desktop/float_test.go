@@ -25,6 +25,8 @@ func (w *testFloatWindow) Show() application.Window { w.calls = append(w.calls, 
 func (w *testFloatWindow) Focus()                   { w.calls = append(w.calls, "focus") }
 func (w *testFloatWindow) Hide() application.Window { w.calls = append(w.calls, "hide"); return w }
 func (w *testFloatWindow) Close()                   { w.calls = append(w.calls, "close") }
+func (w *testFloatWindow) Position() (int, int)     { return 40, 60 }
+func (w *testFloatWindow) Size() (int, int)         { return 960, 720 }
 
 func newTestFloat(t *testing.T, a *API) (*floatSession, *testFloatWindow) {
 	t.Helper()
@@ -144,7 +146,31 @@ func TestFloatNativeCloseDoesNotInterruptSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.cancelFloat(s)
+	if s.closing.Load() {
+		t.Fatal("ready native close bypassed the live form's discard guard")
+	}
+	if err := a.SubmitFloatDialog(s.id, ""); err != nil {
+		t.Fatal(err)
+	}
 	floatResultForTest(t, s)
+}
+
+func TestFloatGeometryRemembersOnlyUIAndClampsToWorkArea(t *testing.T) {
+	a := &API{}
+	s, _ := newTestFloat(t, a)
+	if err := a.ReadyFloatDialog(s.id); err != nil {
+		t.Fatal(err)
+	}
+	a.completeFloat(s, "", nil)
+	if got := a.floatGeometry(1060, 720); got != (floatBounds{40, 60, 960, 720}) {
+		t.Fatalf("not remembered: %+v", got)
+	}
+	for _, area := range []floatBounds{{0, 0, 1920, 1040}, {-1920, -300, 1920, 1080}, {0, 0, 800, 600}} {
+		got := clampFloatBounds(floatBounds{99999, -99999, 3000, 2000}, area)
+		if got.x < area.x || got.y < area.y || got.x+got.width > area.x+area.width || got.y+got.height > area.y+area.height {
+			t.Fatalf("offscreen: %+v in %+v", got, area)
+		}
+	}
 }
 
 func TestFloatConcurrentReadyTimeoutSubmit(t *testing.T) {

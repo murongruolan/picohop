@@ -18,7 +18,7 @@ test('editor bootstrap updates only required context, not full settings', () => 
 })
 
 test('editor payload rejects invalid or stale edit data', () => {
-  assert.deepEqual(parseEditorPayload('{}'), { mode: 'add', node: null })
+  assert.deepEqual(parseEditorPayload('{}'), { mode: 'add', node: null, navigation: [] })
   assert.equal(parseEditorPayload('{"mode":"edit","node":{"id":"a"}}').node.id, 'a')
   for (const raw of ['null', '[]', 'broken', '{"mode":"other"}', '{"mode":"edit"}']) assert.throws(() => parseEditorPayload(raw))
 })
@@ -26,7 +26,7 @@ test('editor payload rejects invalid or stale edit data', () => {
 test('editor root does not mount main components or subscribe to traffic refresh', () => {
   const root = readFileSync(new URL('../src/FloatApp.vue', import.meta.url), 'utf8')
   assert.doesNotMatch(root, /NodeTable|BottomPanel|store\.init\(|bindEvents\(|onEvent\(['"]stats/)
-  assert.match(root, /<NodeDialog @ready="formReady"/)
+  assert.match(root, /<NodeDialog ref="editor" @ready="formReady"/)
   assert.match(root, /api\.readyFloatDialog\(session\)/)
   assert.match(root, /api\.submitFloatDialog\([^\n]*session\)/)
   assert.match(root, /pagehide/)

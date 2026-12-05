@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, onErrorCaptured, onMounted } from 'vue'
+import { onBeforeUnmount, onErrorCaptured, onMounted, ref } from 'vue'
 import { ElConfigProvider } from 'element-plus/es/components/config-provider/index'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import NodeDialog from './components/dialogs/NodeDialog.vue'
@@ -11,6 +11,7 @@ import { parseEditorPayload } from './floateditor.mjs'
 
 const store = useStore()
 const ui = useUi()
+const editor = ref(null)
 const params = new URLSearchParams(location.search)
 const session = params.get('session') || ''
 ui.floatMode = true
@@ -111,11 +112,14 @@ onMounted(async () => {
     if (!session || params.get('float') !== 'node') throw new Error('编辑窗口会话无效')
     // Configuration changes matter here; one-second traffic events do not.
     offs.push(onEvent('nodes', changed), onEvent('subscriptions', changed))
+    offs.push(onEvent('floatCloseRequested', id => {
+      if (!disposed && String(id) === session) editor.value?.requestClose()
+    }))
     const context = await refreshContext()
     if (disposed) return
     applyTheme()
     const payload = parseEditorPayload(context.payload)
-    ui.openNodeDialog(payload.mode, payload.node)
+    ui.openNodeDialog(payload.mode, payload.node, payload.navigation)
     media.addEventListener('change', applyTheme)
   } catch (error) {
     fail(error)
@@ -141,7 +145,7 @@ onErrorCaptured((error) => {
 
 <template>
   <ElConfigProvider :locale="zhCn" size="small" :z-index="2000">
-    <NodeDialog @ready="formReady" />
+    <NodeDialog ref="editor" @ready="formReady" />
     <Notifications />
   </ElConfigProvider>
 </template>

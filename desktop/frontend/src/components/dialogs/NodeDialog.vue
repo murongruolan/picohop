@@ -2,12 +2,10 @@
 /**
  * 添加 / 编辑节点。
  *
- * 布局上有一条刻意的顺序：**本地代理端口放在最前面**（紧跟别名）。
- * 原因是绝大多数节点的协议参数一次填好就再也不动了，
- * 而端口是天天要看的 —— 用户改端口时不该先滚过一整屏协议配置。
+ * 本地管理与远端参数分栏，窄窗回单栏；复用同一表单时必须完整复位。
  */
-import { computed, nextTick, reactive, ref, watch } from 'vue'
-import { CopyDocument, Key, MagicStick, Refresh } from '@element-plus/icons-vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { ArrowLeft, ArrowRight, CopyDocument, Key, MagicStick } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { useStore } from '../../store'
 import { useUi } from '../../ui'
@@ -34,6 +32,7 @@ import { confirmSubExtraction, nodeGroupChangeNeedsExtract } from '../../nodedra
 // 测试结果一族（realMs / speedMBps / *_At / *Failed…）由测试链路独占写，
 // 编辑表单不许把它们带进 UpdateNode：见 src/nodeform.mjs 的 bug 记录。
 import { prepareNewNode, stripRuntimeFields } from '../../nodeform.mjs'
+import { editorFingerprint, navigationIds, validateEditor } from '../../editorflow.mjs'
 
 const store = useStore()
 const ui = useUi()
@@ -47,7 +46,7 @@ const meta = computed(() => store.meta || {})
 const visible = computed({
   get: () => dlg.value.open,
   set: (v) => {
-    if (!v && !saving.value) ui.closeNodeDialog()
+    if (!v) requestClose()
   },
 })
 
@@ -118,8 +117,30 @@ const advanced = ref([])
 const portStatus = ref(null)
 const portError = ref('')
 const saving = ref(false)
+const initializing = ref(false)
+const navigating = ref(false)
+const confirming = ref(false)
+const errors = ref({})
+const saveError = ref('')
+const baseline = ref('')
+const formRef = ref(null)
+const formRules = Object.fromEntries([
+  ['name', '请填写别名'], ['server', '请填写服务器地址'], ['port', '请填写远程端口'],
+  ['uuid', '请填写 UUID'], ['password', '请填写密码'], ['method', '请选择加密方法'],
+  ['wireguard.privateKey', '请填写本端私钥'], ['wireguard.peerPublicKey', '请填写对端公钥'],
+  ['wireguard.address', '请填写隧道地址'],
+].map(([key, message]) => [key, [{ required: true, message, trigger: 'blur' }]]))
+const dirty = computed(() => !initializing.value && baseline.value !== editorFingerprint(form))
+const busy = computed(() => saving.value || initializing.value || navigating.value || confirming.value)
+const navigation = computed(() => navigationIds(dlg.value.navigation, store.nodes))
+const currentIndex = computed(() => navigation.value.indexOf(form.id))
+const previousId = computed(() => navigation.value[currentIndex.value - 1] || '')
+const nextId = computed(() => currentIndex.value < 0 ? '' : navigation.value[currentIndex.value + 1] || '')
+let submitted = false
 let formEpoch = 0
 let portCheck = 0
+let randomRequest = 0
+let keyRequest = 0
 
 /** 当前协议的元信息，决定显示哪些字段。 */
 const pinfo = computed(
@@ -229,11 +250,19 @@ function wouldCycle(candidateId) {
 // ---------------------------------------------------------------------------
 // 打开时初始化
 // ---------------------------------------------------------------------------
-watch(visible, async (v, _old, onCleanup) => {
-  const epoch = ++formEpoch
-  ++portCheck
+watch([visible, () => dlg.value.node], async ([v], _old, onCleanup) => {
   onCleanup(() => { ++formEpoch; ++portCheck })
   if (!v) return
+  submitted = false
+  await initializeForm(dlg.value.node, true)
+})
+
+async function initializeForm(src, suggest = false) {
+  const epoch = ++formEpoch
+  ++portCheck
+  initializing.value = true
+  errors.value = {}
+  saveError.value = ''
   // 【为什么要先删光再赋 blankForm】`Object.assign(form, blankForm())` 只覆盖
   // blankForm 里有的键；上一个节点带进来、blankForm 里没有的键（realMs / speedMBps
   // 这类运行时字段）会**留在表单上**，保存时被深拷贝回传，于是把上一颗节点的
@@ -245,7 +274,6 @@ watch(visible, async (v, _old, onCleanup) => {
   portError.value = ''
   advanced.value = []
 
-  const src = dlg.value.node
   if (src) {
     // 深拷贝，避免直接改到 store 里的对象
     const copy = JSON.parse(JSON.stringify(isEdit.value ? src : prepareNewNode(src)))
@@ -265,27 +293,38 @@ watch(visible, async (v, _old, onCleanup) => {
     form.group = groupValueToField(nodeGroupKey(copy))
   }
   if (!form.transport.network) form.transport.network = 'tcp'
+  if (pinfo.value.tlsRequired || (!src && pinfo.value.tlsDefault)) form.tls.enabled = true
+  if (!src) form.port = pinfo.value.defaultPort || 0
+  if (form.listenUsername || form.listenPassword) advanced.value = ['adv']
 
   // 新增时给一个默认端口
-  if (!isEdit.value) {
+  if (!isEdit.value && suggest) {
+    const originalPort = form.listenPort
     try {
       const port = await api.suggestPort(form.id)
       if (epoch !== formEpoch || !visible.value) return
-      form.listenPort = port
-      await checkPort()
+      if (form.listenPort === originalPort) form.listenPort = port
     } catch {
       if (epoch !== formEpoch || !visible.value) return
-      form.listenPort = store.meta?.defaultPortStart || 10810
+      form.listenPort = 0
     }
   }
   await nextTick()
-  if (epoch === formEpoch && visible.value) emit('ready')
-})
+  if (epoch === formEpoch && visible.value) {
+    formRef.value?.clearValidate()
+    baseline.value = editorFingerprint(form)
+    initializing.value = false
+    emit('ready')
+  }
+}
+
+onBeforeUnmount(() => { ++formEpoch; ++portCheck; ++randomRequest; ++keyRequest })
 
 // 切换协议时补默认值（例如把 TLS 默认打开），不去覆盖用户已经填的内容
 watch(
   () => form.protocol,
   (p) => {
+    if (initializing.value) return
     const info = (meta.value.protocols || []).find((x) => x.value === p)
     if (!info) return
     if (info.tlsRequired || (info.tlsDefault && !form.tls.enabled && !form.server)) {
@@ -347,12 +386,17 @@ const portPending = computed(() => isPendingPort(form.listenPort))
  * 前端只在确认空闲之后才覆盖输入框。
  */
 async function randomPort() {
+  const epoch = formEpoch
+  const request = ++randomRequest
+  const originalPort = form.listenPort
   portError.value = ''
   try {
     const p = await api.randomPort(form.id)
+    if (epoch !== formEpoch || request !== randomRequest || originalPort !== form.listenPort || !visible.value) return
     form.listenPort = p
     await checkPort()
   } catch (e) {
+    if (epoch !== formEpoch || request !== randomRequest || !visible.value) return
     const msg = String(e?.message || e)
     portError.value = msg
     notify('warning', '随机端口失败', msg)
@@ -363,8 +407,12 @@ async function randomPort() {
 // WireGuard 密钥
 // ---------------------------------------------------------------------------
 async function genKeys() {
+  const epoch = formEpoch
+  const request = ++keyRequest
+  const originalKey = form.wireguard.privateKey
   try {
     const k = await api.genWireGuardKey()
+    if (epoch !== formEpoch || request !== keyRequest || form.protocol !== 'wireguard' || originalKey !== form.wireguard.privateKey || !visible.value) return
     form.wireguard.privateKey = k.privateKey || ''
     form.wireguard.peerPublicKey = form.wireguard.peerPublicKey || ''
     // 公钥是要交给服务端登记的公开信息，不是凭据，所以照旧走普通复制、不安排清理；
@@ -376,6 +424,7 @@ async function genKeys() {
       `本端公钥已复制到剪贴板，交给服务端登记：${k.publicKey}`,
     )
   } catch (e) {
+    if (epoch !== formEpoch || request !== keyRequest || !visible.value) return
     notify('error', '生成失败', String(e?.message || e))
   }
 }
@@ -394,54 +443,110 @@ async function copyText(t, label) {
 // ---------------------------------------------------------------------------
 // 保存
 // ---------------------------------------------------------------------------
-function requestClose(done) {
-  if (saving.value) return
-  if (!ui.floatMode && typeof done === 'function') done()
-  else ui.closeNodeDialog()
+async function allowDiscard(action) {
+  if (!dirty.value) return true
+  confirming.value = true
+  try {
+    await ElMessageBox.confirm(`「${form.name || '新节点'}」有未保存的修改，${action}将丢弃这些修改。`, '尚未保存', {
+      type: 'warning', confirmButtonText: '丢弃修改', cancelButtonText: '继续编辑', appendTo: 'body',
+      closeOnClickModal: false,
+    })
+    return true
+  } catch {
+    return false
+  } finally {
+    confirming.value = false
+  }
 }
 
-async function save() {
+async function requestClose() {
+  if (busy.value) return
+  if (await allowDiscard('关闭')) ui.closeNodeDialog({ submitted })
+}
+defineExpose({ requestClose })
+
+async function navigateTo(id) {
+  if (!id || busy.value) return
+  navigating.value = true
+  try {
+    if (!await allowDiscard('切换节点')) return
+    // Fetch before resetting: a deleted/ambiguous target must not erase inputs.
+    const node = await api.getNode(id)
+    if (node?.id !== id) throw new Error('目标节点已失效')
+    await initializeForm(node)
+  } catch (e) {
+    notify('error', '切换节点失败', String(e?.message || e))
+  } finally {
+    navigating.value = false
+  }
+}
+
+async function showErrors(value) {
+  errors.value = value
+  await nextTick()
+  const first = formRef.value?.$el.querySelector('.is-error')
+  first?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+}
+
+async function save(intent = 'close') {
   if (saving.value) return
+  if (busy.value) return
   saving.value = true
+  saveError.value = ''
+  let committed = false
   try {
     if (ui.floatMode) {
       await api.setFloatSaving(store.editorSession, true)
       await store.refreshEditorContext()
     }
-    await saveForm()
+    const saved = await saveForm()
+    if (!saved) return
+    committed = true
+    submitted = true
+    if (intent === 'close') {
+      ui.closeNodeDialog({ submitted, edit: isEdit.value, name: saved.name })
+    } else if (isEdit.value) {
+      await initializeForm(saved)
+      notify('success', '已应用修改', '可以继续编辑，或切换到其它节点')
+    } else {
+      // Never derive a new form from the saved record: identity and credentials
+      // must not leak across repeated creation in the same window.
+      await initializeForm(null, true)
+      notify('success', '已添加节点', `「${saved.name}」已保存，可以继续添加`)
+    }
   } catch (e) {
-    notify('error', '保存失败', String(e?.message || e))
+    saveError.value = String(e?.message || e)
+    if (committed) saveError.value = `节点已保存，但表单更新失败，请关闭后重新打开：${saveError.value}`
+    if (/本地端口/.test(saveError.value)) await showErrors({ listenPort: saveError.value })
+    else if (/目标分组/.test(saveError.value)) await showErrors({ group: saveError.value })
+    notify('error', committed ? '节点已保存，表单更新失败' : isEdit.value ? '保存失败' : '添加失败', saveError.value)
   } finally {
     if (ui.floatMode) await api.setFloatSaving(store.editorSession, false).catch(() => {})
     saving.value = false
+    await nextTick()
+    formRef.value?.$el.querySelector('.is-error input,.is-error button,.is-error [tabindex="0"]')?.focus({ preventScroll: true })
   }
 }
 
 async function saveForm() {
-  // 轻量前端校验，真正的校验以后端为准（那里有完整的协议规则）
-  if (!form.name.trim()) {
-    notify('warning', '请填写别名', '别名用于在列表里区分节点')
+  const invalid = validateEditor(form, pinfo.value)
+  if (Object.keys(invalid).length) {
+    await showErrors(invalid)
     return
   }
-  if (!form.server.trim()) {
-    notify('warning', '请填写服务器地址', '')
-    return
-  }
-  if (!(Number(form.port) >= 1 && Number(form.port) <= 65535)) {
-    notify('warning', '远程端口不合法', '应在 1-65535 之间')
-    return
-  }
+  errors.value = {}
   // 本地端口：未分配（留空 / 0）是合法终态，只有真正分配了才校验范围与占用。
   const listenPort = listenPortValue(form.listenPort)
   const rangeErr = portRangeError(listenPort)
   if (rangeErr) {
-    notify('warning', '本地端口不合法', rangeErr)
+    await showErrors({ listenPort: rangeErr })
     return
   }
   if (listenPort !== PENDING_PORT) {
+    await checkPort()
     const st = portStatus.value
-    if (st && !st.free) {
-      notify('warning', '本地端口被占用', st.message || '')
+    if (portError.value || (st && !st.free)) {
+      await showErrors({ listenPort: portError.value || st.message || '本地端口被占用' })
       return
     }
   }
@@ -512,7 +617,7 @@ async function saveForm() {
   } else {
     const err = validateGroupChoice(payload.group || MANUAL_GROUP_ID, groupOptions.value)
     if (err) {
-      notify('warning', '分组不可用', err)
+      await showErrors({ group: err })
       return
     }
   }
@@ -525,14 +630,7 @@ async function saveForm() {
   payload.wireguard.mtu = Number(payload.wireguard.mtu) || 0
   if (payload.protocol !== 'wireguard') payload.wireguard = null
 
-  try {
-    if (isEdit.value) await api.updateNode(payload)
-    else await api.addNode(payload)
-    // 把结果一并交出去：浮动窗口模式下要靠它告诉 Go"用户确认了"
-    ui.closeNodeDialog({ submitted: true, edit: isEdit.value, name: payload.name })
-  } catch (e) {
-    notify('error', isEdit.value ? '保存失败' : '添加失败', String(e?.message || e))
-  }
+  return isEdit.value ? await api.updateNode(payload) : await api.addNode(payload)
 }
 
 
@@ -551,23 +649,34 @@ const flowOptions = [
 <template>
   <el-dialog
     v-model="visible"
-    class="cp-dialog"
+    class="cp-dialog cp-node-dialog"
     :title="isEdit ? '编辑节点' : '添加节点'"
-    width="760px"
+    width="1060px"
     top="4vh"
     :draggable="!ui.floatMode"
     :close-on-click-modal="false"
     :before-close="requestClose"
-    :close-on-press-escape="!saving"
-    :show-close="!saving"
+    :close-on-press-escape="!busy"
+    :show-close="!busy"
     append-to-body
   >
-    <el-form class="cp-form" label-width="104px" label-position="right" :disabled="saving" @submit.prevent>
-      <div class="cp-section">基本信息</div>
+    <div class="cp-editor-toolbar">
+      <span class="cp-editor-name" :title="form.name">{{ form.name || '新节点' }}</span>
+      <span class="cp-editor-state" role="status">{{ saving ? '正在保存…' : dirty ? '有未保存的修改' : '未修改' }}</span>
+      <div v-if="isEdit && navigation.length > 1" class="cp-editor-nav" aria-label="切换编辑节点">
+        <el-button :icon="ArrowLeft" :disabled="busy || !previousId" @click="navigateTo(previousId)">上一个</el-button>
+        <span class="cp-dim">{{ currentIndex < 0 ? '—' : currentIndex + 1 }} / {{ navigation.length }}</span>
+        <el-button :disabled="busy || !nextId" @click="navigateTo(nextId)">下一个<el-icon><ArrowRight /></el-icon></el-button>
+      </div>
+    </div>
+    <div v-if="saveError" class="cp-editor-error" role="alert">{{ saveError }}</div>
+    <el-form ref="formRef" :model="form" :rules="formRules" :validate-on-rule-change="false" class="cp-form cp-editor-layout" label-position="top" :disabled="busy" @submit.prevent>
+      <section class="cp-editor-local" aria-label="本地与管理">
+      <div class="cp-section">本地与管理</div>
 
       <el-row :gutter="14">
         <el-col :span="12">
-          <el-form-item label="别名" required>
+          <el-form-item label="别名" prop="name" :error="errors.name" required>
             <el-input v-model="form.name" placeholder="给这个节点起个名字" maxlength="60" />
           </el-form-item>
         </el-col>
@@ -588,14 +697,14 @@ const flowOptions = [
       <!-- 分组：手动节点与订阅节点都列出**全部**组。订阅节点选一个别的组 = 把它从订阅里
            取出来（与拖动同一条路径，保存前会弹一次确认）；选回它自己那条订阅则等于没改。
            与「前置节点」同一套写法：哨兵值 + 一个 ? 悬浮说明，不占正文篇幅。 -->
-      <el-form-item label="分组">
+      <el-form-item label="分组" prop="group" :error="errors.group">
         <!-- 【这类名不能叫 cp-group-row】列表里分组头那一行 `<tr class="cp-group-row">`
              （见 NodeTable.vue 的 rowClass）已经占用了这个名字，而 styles.css 里那条
              规则是 `display: flex` —— 一旦被它命中，表格行就不再是 table-row，
              整行会被当成 flex 容器：`<td colspan=N>` 被收缩到内容宽度（实测 100px，
              而表格可用宽度 1164px），组头不再是横贯整行的一条连续带。 -->
         <div class="cp-group-field">
-          <el-select v-model="groupChoice" style="width: 240px">
+          <el-select v-model="groupChoice" class="cp-editor-group-select">
             <el-option v-for="o in groupOptions" :key="o.value" :label="o.label" :value="o.value" />
           </el-select>
           <el-tooltip
@@ -603,32 +712,32 @@ const flowOptions = [
             placement="top"
             :show-after="400"
           >
-            <span class="cp-tip-icon">?</span>
+            <span class="cp-tip-icon cp-editor-field-help">?</span>
           </el-tooltip>
           <!-- 订阅节点：选回自己那条订阅 = 没改，说清"这一项为什么是它那条订阅"；
                选了别的组就换成一条警告，让用户在按保存之前就看见这次会取出（保存前还会再问一次） -->
           <span v-if="willExtract" class="cp-dim" style="font-size: 11.5px; color: var(--cp-warning)">
             保存后会从订阅里取出
           </span>
-          <span v-else-if="isSub" class="cp-dim" style="font-size: 11.5px; white-space: nowrap">{{ groupHint }}</span>
+          <span v-else-if="isSub" class="cp-dim" style="font-size: 11.5px">{{ groupHint }}</span>
         </div>
       </el-form-item>
 
       <!-- 端口：刻意排在协议参数之前。可以留空/填 0 =「未分配」（不占端口、未激活时起不来） -->
-      <el-form-item label="本地代理端口">
+      <el-form-item label="本地代理端口" prop="listenPort" :error="errors.listenPort">
         <div class="cp-port-row">
           <el-input
             v-model="form.listenPort"
             style="width: 178px"
             type="number"
-            placeholder="留空 = 未分配"
+            :placeholder="isAdd ? '留空 = 自动分配' : '留空 = 未分配'"
             @blur="checkPort"
           >
             <template #prepend>127.0.0.1:</template>
           </el-input>
           <el-button :icon="MagicStick" @click="randomPort">随机</el-button>
-          <el-button @click="markPortPending">置为未分配</el-button>
-          <span v-if="portPending" class="cp-pending-text">未分配（保存后暂不占用端口）</span>
+          <el-button @click="markPortPending">{{ isAdd ? '自动分配' : '置为未分配' }}</el-button>
+          <span v-if="portPending" class="cp-pending-text">{{ isAdd ? '保存时自动分配可用端口' : '未分配（保存后暂不占用端口）' }}</span>
           <span v-else-if="portError" class="cp-error-text">{{ portError }}</span>
           <span v-else-if="portStatus && portStatus.free" class="cp-ok-text">端口可用</span>
         </div>
@@ -648,19 +757,41 @@ const flowOptions = [
             placement="top"
             :show-after="400"
           >
-            <span class="cp-tip-icon">?</span>
+            <span class="cp-tip-icon cp-editor-field-help">?</span>
           </el-tooltip>
         </el-form-item>
 
+      <el-form-item label="备注">
+        <el-input v-model="form.remark" type="textarea" :rows="2" resize="vertical" placeholder="可选，方便以后认出来" maxlength="200" />
+      </el-form-item>
+      <el-collapse v-model="advanced">
+        <el-collapse-item name="adv">
+          <template #title>
+            本地端口鉴权
+            <span v-if="form.listenUsername || form.listenPassword" class="cp-editor-configured">已配置</span>
+            <el-tooltip content="默认仅本机免鉴权；允许局域网时请配置完整的用户名和密码" placement="top" :show-after="400">
+              <span class="cp-tip-icon">?</span>
+            </el-tooltip>
+          </template>
+          <el-form-item label="用户名">
+            <el-input v-model="form.listenUsername" placeholder="默认为空" />
+          </el-form-item>
+          <el-form-item label="密码">
+            <el-input v-model="form.listenPassword" type="password" show-password placeholder="默认为空" />
+          </el-form-item>
+        </el-collapse-item>
+      </el-collapse>
+      </section>
+      <section class="cp-editor-remote" aria-label="服务器与协议">
       <div class="cp-section">服务器</div>
       <el-row :gutter="14">
         <el-col :span="16">
-          <el-form-item :label="form.protocol === 'wireguard' ? '服务端地址' : '服务器地址'" required>
+          <el-form-item :label="form.protocol === 'wireguard' ? '服务端地址' : '服务器地址'" prop="server" :error="errors.server" required>
             <el-input v-model="form.server" placeholder="域名或 IP" />
           </el-form-item>
         </el-col>
         <el-col :span="8">
-          <el-form-item :label="form.protocol === 'wireguard' ? 'Endpoint 端口' : '远程端口'" required>
+          <el-form-item :label="form.protocol === 'wireguard' ? 'Endpoint 端口' : '远程端口'" prop="port" :error="errors.port" required>
             <!--
               用 :model-value 而不是 v-model：远程端口为 0 时要显示占位符而不是"0"，
               否则用户会以为已经填好了。
@@ -693,7 +824,7 @@ const flowOptions = [
 
       <!-- VMess / VLESS -->
       <template v-if="pinfo.showUuid || pinfo.showFlow">
-        <el-form-item v-if="pinfo.showUuid" label="UUID" required>
+        <el-form-item v-if="pinfo.showUuid" label="UUID" prop="uuid" :error="errors.uuid" required>
           <el-input v-model="form.uuid" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
             <template #append>
               <el-button :icon="CopyDocument" @click="copyText(form.uuid, 'UUID')" />
@@ -731,7 +862,7 @@ const flowOptions = [
       <!-- Shadowsocks -->
       <el-row v-if="pinfo.showMethod" :gutter="14">
         <el-col :span="12">
-          <el-form-item label="加密方法" required>
+          <el-form-item label="加密方法" prop="method" :error="errors.method" required>
             <el-select v-model="form.method" style="width: 100%" filterable allow-create>
               <el-option
                 v-for="m in meta.shadowsocksMethods || []"
@@ -743,7 +874,7 @@ const flowOptions = [
           </el-form-item>
         </el-col>
         <el-col :span="12">
-          <el-form-item label="密码" required>
+          <el-form-item label="密码" prop="password" :error="errors.password" required>
             <el-input v-model="form.password" type="password" show-password />
           </el-form-item>
         </el-col>
@@ -753,11 +884,30 @@ const flowOptions = [
       <el-form-item
         v-if="!pinfo.showMethod && !pinfo.showUsername && pinfo.showPassword"
         label="密码"
+        prop="password"
+        :error="errors.password"
         required
       >
         <el-input v-model="form.password" type="password" show-password />
       </el-form-item>
 
+      <template v-if="pinfo.showHysteria2">
+        <div class="cp-section">Hysteria2 · 端口跳跃</div>
+        <el-row :gutter="14">
+          <el-col :span="16">
+            <el-form-item label="端口跳跃" prop="ports" :error="errors.ports">
+              <el-input v-model="form.ports" placeholder="1000-2000,3000" />
+              <div class="cp-hint">留空只用远程端口；填写后从端口集合中选择</div>
+            </el-form-item>
+          </el-col>
+          <el-col :span="8">
+            <el-form-item label="跳跃间隔" prop="hopInterval" :error="errors.hopInterval">
+              <el-input v-model="form.hopInterval" placeholder="默认 30 秒" />
+              <div class="cp-hint">秒数或区间，如 5-10</div>
+            </el-form-item>
+          </el-col>
+        </el-row>
+      </template>
       <!-- ------------------------------------------------------------ -->
       <template v-if="pinfo.showTransport">
         <div class="cp-section">传输层</div>
@@ -799,7 +949,7 @@ const flowOptions = [
         <div class="cp-section">TLS</div>
         <el-row :gutter="14">
           <el-col :span="8">
-            <el-form-item label="启用 TLS">
+            <el-form-item label="启用 TLS" prop="tls.enabled" :error="errors['tls.enabled']">
               <el-switch v-model="form.tls.enabled" :disabled="pinfo.tlsRequired" />
             </el-form-item>
           </el-col>
@@ -838,7 +988,7 @@ const flowOptions = [
             </el-form-item>
           </el-col>
           <el-col :span="6">
-            <el-form-item label="跳过校验" label-width="72px">
+            <el-form-item label="跳过校验">
               <el-tooltip content="允许不安全证书（自签证书时需要）" placement="top">
                 <el-switch v-model="form.tls.allowInsecure" />
               </el-tooltip>
@@ -911,7 +1061,7 @@ const flowOptions = [
 
       <!-- ------------------------------------------------------------ -->
       <template v-if="pinfo.showHysteria2">
-        <div class="cp-section">Hysteria2</div>
+        <div class="cp-section">Hysteria2 · 带宽与混淆</div>
         <el-row :gutter="14">
           <el-col :span="8">
             <el-form-item label="上行 Mbps">
@@ -933,7 +1083,7 @@ const flowOptions = [
         </el-row>
         <el-row :gutter="14">
           <el-col :span="12">
-            <el-form-item label="混淆密码">
+            <el-form-item label="混淆密码" prop="obfsPassword" :error="errors.obfsPassword">
               <el-input
                 v-model="form.obfsPassword"
                 type="password"
@@ -945,38 +1095,6 @@ const flowOptions = [
           <el-col :span="12">
             <el-form-item label="PinSHA256">
               <el-input v-model="form.pinSHA256" placeholder="证书公钥固定（可选）" />
-            </el-form-item>
-          </el-col>
-        </el-row>
-        <el-row :gutter="14">
-          <el-col :span="16">
-            <el-form-item>
-              <template #label>
-                端口跳跃
-                <el-tooltip
-                  content="服务器监听的端口集合，例如 1000-2000,3000。填了它之后实际连的端口从这里随机挑，上面的远程端口只用于标识；留空 = 只用远程端口"
-                  placement="top"
-                  :show-after="400"
-                >
-                  <span class="cp-tip-icon">?</span>
-                </el-tooltip>
-              </template>
-              <el-input v-model="form.ports" placeholder="1000-2000,3000" />
-            </el-form-item>
-          </el-col>
-          <el-col :span="8">
-            <el-form-item>
-              <template #label>
-                跳跃间隔
-                <el-tooltip
-                  content="多少秒换一个端口，例如 15 或 5-10（区间表示每轮在区间内随机取一个值）。留空 = 30 秒"
-                  placement="top"
-                  :show-after="400"
-                >
-                  <span class="cp-tip-icon">?</span>
-                </el-tooltip>
-              </template>
-              <el-input v-model="form.hopInterval" placeholder="默认 30 秒" />
             </el-form-item>
           </el-col>
         </el-row>
@@ -996,7 +1114,7 @@ const flowOptions = [
             生成密钥对
           </el-button>
         </div>
-        <el-form-item label="本端私钥" required>
+        <el-form-item label="本端私钥" prop="wireguard.privateKey" :error="errors['wireguard.privateKey']" required>
           <el-input v-model="form.wireguard.privateKey" placeholder="base64 私钥">
             <template #append>
               <el-button :icon="CopyDocument" @click="copyText(form.wireguard.privateKey, '私钥')" />
@@ -1005,7 +1123,7 @@ const flowOptions = [
         </el-form-item>
         <el-row :gutter="14">
           <el-col :span="12">
-            <el-form-item label="对端公钥" required>
+            <el-form-item label="对端公钥" prop="wireguard.peerPublicKey" :error="errors['wireguard.peerPublicKey']" required>
               <el-input v-model="form.wireguard.peerPublicKey" placeholder="服务端公钥" />
             </el-form-item>
           </el-col>
@@ -1017,7 +1135,7 @@ const flowOptions = [
         </el-row>
         <el-row :gutter="14">
           <el-col :span="12">
-            <el-form-item label="隧道地址" required>
+            <el-form-item label="隧道地址" prop="wireguard.address" :error="errors['wireguard.address']" required>
               <el-input v-model="form.wireguard.address" placeholder="10.7.0.2/32" />
             </el-form-item>
           </el-col>
@@ -1041,50 +1159,79 @@ const flowOptions = [
         </el-row>
       </template>
 
-      <!-- ------------------------------------------------------------ -->
-      <div class="cp-section">其它</div>
-      <el-form-item label="备注">
-        <el-input v-model="form.remark" placeholder="可选，方便以后认出来" maxlength="200" />
-      </el-form-item>
-
-      <el-collapse v-model="advanced">
-        <el-collapse-item name="adv">
-          <template #title>
-            高级：本地端口鉴权
-            <el-tooltip
-              content="默认只监听 127.0.0.1、无需鉴权；开了「允许局域网」就必须填（用户名和密码都要填），否则该节点会被拒绝启动"
-              placement="top"
-              :show-after="400"
-            >
-              <span class="cp-tip-icon">?</span>
-            </el-tooltip>
-          </template>
-          <el-row :gutter="14">
-            <el-col :span="12">
-              <el-form-item label="用户名">
-                <el-input v-model="form.listenUsername" placeholder="默认为空" />
-              </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item label="密码">
-                <el-input v-model="form.listenPassword" placeholder="默认为空" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-        </el-collapse-item>
-      </el-collapse>
+      </section>
     </el-form>
 
     <template #footer>
-      <el-button type="warning" :disabled="saving" @click="requestClose">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="save">
-        {{ isEdit ? '保存' : '添加' }}
+      <el-button :disabled="busy" @click="requestClose">{{ isEdit ? '关闭' : '取消' }}</el-button>
+      <el-button :disabled="busy" @click="save('continue')">{{ isEdit ? '应用' : '添加并继续' }}</el-button>
+      <el-button type="primary" :disabled="busy && !saving" :loading="saving" @click="save('close')">
+        {{ isEdit ? '保存并关闭' : '添加并关闭' }}
       </el-button>
     </template>
   </el-dialog>
 </template>
 
 <style scoped>
+.cp-editor-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.cp-editor-name {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--cp-text);
+}
+.cp-editor-state {
+  color: var(--cp-text-3);
+  font-size: 11.5px;
+}
+.cp-editor-nav {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cp-editor-nav .el-button + .el-button { margin-left: 0; }
+.cp-editor-error {
+  color: var(--cp-danger);
+  margin: 0 0 14px;
+  overflow-wrap: anywhere;
+}
+.cp-editor-layout {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  align-items: start;
+  gap: 26px;
+}
+.cp-editor-local, .cp-editor-remote { min-width: 0; }
+.cp-editor-local :deep(.el-col) { flex: 0 0 100%; max-width: 100%; }
+.cp-editor-local :deep(.el-form-item__content) { min-width: 0; }
+.cp-editor-group-select { width: 100%; }
+.cp-editor-local .cp-group-field { position: relative; }
+.cp-editor-field-help { position: absolute; top: -25px; right: 0; }
+.cp-editor-local .cp-group-field, .cp-editor-local .cp-port-row { flex-wrap: wrap; }
+.cp-editor-local .cp-port-row :deep(.el-input) { flex: 1 1 178px; }
+.cp-editor-local .cp-port-row .el-button { margin-left: 0; }
+.cp-editor-local :deep(.el-select) { min-width: 0; }
+.cp-editor-local .cp-group-field > .cp-dim { flex-basis: 100%; }
+.cp-editor-configured { color: var(--cp-accent); margin-left: 8px; font-size: 11px; }
+.cp-editor-layout :deep(.el-form-item__error) { position: static; width: 100%; line-height: 1.5; }
+.cp-editor-layout :deep(.el-form-item__label) { line-height: 20px; height: auto; margin-bottom: 5px; }
+@media (max-width: 859px) {
+  .cp-editor-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .cp-editor-local :deep(.el-col) { flex: 0 0 50%; max-width: 50%; }
+  .cp-editor-local .cp-editor-group-select { width: 100%; }
+  .cp-editor-name { max-width: 170px; }
+  .cp-editor-nav { margin-left: 0; }
+}
 /* ---------------------------------------------------------------------------
  * 「支持 X25519MLKEM768」这一行：标签在上、开关在右。
  *

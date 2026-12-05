@@ -18,6 +18,7 @@ export const useUi = defineStore('cp-ui', {
      */
     floatMode: false,
     nodeEditorOpening: false,
+    nodeEditorOrder: [],
   // 由外部（自测入口）指定底部栏要展开到哪个视图 / 日志页签；
   // 组件内部状态没法从外面驱动，所以走"意向"再让组件消费一次。
   bottomLogTab: '',
@@ -77,8 +78,8 @@ export const useUi = defineStore('cp-ui', {
   }),
 
   actions: {
-    openNodeDialog(mode, node = null) {
-      this.nodeDialog = { open: true, mode, node, fromImport: false }
+    openNodeDialog(mode, node = null, navigation = []) {
+      this.nodeDialog = { open: true, mode, node, navigation: [...navigation], fromImport: false }
     },
     openNodeDialogFromImport(node) {
       this.nodeDialog = { open: true, mode: 'add', node, fromImport: true }
