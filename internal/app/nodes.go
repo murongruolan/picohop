@@ -56,8 +56,7 @@ func (a *App) AddNode(n config.Node) (config.Node, error) {
 	// 看见"已存在相同节点"，也不要再往配置里塞一份重复数据。
 	if dup, ok := a.findDuplicateLocked(n); ok {
 		a.mu.Unlock()
-		return config.Node{}, fmt.Errorf("已存在相同节点「%s」（%s %s），未重复导入；如需同一个远端的第二个本地端口，请用「克隆」",
-			dup.Name, config.ProtocolLabel(dup.Protocol), dup.Address())
+		return config.Node{}, duplicateNodeError(dup)
 	}
 	needPort := n.ListenPort == 0
 	if !needPort {
@@ -82,6 +81,7 @@ func (a *App) AddNode(n config.Node) (config.Node, error) {
 	a.mu.Unlock()
 
 	if needPort {
+		var duplicateErr error
 		// 【审查 #21】分配不到端口时必须在这里停住：allocator.Next() 耗尽时
 		// 返回 ports.NoPort(0)，而 0 在**这个函数里**正好是"待自动分配"的语义，
 		// 放过去就会新增一个监听端口 0 的节点（net.Listen 遇到 0 会随便挑一个
@@ -91,6 +91,12 @@ func (a *App) AddNode(n config.Node) (config.Node, error) {
 		// 【审查 #28】探测（最多 512 次 net.Listen）在 allocPort 里放到锁外做，
 		// 落盘前它会带着最新的占用表复查一次这个端口还没被别人抢走。
 		if _, err := a.allocPort("", func(port int) {
+			// Automatic allocation probes outside the lock. Another import may
+			// have committed this same route while we were probing.
+			if dup, ok := a.findDuplicateLocked(n); ok {
+				duplicateErr = duplicateNodeError(dup)
+				return
+			}
 			// Port probing released the lock; recheck identity at commit too.
 			if a.cfg.Index(n.ID) >= 0 {
 				n.ID = a.newNodeIDLocked()
@@ -106,11 +112,19 @@ func (a *App) AddNode(n config.Node) (config.Node, error) {
 			}
 			return config.Node{}, err
 		}
+		if duplicateErr != nil {
+			return config.Node{}, duplicateErr
+		}
 	}
 
 	a.Logf("已新增节点「%s」（%s，本地端口 %d）", n.Name, config.ProtocolLabel(n.Protocol), n.ListenPort)
 	a.emit(EventNodes, "")
 	return n, a.Save()
+}
+
+func duplicateNodeError(dup config.Node) error {
+	return fmt.Errorf("已存在相同节点「%s」（%s %s），未重复导入；如需同一个远端的第二个本地端口，请用「克隆」",
+		dup.Name, config.ProtocolLabel(dup.Protocol), dup.Address())
 }
 
 func (a *App) newNodeIDLocked() string {
@@ -124,7 +138,7 @@ func (a *App) newNodeIDLocked() string {
 
 // findDuplicateLocked 在已持写锁的前提下，找出和 n 是**同一个远端入口**的已有节点。
 //
-// 判据是 config.Node.IdentityKey（协议 + 服务器 + 端口 + 凭据摘要），
+// 判据是 config.Node.IdentityKey（完整远端连接参数，含 TLS 与传输层），
 // 与别名、备注、前置、本地端口、统计无关 —— 理由见 AddNode 里审查 #29 的注释。
 func (a *App) findDuplicateLocked(n config.Node) (config.Node, bool) {
 	key := n.IdentityKey()

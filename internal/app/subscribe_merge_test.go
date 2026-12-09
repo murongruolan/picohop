@@ -63,8 +63,8 @@ func TestMergeSubNodesKeepsLocalStateOnUpdate(t *testing.T) {
 		LatencyMs: 42, TestedAddr: "old.example.com:1111",
 	}}
 
-	// 机场把地址/凭据都换了（同一个远端入口的凭据不变，所以这里改地址 → 会变成"新增 + 下架" ✗）
-	// 所以本用例只改"非身份字段"：传输层与 TLS，地址与凭据保持身份不变。
+	// 地址与账号不变，且新旧两侧都仅有这一条线路；传输层与 TLS 变化可通过
+	// 唯一账号回退保留本机状态。多线路同账号不能使用这个回退。
 	in := subNode("", "🇺🇸A 新名字", "old.example.com", 1111)
 	in.Transport = config.TransportOptions{Network: "ws", Path: "/new"}
 	in.TLS = config.TLSOptions{Enabled: true, ServerName: "sni.example.com"}

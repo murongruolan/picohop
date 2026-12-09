@@ -20,8 +20,8 @@ func listenerAuthFingerprint(username, password string) [32]byte {
 	return sha256.Sum256(data)
 }
 
-// Outbound identity is not import identity: transport, TLS, and tunnel options
-// affect the live exit, while names, local ports, and statistics do not.
+// Runtime identity also includes the resolved front and its error state, unlike
+// import identity. Names, local ports, and statistics do not affect this exit.
 func outboundFingerprint(n config.Node, front config.Front, frontErr error) [32]byte {
 	remote := config.Node{Protocol: n.Protocol, Server: n.Server, Port: n.Port}
 	switch n.Protocol {

@@ -216,7 +216,8 @@ func TestAllocPortRechecksCandidateBeforeCommit(t *testing.T) {
 	}()
 
 	got, err := a.AddNode(config.Node{
-		Name: "新增", Protocol: config.ProtocolSOCKS5, Server: "h", Port: 1,
+		// A different remote isolates port contention from duplicate-import rejection.
+		Name: "新增", Protocol: config.ProtocolSOCKS5, Server: "h", Port: 2,
 	})
 	if err != nil {
 		t.Fatalf("新增节点失败：%v", err)

@@ -743,3 +743,29 @@
   - 门禁 / 构建日志：`.cache/editor-ux-{frontend-final,go-gate,race,build-final,build-dev-final,gui-final3}.log`。最终正式与 Dev GUI 各 **38,879,744 B**，SHA256 `8A94366CC173A630A0B8E4321747032876BD398AD7345733C546C4D1024282B2`；CLI **26,024,448 B**，SHA256 `FC121384C8AA30FAD8770F28D5BF536774BF56BC021A1CFA3AE08DFBDDE4DD27`。只构建仓库 dist，不启动正式产物，不替换 `F:\picohop` 文件。
   - 收尾只读核对正式 PID / 启动时间及运行文件哈希不变，运行文件仍为 `9DFBD300D8805C342785E94E9F5970C86C2890A05406E8FE94B67DA58F3C731E`；仓库配置 SHA256 仍为 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`。不把正式客户端正常统计写盘造成的配置变化当成本轮写入证据。
   - 范围与取舍：导航只纳入打开时实际展示的行，不包含折叠组或每组 200 条之外尚未「显示全部」的节点；打开后不随改名重排。尺寸 / 位置仅当前运行记忆，不跨重启落盘；多屏夹取有单元回归，未声称做过真实多显示器 / 混合 DPI 验收。本轮不改设置界面、不重新测量全进程树内存，也不宣称全应用零缺陷。
+
+## 3.11 同中转账号的多线路导入判重
+
+### 任务 T3.11：修复不同 SNI / Host 被视为重复节点，并保护订阅刷新语义
+
+- **执行人**：ChatGPT 6.2 Sol
+- **时间**：2026-12-10（北京时间）
+- **任务需求**：用户反馈两个机场 VLESS 节点可以通过订阅使用，但手动添加会被重复节点检查拦截。两条链接共用服务器、端口和账号，SNI / WS Host 不同。继续遵守工作区、文档、Dev 测试纪律，不影响正在运行的正式 PicoHop。
+- **执行过程**：
+  1. 从干净的 `feat/ux-refine`、`ee3e0a3` 开始。只读核对正式客户端为 `F:\picohop\PicoHop.exe`、PID 32500、2026-12-05 21:07:00 启动；仓库真实配置哈希仍为 `E670B85E…C1F31`。沿分享解析 → AddNode → IdentityKey，以及订阅解析去重 → mergeSubNodes 追踪，没有请求用户机场或正式代理接口。
+  2. 用虚构 UUID 和 `.example` 域名复现：第二条手动节点被误拦，订阅原文 / base64 / YAML 将两条线路压成一条，增量合并也把两个输入更新到同一记录。根因为原判据刻意省略 TLS 和传输层，实际上这些字段可以决定不同线路。
+  3. 将判据移至 `internal/config/identity.go`，按协议纳入远端连接参数、排除本地和运行态，投影 JSON 后全量 SHA256；不记录明文凭据，不剥离密码空白。覆盖八种协议，不仅特判 VLESS 的两个字段；已知等价默认值保持相等，其他协议残留字段不能绕过去重。
+  4. 订阅先按完整线路精确匹配；单账号在旧 / 新两边都只有唯一线路时，才回退更新原节点，保留 TLS / 传输正常调整时的本机设置。多线路歧义不猜测，保留精确对应，其余新增 / 标下架；外部归属只挡同一完整线路，不挡共享账号的另一路。
+  5. 顺带实证自动端口的放锁窗口允许并发同线路重复提交：12 请求、十轮均生成 11–12 条记录。提交点补锁内重查后，只允许一条成功；新增阻塞端口探测的确定性交错用例，确认后来者明确拒绝且不改存储。
+  6. 添加合成解析 / 手动写入 / 持久化 / 三格式订阅 / 刷新倒序 / 同账号线路扩展和歧义 / 真重复 / 默认参数 / 全协议参数回归。配置专项十轮和应用专项 **20 条顶层用例 × 10 轮 race** 通过；临时撤掉唯一账号回退，已有保留状态用例按预期失败，恢复实现后通过。
+- **踩过的坑**：
+  1. 完整 Go 门禁发现 `TestAllocPortRechecksCandidateBeforeCommit` 的「抢端口者」与新增请求原本是相同 SOCKS5 远端；新提交点查重正确拒绝后，该端口测试不再满足其单一前提。将新增请求的远端端口改为 2，保留本地端口争用与原断言不变，没有放松产品检查或靠重跑刷绿。
+  2. 不可直接把共享判据改细就结束：撤掉订阅的唯一账号回退后，旧的正常刷新状态保留回归实测变成新增一条、旧节点下架，负向验证钉住这条边界。
+- **备注**：
+  - 关联提交：`fix(import): 区分同中转账号的不同线路并补齐并发查重`（COMMIT_HISTORY 第 116 条）。一个任务一个本地提交，未推送，不动 `main`。
+  - 红灯证据：`.cache/route-identity-red-{config,app,concurrent}.log`；专项证据：`.cache/route-identity-{config,app,race,negative-fallback}.log`。所有 Go 测试先编译为 F 盘二进制再执行，TEMP / TMP / 数据目录隔离，未使用 `go run`。
+  - 最终 gofmt、`go vet -unsafeptr=false ./...`、**13 个 Go 测试包**、前端 **417/417** 与 Vite 通过；应用非 race 专项同样 **20 条顶层用例 × 10 轮**通过，仅跳过依赖宿主前置的 `TestSocksUDPAssociateThroughFront`。日志 `.cache/route-identity-{go-gate-final,frontend,app,config,race}.log`。初次失败日志 `.cache/route-identity-go-gate.log` 保留，未以重跑掩盖前提问题。
+  - 正式 / Dev 重新打包，GUI 均只构建未启动：`dist/PicoHop.exe` / `dist/PicoHopDev.exe` 各 **38,887,936 B**、SHA256 `CB225129B462BD2DA2B83D1896796FB8278F84EEEDB69446EFFBAD6123C98F64`；`dist/picohop-cli.exe` / `dist/picohop-cli-dev.exe` 各 **26,027,008 B**、SHA256 `5C811479E231A9D8EA38B436B2E27BA47AF3C63F1AC11D84C09A48F31ACA2FD6`。构建日志 `.cache/route-identity-build{,-dev}.log`。
+  - 新打包的 Dev CLI 在 `.cache/route-cli-smoke-be66d20b3ec546618809de4b4e165efa` 隔离数据上实跑：两条线路导入成功、ID 独立、SNI 正确；第三次重复导入失败且配置哈希不变、全部未激活。重放脚本 `.cache/route-cli-smoke.ps1`、日志 `.cache/route-identity-cli-smoke.log`。没有启动 GUI、连接机场、写剪贴板或操作用户桌面。
+  - 收尾正式程序仍为上述 PID / 启动时间，运行文件 SHA256 `9DFBD300D8805C342785E94E9F5970C86C2890A05406E8FE94B67DA58F3C731E` 不变；仓库真实配置仍为 `E670B85EF654AD355238467A979115F089C31E1935C7D0F921368561628C1F31`，无 Dev / 测试进程遗留。没有访问正式配置或系统代理设置。
+  - 范围：只修导入 / 订阅身份判断和同链路并发，不改实际连接引擎 / GUI 布局 / 系统代理；没有真实机场连通性或出口地区结论，也不自动改写历史现场节点。

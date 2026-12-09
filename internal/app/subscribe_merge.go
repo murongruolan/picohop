@@ -27,8 +27,8 @@ type MergeStats struct {
 //
 // 【为什么不做两家客户端那种"整组删了重建"】v2ray 系客户端就是那么干的：节点主键每次
 // 重新生成，于是用户改过的节点名、自定义排序、测速结果全丢，只能靠多级回退把"当前选中
-// 节点"和流量统计捞回来。我们按 config.Node.IdentityKey（协议 + 服务器 + 端口 + 凭据摘要）
-// 判定身份，于是能保住用户的一切本机状态。
+// 节点"和流量统计捞回来。我们优先按完整的 config.Node.IdentityKey 匹配线路；
+// 同一账号在新旧两侧都只有一条线路时，才允许传输/TLS 变化的刷新复用本机状态。
 //
 // 三条规则：
 //  1. 同一个远端入口已存在 → **只更新远端字段**，本机字段一律保留；
@@ -38,22 +38,45 @@ func mergeSubNodes(cfg *config.Config, subID string, incoming []config.Node) Mer
 	var st MergeStats
 
 	byKey := map[string]int{} // 本订阅已有节点：IdentityKey → 下标
+	byAccount := map[string][]int{}
 	foreign := map[string]bool{}
 	for i := range cfg.Nodes {
 		if cfg.Nodes[i].SubID == subID {
 			byKey[cfg.Nodes[i].IdentityKey()] = i
+			key := cfg.Nodes[i].SubscriptionAccountKey()
+			byAccount[key] = append(byAccount[key], i)
 		} else {
 			foreign[cfg.Nodes[i].IdentityKey()] = true
 		}
+	}
+	// Freeze account cardinalities before any mutation. Otherwise the first new
+	// route could consume an old route that a later exact match still needs.
+	inAccounts := map[string]map[string]bool{}
+	for _, n := range incoming {
+		account := n.SubscriptionAccountKey()
+		if inAccounts[account] == nil {
+			inAccounts[account] = map[string]bool{}
+		}
+		inAccounts[account][n.IdentityKey()] = true
 	}
 
 	present := map[int]bool{} // 本次出现过的已有节点下标（其余的要标下架）
 	for order, in := range incoming {
 		in.SubOrder = order
 		key := in.IdentityKey()
-		if idx, ok := byKey[key]; ok {
+		idx, matched := byKey[key]
+		if !matched && !foreign[key] {
+			account := in.SubscriptionAccountKey()
+			candidates := byAccount[account]
+			if len(candidates) == 1 && len(inAccounts[account]) == 1 && !present[candidates[0]] {
+				idx, matched = candidates[0], true
+			}
+		}
+		if matched {
 			wasMissing := cfg.Nodes[idx].SubMissing
+			delete(byKey, cfg.Nodes[idx].IdentityKey())
 			cfg.Nodes[idx] = mergeRemote(cfg.Nodes[idx], in)
+			byKey[key] = idx
 			present[idx] = true
 			if wasMissing {
 				st.Restored++
