@@ -91,6 +91,14 @@ func NewUpstream(n config.Node, frontCfg config.Front, logf func(string, ...any)
 
 	case config.ProtocolSOCKS5:
 		return &socks5Upstream{n: n}, nil
+	case config.ProtocolTsubasa:
+		if err := n.ValidateTsubasa(); err != nil {
+			return nil, err
+		}
+		if frontCfg.Type != "" && frontCfg.Type != config.FrontTypeDirect {
+			return nil, errors.New("Tsubasa 不支持前置")
+		}
+		return &tsubasaUpstream{node: n}, nil
 
 	case config.ProtocolWireGuard:
 		if wgFactory == nil {

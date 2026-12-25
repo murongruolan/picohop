@@ -1236,7 +1236,9 @@ onMounted(async () => {
   wrapRef.value?.addEventListener('pointerover', onTablePointerOver)
   wrapRef.value?.addEventListener('pointerleave', onTablePointerLeave)
   // 兜底重判：与鼠标事件互补 —— 指针不动时事件不会来，但行可能在它下面换了位置。
-  hoverTimer = setInterval(resampleHover, 120)
+  hoverTimer = setInterval(() => {
+    if (!document.hidden && wrapRef.value?.matches(':hover')) resampleHover()
+  }, 250)
 
   // 量表格容器：首帧的宽度决定了"首次打开"的列宽（见 applyFit）。
   // 一挂上就先量一次 —— 只在 observer 回调里赋值的话，挂载与第一次回调之间

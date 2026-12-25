@@ -36,6 +36,7 @@ const POLL_MS = { 60: 2000, 600: 3000, 3600: 10000 }
 let timer = null
 
 async function load() {
+  if (document.hidden) return
   try {
     samples.value = (await api.getTrafficHistory(range.value, pickNode.value)) || []
   } catch {

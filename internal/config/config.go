@@ -811,6 +811,10 @@ func (c *Config) Validate() []Issue {
 			if !n.TLS.Enabled {
 				add(scope, "tls", "Trojan 必须启用 TLS")
 			}
+		case ProtocolTsubasa:
+			if err := n.ValidateTsubasa(); err != nil {
+				add(scope, "tsubasa", err.Error())
+			}
 		case ProtocolHysteria2:
 			if n.Password == "" {
 				add(scope, "password", "Hysteria2 必须填写密码")

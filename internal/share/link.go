@@ -44,6 +44,7 @@ var schemeToProtocol = map[string]string{
 	"vmess":     config.ProtocolVMess,
 	"vless":     config.ProtocolVLESS,
 	"trojan":    config.ProtocolTrojan,
+	"tsubasa":   config.ProtocolTsubasa,
 	"ss":        config.ProtocolShadowsocks,
 	"hysteria2": config.ProtocolHysteria2,
 	"hy2":       config.ProtocolHysteria2,
@@ -65,6 +66,16 @@ func Encode(n config.Node) (string, error) {
 		return encodeVLESS(n)
 	case config.ProtocolTrojan:
 		return encodeTrojan(n)
+	case config.ProtocolTsubasa:
+		if err := n.ValidateTsubasa(); err != nil {
+			return "", err
+		}
+		q := url.Values{}
+		if n.TsubasaIP != "" {
+			q.Set("ip", n.TsubasaIP)
+		}
+		q.Set("obfs", n.TsubasaPrefix())
+		return buildLink("tsubasa", escapeUserinfo(n.Password), n, q), nil
 	case config.ProtocolShadowsocks:
 		return encodeShadowsocks(n)
 	case config.ProtocolHysteria2:
@@ -118,6 +129,21 @@ func Decode(link string) (config.Node, error) {
 		return decodeVLESS(parts)
 	case config.ProtocolTrojan:
 		return decodeTrojan(parts)
+	case config.ProtocolTsubasa:
+		pass, err := url.PathUnescape(parts.userinfo)
+		if err != nil {
+			return config.Node{}, errors.New("Tsubasa 密码编码无效")
+		}
+		for k, v := range parts.query {
+			if (k != "ip" && k != "obfs") || len(v) != 1 {
+				return config.Node{}, errors.New("Tsubasa 纯代理模式只支持单个 ip 和 obfs 参数")
+			}
+		}
+		n := config.Node{Protocol: config.ProtocolTsubasa, Name: parts.fragment, Password: pass, Server: parts.host, Port: parts.port, TsubasaIP: parts.query.Get("ip"), TsubasaObfs: parts.query.Get("obfs")}
+		if err := n.ValidateTsubasa(); err != nil {
+			return config.Node{}, err
+		}
+		return n, nil
 	case config.ProtocolShadowsocks:
 		return decodeShadowsocks(parts)
 	default:

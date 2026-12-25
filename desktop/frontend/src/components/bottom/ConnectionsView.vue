@@ -38,6 +38,7 @@ function resizeColumn(key, width) {
 }
 
 async function load() {
+  if (document.hidden) return
   try {
     rows.value = (await api.getConnections()) || []
   } catch {

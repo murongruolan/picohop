@@ -79,6 +79,8 @@ function blankForm() {
     upMbps: 0,
     downMbps: 0,
     obfs: '',
+    tsubasaIP: '',
+    tsubasaObfs: '',
     obfsPassword: '',
     pinSHA256: '',
     ports: '',
@@ -164,6 +166,7 @@ const protocolOptions = computed(() =>
 const DIRECT = 'direct'
 
 const frontOptions = computed(() => {
+  if (form.protocol === 'tsubasa') return [{ value: DIRECT, label: '直连（不使用前置）' }]
   const list = [
     { value: DIRECT, label: '直连（不使用前置）' },
     { value: 'global', label: `全局前置代理 · ${store.summary?.frontDesc || '未配置'}` },
@@ -743,7 +746,7 @@ const flowOptions = [
         </div>
       </el-form-item>
 
-      <el-form-item label="前置节点">
+      <el-form-item label="前置节点" prop="front" :error="errors.front">
         <el-select v-model="frontChoice" style="width: 100%" filterable>
           <el-option
             v-for="o in frontOptions"
@@ -891,6 +894,18 @@ const flowOptions = [
         <el-input v-model="form.password" type="password" show-password />
       </el-form-item>
 
+      <template v-if="form.protocol === 'tsubasa'">
+        <el-form-item label="内部地址" prop="tsubasaIP" :error="errors.tsubasaIP">
+          <el-input v-model.trim="form.tsubasaIP" placeholder="10.9.0.0/24（可选）" />
+        </el-form-item>
+        <el-form-item label="混淆前缀">
+          <el-select v-model="form.tsubasaObfs" placeholder="tls（默认）">
+            <el-option label="tls" value="tls" />
+            <el-option label="none" value="none" />
+          </el-select>
+        </el-form-item>
+        <div class="cp-hint">使用 yamabiko.exe 本地代理，仅支持直连前置，不创建 TUN 网卡。</div>
+      </template>
       <template v-if="pinfo.showHysteria2">
         <div class="cp-section">Hysteria2 · 端口跳跃</div>
         <el-row :gutter="14">

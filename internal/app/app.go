@@ -59,6 +59,8 @@ type App struct {
 
 	// 每个节点一个监听服务，key 是节点 ID。
 	servers map[string]*proxy.Server
+	// Helper startup waits for the remote UDP handshake before publishing a listener.
+	pendingHelpers map[string]*helperStart
 
 	// globalPort 是「全局节点端口」这一个**独立**监听器的状态：
 	// 它挂在全局节点上，但不属于上面那张 servers 表 —— 与节点自己的端口
@@ -167,8 +169,8 @@ type App struct {
 	// trafficByNode 是**按节点**的每秒速率历史（受 mu 保护）。
 	//
 	// 为什么要有它：流量统计的图可以切"看哪个节点"，只有一条总量曲线时那个下拉没有数据可画。
-	// 内存代价：1 秒一个样本、每样本 24 字节、保留 1 小时 → 每节点约 86KB。
-	trafficByNode map[string][]TrafficSample
+	// 空闲段只记长度，时间轴与总量共用。
+	trafficByNode map[string]nodeHistory
 
 	// traffic 是每秒速率的历史环形缓冲（受 mu 保护），给"流量统计"画图用。
 	// 由 Socialticks 写入，见 TrafficHistory。
@@ -188,6 +190,7 @@ type App struct {
 	testMu      sync.Mutex
 	testCancel  context.CancelFunc
 	testRunning bool
+	testDone    chan struct{}
 
 	// realityConfirmed 记"这一轮测试里，哪些节点已经为 REALITY 认证失败做过一次
 	// 确认拨号"（见 test.go 的 realityProbe）。受 realityConfirmedMu 保护。
@@ -223,8 +226,7 @@ func New(cfgPath string) (*App, error) {
 		baseDown: map[string]int64{},
 		// 预分配：1 秒一个样本，够 1 小时
 		traffic:       make([]TrafficSample, 0, trafficHistorySeconds),
-		trafficByNode: make(map[string][]TrafficSample),
-		netLog:        make([]NetLogEntry, 0, netLogCap),
+		trafficByNode: make(map[string]nodeHistory),
 		conns:         make(map[uint64]ConnRecord),
 		logs:          newRingBuffer(1000),
 		closing:       make(chan struct{}),
@@ -301,6 +303,15 @@ func (a *App) Close() {
 			a.exitLocation.cancel()
 		}
 	})
+	a.testMu.Lock()
+	if a.testCancel != nil {
+		a.testCancel()
+	}
+	done := a.testDone
+	a.testMu.Unlock()
+	if done != nil {
+		<-done
+	}
 	a.StopAll()
 	// 「全局节点端口」挂在 servers 之外，StopAll 不会碰它，必须在这里显式收掉：
 	// 否则进程退出时那个监听口会一直挂到进程真的结束（GUI 版退出路径上还有

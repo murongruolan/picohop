@@ -106,6 +106,7 @@ func TestBatchNodeEditAllProtocolPairs(t *testing.T) {
 	all := config.Protocols()
 	lookup := map[string][]string{
 		config.ProtocolSOCKS5:      {},
+		config.ProtocolTsubasa:     {},
 		config.ProtocolHTTP:        {},
 		config.ProtocolShadowsocks: {},
 		config.ProtocolWireGuard:   {"wireguard.allowedIPs", "wireguard.persistentKeepalive", "wireguard.mtu"},
@@ -144,7 +145,9 @@ func TestBatchNodeEditAllProtocolPairs(t *testing.T) {
 					want = append(want, "tls.serverName", "tls.allowInsecure")
 				}
 				if left.Value == right.Value {
-					want = append(want, "front")
+					if left.Value != config.ProtocolTsubasa {
+						want = append(want, "front")
+					}
 					want = append(want, lookup[left.Value]...)
 				} else if (left.Value == config.ProtocolVMess && right.Value == config.ProtocolVLESS) ||
 					(left.Value == config.ProtocolVLESS && right.Value == config.ProtocolVMess) {

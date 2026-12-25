@@ -40,6 +40,10 @@ export function validateEditor(form, info) {
   if (info.showPassword && !info.showUsername && !form.password) errors.password = '请填写密码'
   if (info.showMethod && !text(form.method)) errors.method = '请选择加密方法'
   if (info.tlsRequired && !form.tls?.enabled) errors['tls.enabled'] = '该协议必须启用 TLS'
+  if (form.protocol === 'tsubasa') {
+    if (form.front) errors.front = 'Tsubasa 仅支持直连，请取消前置'
+    if (form.tsubasaIP && !/^(?:\d{1,3}\.){3}\d{1,3}\/(?:[0-9]|[12]\d|3[0-2])$/.test(form.tsubasaIP)) errors.tsubasaIP = '请填写 IPv4 CIDR'
+  }
   if (info.showHysteria2) {
     if (text(form.obfs) && !form.obfsPassword) errors.obfsPassword = '启用混淆后必须填写混淆密码'
     const ports = text(form.ports)

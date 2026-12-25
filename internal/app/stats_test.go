@@ -6,6 +6,26 @@ import (
 	"github.com/murongruolan/picohop/internal/config"
 )
 
+func TestSparseIdleTraffic(t *testing.T) {
+	a := &App{}
+	for i := 1; i <= trafficHistorySeconds+2; i++ {
+		s := TrafficSample{At: int64(i) * 1000}
+		if i == 2 || i == trafficHistorySeconds+1 {
+			s.Up = 42
+		}
+		a.pushTrafficLocked(s)
+		a.pushNodeTrafficLocked("mixed", s)
+		a.pushNodeTrafficLocked("idle", TrafficSample{At: s.At})
+	}
+	if a.trafficByNode["idle"].active != nil || len(a.trafficByNode["mixed"].active) != 1 {
+		t.Fatal("retained idle or expired samples")
+	}
+	got := a.TrafficHistory(3, "mixed")
+	if len(got) != 3 || got[0].Up != 0 || got[1].Up != 42 || got[2].Up != 0 || got[2].At != 3602000 {
+		t.Fatal(got)
+	}
+}
+
 // TestTrafficHistoryServesLastN 锁死"返回最近 N 个、按时间升序、且是副本"。
 //
 // 是副本这一条很重要：返回的切片会被界面直接拿去画图、甚至排序，

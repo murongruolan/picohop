@@ -34,6 +34,10 @@ const actions = useActions()
 let unbind = null
 let mediaQuery = null
 
+function refreshOnShow() {
+  if (!document.hidden) store.scheduleRefresh(true)
+}
+
 onMounted(async () => {
   if (!hasBridge()) {
     notify(
@@ -45,6 +49,7 @@ onMounted(async () => {
   }
   await store.init()
   unbind = store.bindEvents()
+  document.addEventListener('visibilitychange', refreshOnShow)
 
   // 跟随系统主题变化
   mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
@@ -1076,6 +1081,7 @@ async function handleDevOpen(name) {
 }
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', refreshOnShow)
   if (unbind) unbind()
   window.removeEventListener('keydown', onKeydown)
 })

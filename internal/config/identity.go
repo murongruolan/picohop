@@ -35,6 +35,8 @@ func (n Node) IdentityKey() string {
 		if remote.Protocol == ProtocolVLESS {
 			remote.Flow = n.Flow
 		}
+	case ProtocolTsubasa:
+		remote.TsubasaIP, remote.TsubasaObfs = n.TsubasaIP, n.TsubasaPrefix()
 	case ProtocolHysteria2:
 		remote.TLS.ServerName, remote.TLS.AllowInsecure = n.TLS.ServerName, n.TLS.AllowInsecure
 		remote.Obfs, remote.PinSHA256 = n.Obfs, n.PinSHA256
@@ -73,7 +75,7 @@ func (n Node) identityAccount() Node {
 		remote.UUID = n.UUID
 	case ProtocolShadowsocks:
 		remote.Method, remote.Password = n.Method, n.Password
-	case ProtocolTrojan:
+	case ProtocolTrojan, ProtocolTsubasa:
 		remote.Password = n.Password
 	case ProtocolHysteria2:
 		remote.Password, remote.ObfsPassword = n.Password, n.ObfsPassword

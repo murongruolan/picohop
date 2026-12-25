@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -114,6 +116,8 @@ func main() {
 			// 本项目的规矩是"一切都在 <仓库根> 内"，所以显式指到数据目录下。
 			// 顺带的好处：清数据时删掉 data\ 就够了，不会在用户漫游配置里留残留。
 			WebviewUserDataPath: filepath.Join(config.DataDir(), "webview"),
+			// Prefer a smaller V8 heap and avoid GPU surface caches for the desktop table.
+			AdditionalBrowserArgs: []string{"--js-flags=--optimize-for-size", "--disable-gpu"},
 
 			// 关掉"最后一个窗口关闭就退出"：这是托盘常驻的前提。
 			// 真正的退出走托盘菜单的"退出"，或者界面上的退出按钮（api.Quit）。
@@ -147,6 +151,23 @@ func main() {
 		Linux: application.LinuxWindow{Icon: windowIcon},
 	})
 	api.setMainWindow(mainWin)
+
+	// Release startup allocations once, then only after sustained backgrounding.
+	// Do not trim the working set: the forwarding code must remain resident.
+	var pending atomic.Bool
+	reclaim := func(_ *application.WindowEvent) {
+		if pending.CompareAndSwap(false, true) {
+			time.AfterFunc(5*time.Second, func() {
+				defer pending.Store(false)
+				if mainWin.IsMinimised() || !mainWin.IsVisible() {
+					debug.FreeOSMemory()
+				}
+			})
+		}
+	}
+	mainWin.OnWindowEvent(events.Common.WindowHide, reclaim)
+	mainWin.OnWindowEvent(events.Common.WindowMinimise, reclaim)
+	time.AfterFunc(8*time.Second, debug.FreeOSMemory)
 
 	// 点右上角的 × 不退出，而是收进托盘 —— 代理是要常驻的，
 	// 手一抖关掉窗口导致代理断掉、还找不到程序去哪儿了，是最糟的体验。

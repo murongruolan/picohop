@@ -221,6 +221,9 @@ type Node struct {
 	// ---- Shadowsocks ----
 	Method string `json:"method,omitempty"`
 
+	TsubasaIP   string `json:"tsubasaIP,omitempty"`
+	TsubasaObfs string `json:"tsubasaObfs,omitempty"`
+
 	// ---- Hysteria2 ----
 	UpMbps       int    `json:"upMbps,omitempty"`
 	DownMbps     int    `json:"downMbps,omitempty"`
@@ -468,6 +471,8 @@ func (n Node) TransportLabel() string {
 			return n.Method
 		}
 		return "shadowsocks"
+	case ProtocolTsubasa:
+		return "udp+" + n.TsubasaPrefix()
 	case ProtocolHysteria2:
 		if strings.TrimSpace(n.Obfs) != "" {
 			return "quic+" + n.Obfs

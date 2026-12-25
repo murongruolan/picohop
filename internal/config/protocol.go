@@ -12,6 +12,7 @@ const (
 	ProtocolShadowsocks = "shadowsocks"
 	ProtocolTrojan      = "trojan"
 	ProtocolHysteria2   = "hysteria2"
+	ProtocolTsubasa     = "tsubasa"
 )
 
 // 节点「前置」取值的三个来源。
@@ -90,6 +91,9 @@ func Protocols() []ProtocolInfo {
 			Value: ProtocolTrojan, Label: "Trojan", DefaultPort: 443,
 			ShowPassword: true, ShowTransport: true, ShowTLS: true,
 			TLSDefault: true, TLSRequired: true, SupportsUDP: true,
+		},
+		{
+			Value: ProtocolTsubasa, Label: "Tsubasa", DefaultPort: 15300, ShowPassword: true,
 		},
 		{
 			Value: ProtocolHysteria2, Label: "Hysteria2", DefaultPort: 443,

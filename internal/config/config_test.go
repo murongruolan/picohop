@@ -344,8 +344,8 @@ func TestListenHostEffective(t *testing.T) {
 // TestProtocolMetadata 确认协议元信息自洽。
 func TestProtocolMetadata(t *testing.T) {
 	all := Protocols()
-	if len(all) != 8 {
-		t.Fatalf("应当有 8 种协议，实际 %d", len(all))
+	if len(all) != 9 {
+		t.Fatalf("应当有 9 种协议，实际 %d", len(all))
 	}
 	seen := map[string]bool{}
 	for _, p := range all {
@@ -358,7 +358,7 @@ func TestProtocolMetadata(t *testing.T) {
 		seen[p.Value] = true
 	}
 	for _, want := range []string{ProtocolSOCKS5, ProtocolHTTP, ProtocolWireGuard,
-		ProtocolVMess, ProtocolVLESS, ProtocolShadowsocks, ProtocolTrojan, ProtocolHysteria2} {
+		ProtocolVMess, ProtocolVLESS, ProtocolShadowsocks, ProtocolTrojan, ProtocolHysteria2, ProtocolTsubasa} {
 		if !seen[want] {
 			t.Errorf("缺少协议 %s", want)
 		}

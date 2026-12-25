@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -1182,12 +1183,20 @@ func (a *App) ActivateAll() error {
 // StopAll 停止全部节点。
 func (a *App) StopAll() {
 	a.mu.RLock()
+	var pending []*helperStart
+	for _, p := range a.pendingHelpers {
+		p.cancel()
+		pending = append(pending, p)
+	}
 	servers := make([]*proxy.Server, 0, len(a.servers))
 	for _, s := range a.servers {
 		servers = append(servers, s)
 	}
 	a.mu.RUnlock()
 
+	for _, p := range pending {
+		<-p.done
+	}
 	for _, s := range servers {
 		_ = s.Stop()
 	}
@@ -1296,6 +1305,11 @@ func (a *App) AutoActivate() {
 // 单个节点的启停
 // ------------------------------------------------------------------
 
+type helperStart struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 func (a *App) startNode(id string) error {
 	a.mu.Lock()
 	idx, identityErr := a.uniqueNodeIndexLocked(id)
@@ -1340,6 +1354,32 @@ func (a *App) startNode(id string) error {
 	// 会让这个设置彻底失效，并且 15 秒静默就掐断链路。
 	idle := a.cfg.Settings.IdleTimeout()
 	options := proxyOptionsFrom(a.cfg.Settings)
+	ctx := context.Background()
+	if n.Protocol == config.ProtocolTsubasa {
+		select {
+		case <-a.closing:
+			a.mu.Unlock()
+			return context.Canceled
+		default:
+		}
+		if a.pendingHelpers[id] != nil {
+			a.mu.Unlock()
+			return errors.New("yamabiko 正在启动")
+		}
+		if a.pendingHelpers == nil {
+			a.pendingHelpers = make(map[string]*helperStart)
+		}
+		p := &helperStart{done: make(chan struct{})}
+		ctx, p.cancel = context.WithCancel(ctx)
+		a.pendingHelpers[id] = p
+		defer func() {
+			p.cancel()
+			a.mu.Lock()
+			delete(a.pendingHelpers, id)
+			close(p.done)
+			a.mu.Unlock()
+		}()
+	}
 	a.mu.Unlock()
 
 	if st := al.Check(n.ListenPort); !st.Free {
@@ -1357,7 +1397,10 @@ func (a *App) startNode(id string) error {
 		return fmt.Errorf("构造失败: %w", err)
 	}
 
-	if err := srv.Start(); err != nil {
+	if err := srv.StartContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		a.mu.Lock()
 		a.setErrLocked(id, err.Error())
 		a.mu.Unlock()
@@ -1383,6 +1426,11 @@ func (a *App) startNode(id string) error {
 	//   - 先发布则不会漏掉新服务，而多停一次旧服务是无害的 ——
 	//     Server.Stop 内部有 started 守卫，重复调用直接返回。
 	a.mu.Lock()
+	if ctx.Err() != nil {
+		a.mu.Unlock()
+		_ = srv.Stop()
+		return ctx.Err()
+	}
 	old := a.servers[id]
 	a.servers[id] = srv
 	delete(a.errs, id)
@@ -1400,10 +1448,17 @@ func (a *App) startNode(id string) error {
 
 func (a *App) stopNode(id string) error {
 	a.mu.Lock()
+	p := a.pendingHelpers[id]
+	if p != nil {
+		p.cancel()
+	}
 	srv := a.servers[id]
 	delete(a.servers, id)
 	delete(a.errs, id)
 	a.mu.Unlock()
+	if p != nil {
+		<-p.done
+	}
 	if srv != nil {
 		_ = srv.Stop()
 		a.Logf("「%s」已停止，端口 %d 已释放", srv.Name(), srv.ListenPort())

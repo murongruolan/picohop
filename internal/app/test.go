@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,12 @@ func (a *App) TestNodes(ids []string, kind string) error {
 	}
 
 	a.testMu.Lock()
+	select {
+	case <-a.closing:
+		a.testMu.Unlock()
+		return fmt.Errorf("程序正在退出")
+	default:
+	}
 	if a.testRunning {
 		a.testMu.Unlock()
 		return fmt.Errorf("已有测试任务正在进行，请等它结束或先停止")
@@ -50,6 +57,8 @@ func (a *App) TestNodes(ids []string, kind string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.testCancel = cancel
 	a.testRunning = true
+	done := make(chan struct{})
+	a.testDone = done
 	// 【新一轮，清掉上一轮的"确认过"标记】判据见 App.realityConfirmed：上一轮的
 	// 结论不该让这一轮少做一次确认 —— 用户点"再测一次"往往正是因为改过开关，
 	// 而那时他最需要的就是"实测到底通没通"这个结论。
@@ -75,6 +84,7 @@ func (a *App) TestNodes(ids []string, kind string) error {
 	}
 
 	go func() {
+		defer close(done)
 		defer func() {
 			a.testMu.Lock()
 			a.testRunning = false
@@ -200,7 +210,14 @@ func (a *App) runOneTest(ctx context.Context, n config.Node, kind string) {
 	case TestTCP:
 		timeout := time.Duration(s.TCPTestTimeoutMs) * time.Millisecond
 		start := time.Now()
-		d, err := tester.TCPPing(ctx, n.Server, n.Port, timeout)
+		var d time.Duration
+		var err error
+		if n.Protocol == config.ProtocolTsubasa {
+			// The exit speaks UDP; a TCP probe against its own port is meaningless.
+			d, err = a.tsubasaTCP(ctx, n, s.RealTestURL, timeout)
+		} else {
+			d, err = tester.TCPPing(ctx, n.Server, n.Port, timeout)
+		}
 		if err != nil {
 			// 【为什么日志里要与界面同一句话】以前日志是 Go 的原始错误、界面是
 			// 光秃秃的"失败"，两边都读不出重点。tester.FailReason 同时给出
@@ -798,7 +815,38 @@ func (c *chain) Close() {
 	}
 }
 
-// openTestChain 按节点的前置配置临时建一条链路（不占用本地端口）。
+func (a *App) tsubasaTCP(ctx context.Context, n config.Node, raw string, timeout time.Duration) (time.Duration, error) {
+	if strings.TrimSpace(raw) == "" {
+		raw = config.DefaultRealTestURL
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return 0, errors.New("真连接测试地址无效")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+		if u.Scheme == "http" {
+			port = "80"
+		}
+	}
+	c, err := a.openTestChain(ctx, n)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	conn, err := c.Dial(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	return time.Since(start), nil
+}
+
+// openTestChain 按节点的前置配置临时建一条链路（不占用节点的固定端口）。
 //
 // 这样"没激活也能测"，用户可以先测完再决定要不要激活。
 //

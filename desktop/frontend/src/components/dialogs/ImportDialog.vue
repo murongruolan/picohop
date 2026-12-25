@@ -71,7 +71,7 @@ async function fromScreen() {
       type="textarea"
       :rows="6"
       resize="none"
-      placeholder="支持 vless:// / vmess:// / ss:// / trojan:// / hysteria2://&#10;可以一次粘贴多条，每行一条"
+      placeholder="支持 vless:// / vmess:// / ss:// / trojan:// / hysteria2:// / tsubasa://&#10;可以一次粘贴多条，每行一条"
     />
     <div class="cp-hint" style="margin-top: 6px">
       例如：<span class="cp-mono cp-selectable">{{ example }}</span>

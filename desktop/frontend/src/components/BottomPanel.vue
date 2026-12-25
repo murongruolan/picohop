@@ -476,7 +476,7 @@ watch(
     if (!viewing) return
     if (logTab.value === 'net') {
       store.refreshNetworkLogs()
-      netTimer = setInterval(() => store.refreshNetworkLogs(), 1000)
+      netTimer = setInterval(() => { if (!document.hidden) store.refreshNetworkLogs() }, 1000)
     } else {
       store.refreshLogs()
     }

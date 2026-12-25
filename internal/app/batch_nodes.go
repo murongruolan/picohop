@@ -114,7 +114,7 @@ func batchNeedsUDP(n config.Node) bool {
 func (a *App) batchFrontChoicesLocked(nodes []config.Node) []BatchNodeOption {
 	protocol := nodes[0].Protocol
 	udp := batchNeedsUDP(nodes[0])
-	if !config.IsSupportedProtocol(protocol) {
+	if protocol == config.ProtocolTsubasa || !config.IsSupportedProtocol(protocol) {
 		return nil
 	}
 	selected := make(map[string]bool, len(nodes))

@@ -192,6 +192,7 @@ onMounted(() => {
   loadInfo()
   loadInfoProgressive()
   tick = setInterval(() => {
+    if (document.hidden) return
     countdown.value -= 1
     if (countdown.value <= 0) loadInfo()
   }, 1000)

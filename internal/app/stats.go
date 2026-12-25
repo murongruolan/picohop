@@ -353,14 +353,19 @@ func (a *App) statsLoop() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	lastPersist := time.Now()
+	previousBusy := false
 	for {
 		select {
 		case <-a.closing:
 			return
 		case <-ticker.C:
 		}
-		a.tickStats()
-		a.emit(EventStats, "")
+		busy := a.tickStats()
+		// Send one final tick to clear stale rates and connection counts.
+		if busy || previousBusy {
+			a.emit(EventStats, "")
+		}
+		previousBusy = busy
 		if time.Since(lastPersist) >= 30*time.Second {
 			a.persistStats(false)
 			lastPersist = time.Now()
@@ -406,11 +411,13 @@ func statsSourceNode(key string) string {
 	return key
 }
 
-func (a *App) tickStats() {
+func (a *App) tickStats() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	day := a.lastDay
 	a.rollDayLocked()
+	busy := day != a.lastDay
 
 	now := time.Now()
 	var tickUp, tickDown int64
@@ -420,11 +427,8 @@ func (a *App) tickStats() {
 	// （见 statsSourcesLocked），这样两条链路的基线互不干扰 ——
 	// 同一个节点同时有这两个口时，各自算各自的增量，再一起加到该节点头上。
 	for key, srv := range a.statsSourcesLocked() {
+		busy = busy || srv.ActiveConns() > 0
 		id := statsSourceNode(key)
-		idx, identityErr := a.uniqueNodeIndexLocked(id)
-		if identityErr != nil || idx < 0 {
-			continue
-		}
 		st := srv.Stats()
 		up, down := st.Up.Load(), st.Down.Load()
 
@@ -445,6 +449,10 @@ func (a *App) tickStats() {
 		if dUp == 0 && dDown == 0 {
 			continue
 		}
+		idx, identityErr := a.uniqueNodeIndexLocked(id)
+		if identityErr != nil || idx < 0 {
+			continue
+		}
 		a.cfg.Nodes[idx].UpBytes += dUp
 		a.cfg.Nodes[idx].DownBytes += dDown
 		a.cfg.Nodes[idx].LastUsed = now
@@ -463,23 +471,39 @@ func (a *App) tickStats() {
 	a.pushTrafficLocked(TrafficSample{At: sampleAt, Up: tickUp, Down: tickDown})
 	// 按节点各写一条：**遍历配置里的所有节点**（不只是运行中的），
 	// 这样每个节点的序列都按同一节拍推进，切节点看图时横轴才对得上。
-	for _, n := range a.cfg.Nodes {
+	for i := range a.cfg.Nodes {
+		n := &a.cfg.Nodes[i]
 		d := nodeDelta[n.ID]
 		a.pushNodeTrafficLocked(n.ID, TrafficSample{At: sampleAt, Up: d[0], Down: d[1]})
 	}
+	return busy || tickUp != 0 || tickDown != 0
 }
 
-// pushNodeTrafficLocked 追加某节点的一个采样并裁剪。调用方须持有 mu。
+type nodeHistory struct {
+	count  int
+	active []TrafficSample
+}
+
+// Only retain nonzero samples. All nodes tick on the aggregate timeline.
 func (a *App) pushNodeTrafficLocked(nodeID string, s TrafficSample) {
 	if a.trafficByNode == nil {
-		a.trafficByNode = make(map[string][]TrafficSample)
+		a.trafficByNode = make(map[string]nodeHistory)
 	}
-	ring := append(a.trafficByNode[nodeID], s)
-	if n := len(ring); n > trafficHistorySeconds {
-		copy(ring, ring[n-trafficHistorySeconds:])
-		ring = ring[:trafficHistorySeconds]
+	h := a.trafficByNode[nodeID]
+	h.count = min(h.count+1, trafficHistorySeconds)
+	for len(h.active) > 0 && len(a.traffic) > 0 && h.active[0].At < a.traffic[0].At {
+		h.active = h.active[1:]
 	}
-	a.trafficByNode[nodeID] = ring
+	if len(h.active) == 0 {
+		h.active = nil
+	}
+	if s.Up != 0 || s.Down != 0 {
+		h.active = append(h.active, s)
+		if len(h.active) > trafficHistorySeconds {
+			h.active = h.active[1:]
+		}
+	}
+	a.trafficByNode[nodeID] = h
 }
 
 // pushTrafficLocked 追加一个采样并裁掉超出保留时长的旧样本。调用方须持有 mu。
@@ -489,9 +513,7 @@ func (a *App) pushNodeTrafficLocked(nodeID string, s TrafficSample) {
 func (a *App) pushTrafficLocked(s TrafficSample) {
 	a.traffic = append(a.traffic, s)
 	if n := len(a.traffic); n > trafficHistorySeconds {
-		// 一次挪掉一批，避免每秒都做一次全量拷贝
-		copy(a.traffic, a.traffic[n-trafficHistorySeconds:])
-		a.traffic = a.traffic[:trafficHistorySeconds]
+		a.traffic = a.traffic[n-trafficHistorySeconds:]
 	}
 }
 
@@ -504,7 +526,25 @@ func (a *App) TrafficHistory(seconds int, nodeID string) []TrafficSample {
 	defer a.mu.RUnlock()
 	ring := a.traffic
 	if nodeID != "" {
-		ring = a.trafficByNode[nodeID]
+		h := a.trafficByNode[nodeID]
+		if len(h.active) == h.count {
+			ring = h.active
+		} else {
+			n := min(h.count, len(ring))
+			if seconds > 0 {
+				n = min(n, seconds)
+			}
+			out := make([]TrafficSample, n)
+			j := len(h.active) - 1
+			for i := n - 1; i >= 0; i-- {
+				out[i].At = ring[len(ring)-n+i].At
+				if j >= 0 && h.active[j].At == out[i].At {
+					out[i] = h.active[j]
+					j--
+				}
+			}
+			return out
+		}
 	}
 	n := len(ring)
 	if seconds > 0 && seconds < n {

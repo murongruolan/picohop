@@ -374,7 +374,9 @@ export const useStore = defineStore('cp', {
       return subscribeAll({
         log: () => this.markLogDirty(),
         nodes: () => this.scheduleRefresh(),
-        stats: () => this.scheduleRefresh(),
+        stats: () => {
+          if (!globalThis.document?.hidden) this.scheduleRefresh()
+        },
         // testDone 的文本是 "<节点 id>\0<测试种类>"（见 internal/app/test.go 的
         // updateTest）。**必须把那个 id 用起来**，否则多选测试时界面要等整批
         // 测完才更新 —— 原因见 onTestDone。
@@ -395,7 +397,7 @@ export const useStore = defineStore('cp', {
       if (this._pending) return
       this._pending = setTimeout(() => {
         this._pending = null
-        this.refresh()
+        if (!globalThis.document?.hidden) this.refresh()
       }, 700)
     },
 

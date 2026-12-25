@@ -191,6 +191,11 @@ func listenHost(h string) string {
 
 // Start 绑定端口、启动出口、开始接受连接。
 func (s *Server) Start() error {
+	return s.StartContext(context.Background())
+}
+
+// StartContext limits startup only. The listener lives until Stop.
+func (s *Server) StartContext(parent context.Context) error {
 	if s.started.Load() {
 		return nil
 	}
@@ -198,7 +203,7 @@ func (s *Server) Start() error {
 	addr := net.JoinHostPort(host, fmt.Sprint(s.node.ListenPort))
 
 	// 先启动出口（WireGuard 需要在这里握手、sing-box 要在这里拉实例），再绑定端口。
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	if err := s.upstream.Start(ctx, s.front); err != nil {
 		s.setErr(err)

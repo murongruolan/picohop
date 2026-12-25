@@ -31,6 +31,8 @@ func outboundFingerprint(n config.Node, front config.Front, frontErr error) [32]
 		remote.WireGuard = n.WireGuard
 	case config.ProtocolShadowsocks:
 		remote.Method, remote.Password = n.Method, n.Password
+	case config.ProtocolTsubasa:
+		remote.Password, remote.TsubasaIP, remote.TsubasaObfs = n.Password, n.TsubasaIP, n.TsubasaPrefix()
 	case config.ProtocolHysteria2:
 		remote.Password, remote.PinSHA256 = n.Password, n.PinSHA256
 		remote.Obfs, remote.ObfsPassword = n.Obfs, n.ObfsPassword
